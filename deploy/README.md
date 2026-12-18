@@ -94,7 +94,7 @@ curl -s http://<服务器 IP>:3790/healthz   # {"ok":true,...} 即启动成功
 | `MCP_ALLOWED_HOSTS` | 客户端访问服务器时用的主机名或 IP，逗号分隔，不带端口；缺失会导致 Host 校验返回 403 |
 | `MCP_PORT` | 宿主机映射端口，默认 `3790` |
 
-镜像为多阶段构建，运行阶段只装 MCP 实际引用的依赖（约 14 MB，不含 Next.js / antd 等 Web 端依赖）。`deploy/mcp-runtime-package.mjs` 扫描编译产物生成这份最小依赖清单。
+镜像为多阶段构建，运行阶段只装 MCP 实际引用的依赖。`deploy/mcp-runtime-package.mjs` 扫描编译产物生成这份最小依赖清单。
 
 网络要求：容器需能访问局域网内的米家网关（WebSocket），并能访问公网 `miot-spec.org`（校验设备能力时拉取 MIOT Spec）。普通端口映射即可，无需 `network_mode: host`。
 

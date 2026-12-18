@@ -151,7 +151,7 @@ class ECJPAKE {
     }
 
     private generateZKP(g: unknown, publicPoint: unknown, privateKey: BN, name: string) {
-        let k = new BN(crypto.randomBytes(32)).umod(EC_N);
+        const k = new BN(crypto.randomBytes(32)).umod(EC_N);
         if (k.isZero()) k.iaddn(1);
         const v = (g as ReturnType<ReturnType<typeof EC.keyFromPublic>['getPublic']>).mul(k);
         const challenge = this.zkpHash(g, v, publicPoint, name);

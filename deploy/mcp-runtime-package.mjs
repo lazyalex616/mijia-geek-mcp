@@ -2,8 +2,7 @@
 /**
  * 生成 MCP 运行时专用的最小 package.json。
  *
- * 根 package.json 同时包含 Web 端依赖（next / antd / react 等，安装后约 380 MB），
- * 而 MCP 服务只需要其中几个包。本脚本扫描编译产物 dist/mcp 中实际 require 的第三方包，
+ * 本脚本扫描编译产物 dist/mcp 中实际 require 的第三方包，
  * 从根 package.json 取对应版本范围，输出只含这些依赖的 package.json。
  * 配合根 package-lock.json 执行 `npm install --omit=dev`，版本仍以锁文件为准。
  *

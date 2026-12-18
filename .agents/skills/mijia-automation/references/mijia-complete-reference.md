@@ -239,10 +239,10 @@ https://miot-spec.org/miot-spec-v2/instance?type=<设备URN>
 ### 获取设备信息的完整流程
 
 ```
-1. 使用 get_devices 获取设备列表
-   → 得到每个设备的 did 和 urn
+1. 使用 mijia_get_devices 获取设备列表
+   → 得到每个设备的 did
 
-2. 从设备信息中获取 urn 字段
+2. 使用 mijia_get_device {dids: ["<did>"]} 从设备信息中获取 urn 字段
    → 例: "urn:miot-spec-v2:device:light:0000A001:xiaomi-btlm2p:2:0000C802"
 
 3. 访问 MIOT Spec 获取详细信息

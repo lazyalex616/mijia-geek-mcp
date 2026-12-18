@@ -2,8 +2,6 @@
 #
 # 构建：docker build -t oh-my-sage-mcp .
 # 运行：参见 deploy/docker-compose.yml
-#
-# 运行时只安装 MCP 实际引用的依赖（约 14 MB），不包含 Next.js / antd 等 Web 端依赖。
 
 # ==================== 构建阶段 ====================
 FROM node:22-alpine AS build

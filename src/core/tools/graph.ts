@@ -4,7 +4,7 @@
 
 import { GatewayClient } from '../gateway/client';
 import { randomInt } from 'node:crypto';
-import type { Graph, GraphNode, GraphSummary, CreateGraphInput, UpdateGraphInput, ValidationError, DeviceUsageNode, DeviceUsageReport, DeviceUsage } from '../types/graph';
+import type { Graph, GraphNode, GraphSummary, CreateGraphInput, UpdateGraphInput, DeviceUsageNode, DeviceUsageReport, DeviceUsage } from '../types/graph';
 import type { ToolResponse } from '../types';
 import { validateGraph } from './base';
 import { arrangeNodes, type LayoutMode, type LayoutReport } from './layout';

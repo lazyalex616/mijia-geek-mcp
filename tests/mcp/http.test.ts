@@ -141,7 +141,7 @@ test('HTTP 传输：健康检查、认证、Host 校验、并发与共享网关�
             assert.equal(structured(await b.callTool({ name: 'mijia_status', arguments: {} })).connected, true);
 
             const health = await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json();
-            assert.equal(health.connected, true);
+            assert.deepEqual(health, { ok: true, connected: true });
 
             // 已连接时 mijia_auth 提示可直接使用，不触发真实认证
             const auth = await b.callTool({ name: 'mijia_auth', arguments: { passcode: '123456' } });

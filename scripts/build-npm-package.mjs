@@ -2,8 +2,7 @@
 /**
  * 组装发布到 npm 的 oh-my-sage-mcp 包。
  *
- * 根 package.json 是网页版（Next.js / antd 等），不能直接发布。本脚本在 dist/npm/
- * 下生成一个只含 MCP Server 的独立包：
+ * 本脚本在 dist/npm/ 下生成一个只含 MCP Server 的独立包：
  *   - package.json：名称 oh-my-sage-mcp，版本取根 package.json，依赖只含编译产物实际引用的包
  *   - dist/mcp/：MCP 编译产物（不含 source map，源码不随包发布）
  *   - deploy/：本机常驻安装脚本

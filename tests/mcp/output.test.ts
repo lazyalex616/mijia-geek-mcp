@@ -114,7 +114,7 @@ test('textResult 对文本应用上限', () => {
 });
 
 test('src/mcp 与 src/core 非测试源码不含 emoji / 图形符号', () => {
-    const pattern = /[\u2600-\u27BF\uFE0F]|[\u{1F300}-\u{1FAFF}]/u;
+    const pattern = /[\u2600-\u27BF]|\uFE0F|[\u{1F300}-\u{1FAFF}]/u;
     const roots = [join(__dirname, '../../src/mcp'), join(__dirname, '../../src/core')];
     const offenders: string[] = [];
     const walk = (dir: string): void => {

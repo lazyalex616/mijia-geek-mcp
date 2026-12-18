@@ -6,10 +6,6 @@ node_modules/
 # Testing
 coverage/
 
-# Next.js
-.next/
-out/
-
 # Production
 build/
 dist/
@@ -25,18 +21,11 @@ yarn-error.log*
 
 # Local env files
 .env
-.env*.local
-!.env.example
-
-# Vercel
-.vercel
+.env.*
+!deploy/.env.example
 
 # TypeScript
 *.tsbuildinfo
-next-env.d.ts
-
-# Session storage
-.sessionstore/
 
 # IDE
 .idea/

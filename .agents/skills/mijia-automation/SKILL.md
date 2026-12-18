@@ -46,7 +46,7 @@ video → ui-sample → graph-diff → local-tested → gateway-roundtrip → ru
 |------|------------|
 | 网关 API | 支持 `createVar`、`deleteVar`、`getVarValue`、`getVarConfig`、`setVarValue` |
 | 专用 MCP 工具 | 使用 `mijia_create_variable`、`mijia_delete_variable`、`mijia_get_variable_value`、`mijia_get_variable_config`、`mijia_set_variable` |
-| 通用原始 API 工具 | MCP 的 `mijia_call_api`（Web Agent 里叫 `call_gateway_api`）故意只允许只读方法；写方法被拒绝不代表网关没有写能力 |
+| 通用原始 API 工具 | `mijia_call_api` 只允许只读方法；写方法被拒绝不代表网关没有写能力 |
 
 关键规则：
 
@@ -66,7 +66,7 @@ video → ui-sample → graph-diff → local-tested → gateway-roundtrip → ru
 
 ### 本规则变量的作用域名与创建时机
 
-- 作用域名 = `R` + **规则 ID**（原样拼接）。例：规则 `1700000000000` → 作用域 `R1700000000000`。可用 `mijia_call_api getVarScopeList`（Web Agent：`call_gateway_api`）核对。
+- 作用域名 = `R` + **规则 ID**（原样拼接）。例：规则 `1700000000000` → 作用域 `R1700000000000`。可用 `mijia_call_api getVarScopeList` 核对。
 - 节点里写 `"scope": "rule"` 会被替换成真实作用域的，**只有**新建规则的工具：`mijia_create_graph` 和 `mijia_graph_draft_begin`（草稿提交时创建规则）。
 - `mijia_patch_graph` 的 `variables` 参数可以为已有规则新增变量，但只替换 **`variables` 声明里**的 `scope: "rule"`；节点本身不会被改写。补丁里的节点必须用紧凑文本的 `$R.变量名`，或在 JSON 节点里写真实作用域 `R<规则ID>`。
 - `mijia_update_graph` 没有 `variables` 参数，也不会替换节点里的 `"scope": "rule"`；用它时先用 `mijia_create_variable` 以真实作用域 `R<规则ID>` 建好变量，或改用 `mijia_patch_graph` 的 `variables`。
@@ -79,7 +79,7 @@ video → ui-sample → graph-diff → local-tested → gateway-roundtrip → ru
 2. 工具缺失时检查运行中的 MCP 是否为旧构建；源码新增工具后必须重新构建并重启 MCP，当前进程不会动态注册新工具。
 3. 检查 `src/core/tools/variable.ts`、`src/mcp/tools/variable.ts` 和实际运行的 `dist`，确认功能是未实现、未构建还是未加载。
 4. `mijia_set_variable` 返回变量不存在时，改用 `mijia_create_variable`，不要尝试用规则节点自动创建。
-5. `mijia_call_api`（Web Agent：`call_gateway_api`）拒绝 `createVar` 等写方法时，改用专用工具，不要放宽通用工具的只读白名单。
+5. `mijia_call_api` 拒绝 `createVar` 等写方法时，改用专用工具，不要放宽通用工具的只读白名单。
 6. 若怀疑功能曾存在但被回归删除，检查 Git 历史或 Session 中的真实工具调用记录，再下结论。
 
 实机验证过的生命周期：创建临时变量 -> 读取配置和值 -> 修改 -> 回读 -> 删除 -> 再次读取确认不存在。创建或恢复变量工具后应完整执行一次该流程，并清理临时变量。
@@ -151,7 +151,7 @@ on2  set <灯组>   2/1 = true
 
 ### ⚠️ 网关不检查连接完整性（已验证）
 
-网关 `setGraph` 只校验节点级别结构（字段类型、必填字段），不校验连接逻辑：condition 的 condition 端口未连接、deviceGet.output2 连到 state 节点都能保存，但运行时不工作。**因此不能依赖网关报错**；结构校验（`mijia_validate_graph` / `validate_graph`，写入工具也会自动执行）会拦下未声明的端口、连进无输入节点、condition 缺少来源等错误。
+网关 `setGraph` 只校验节点级别结构（字段类型、必填字段），不校验连接逻辑：condition 的 condition 端口未连接、deviceGet.output2 连到 state 节点都能保存，但运行时不工作。**因此不能依赖网关报错**；结构校验（`mijia_validate_graph`，写入工具也会自动执行）会拦下未声明的端口、连进无输入节点、condition 缺少来源等错误。
 
 ## 工作流程（必须遵循）
 
@@ -160,10 +160,10 @@ on2  set <灯组>   2/1 = true
 1. **理解需求**：分析用户的自动化逻辑，确定需要哪些节点
 2. **先写设计表**：列出业务触发、持续状态、true/false/unknown 分支、变量及初值、状态转换、循环启停、恢复动作、失败行为和所选模式
 3. **生成节点列表**：按 [完整参考](references/mijia-complete-reference.md) 中的节点定义和上面的连接规则构建 nodes 数组（已有规则优先用紧凑文本）；超过 10 个节点时先列出事件边和状态边两张连接清单
-4. **调用能力校验**：MCP 使用 `mijia_validate_graph_capabilities`，Web Agent 使用 `validate_graph_capabilities`，确认设备字段、权限、类型、范围、动作参数和变量引用
-5. **调用结构校验**：MCP 使用 `mijia_validate_graph`，Web Agent 使用 `validate_graph`，检查连接完整性
+4. **调用能力校验**：使用 `mijia_validate_graph_capabilities`，确认设备字段、权限、类型、范围、动作参数和变量引用
+5. **调用结构校验**：使用 `mijia_validate_graph`，检查连接完整性
 6. **修复错误**：任一校验器报告 error 时修复并重新校验，直到全部通过
-7. **调用 create_graph 或修改工具**：两项校验通过后调用创建/修改工具；工具内部仍会再次校验。MCP 修改已有规则优先用 `mijia_patch_graph`（见下文）
+7. **调用 `mijia_create_graph` 或修改工具**：两项校验通过后调用创建/修改工具；工具内部仍会再次校验。修改已有规则优先用 `mijia_patch_graph`（见下文）
 8. **确认结果**：回读规则并确认启用状态、变量作用域和关键节点
 
 设计表使用固定格式：
@@ -182,7 +182,7 @@ on2  set <灯组>   2/1 = true
 
 `deviceGet.output2` 只表示比较结果不满足，不是查询失败或 unknown 专口。无法直接区分 unknown 时，用初始化/就绪变量、最后更新时间、在线状态或保守停止表达；不要虚构第三个输出端口。
 
-MCP 模式下**创建**超过 10 个节点的复杂规则时，不要调用两个独立校验工具后再重复发送完整图。先确认当前 MCP 工具列表包含 `mijia_graph_draft_*`，然后使用分块草稿流程。草稿工具不用于更新现有规则（更新见下文 `mijia_patch_graph` 一节）。草稿流程：
+**创建**超过 10 个节点的复杂规则时，不要调用两个独立校验工具后再重复发送完整图。先确认当前 MCP 工具列表包含 `mijia_graph_draft_*`，然后使用分块草稿流程。草稿工具不用于更新现有规则（更新见下文 `mijia_patch_graph` 一节）。草稿流程：
 
 1. `mijia_graph_draft_begin` 创建草稿并取得 `draftId`。
 2. `mijia_graph_draft_append` 每批追加 5 至 10 个节点，每个节点只上传一次。
@@ -190,11 +190,11 @@ MCP 模式下**创建**超过 10 个节点的复杂规则时，不要调用两�
 4. `mijia_graph_draft_commit` 只传 `draftId`；服务端一次完成结构校验、设备能力校验、布局和创建，不再调用两个独立校验工具。
 5. 放弃方案时调用 `mijia_graph_draft_discard`；草稿保存在 MCP 所在机器当前用户的状态目录里（Windows 为 `%LOCALAPPDATA%\oh-my-sage`，其他系统为 `$XDG_STATE_HOME/oh-my-sage` 或 `~/.local/state/oh-my-sage`，可用环境变量 `OH_MY_SAGE_STATE_DIR` 指定；不只在内存中，MCP 重启后仍在），30 分钟未改动自动过期。
 
-小规则和 Web Agent 继续使用原双校验流程。草稿工具缺失时不要虚构调用，改用原流程。复杂规则草稿提交失败时会保留；成功响应丢失或重复提交时返回同一个规则 ID。
+小规则继续使用双校验流程。草稿工具缺失时不要虚构调用，改用双校验流程。复杂规则草稿提交失败时会保留；成功响应丢失或重复提交时返回同一个规则 ID。
 
 ### 修改已有规则：用紧凑文本，一条规则一读一写
 
-读写已有规则时优先使用 [规则文本格式](references/rule-text-format.md)，不要来回传节点 JSON。MCP 与 Web Agent 都有这组工具，参数相同；下文写 MCP 工具名，Web Agent 去掉 `mijia_` 前缀即可（`get_graph`、`patch_graph`、`put_graph_text`、`query_rules`、`get_log`、`check_layout`）。例外：MCP 的 `mijia_call_api` 在 Web Agent 里叫 `call_gateway_api`；`mijia_graph_draft_*` 只有 MCP 有。
+读写已有规则时优先使用 [规则文本格式](references/rule-text-format.md)，不要来回传节点 JSON。
 
 1. **读**：`mijia_get_graph {id, format:"text"}` 一次拿到备注（Markdown）和全部节点（一行一个）以及 `hash`。大规则只看相关部分：`focus:["节点ID"], depth:1`。已读过且只想确认没变：`ifNoneMatch:<hash>`。
 2. **找引用**：「谁在读某变量 / 谁在写某设备属性」用 `mijia_query_rules {variable:"$livingOccupied"}` 或 `{device:"客厅音箱", property:"2/1"}`，不要逐条读规则。
@@ -210,11 +210,11 @@ MCP 模式下**创建**超过 10 个节点的复杂规则时，不要调用两�
    - `name` / `enable`：改名或启停，与上面的节点改动一起写入，只保存一次。
 4. **不必再单独校验和回读**：写入前已做结构与设备能力两项校验；返回值里的 `diff` 就是改动节点写入后的文本，`warnings` 列出本次新出现的结构警告（如一个输入接了多条线）和日期过滤变化，警告不阻止写入，但应向用户说明。
 5. **交付前看布局**：返回值的 `layout` 列出重叠、可能重叠、穿卡连线数和交叉估计；需要确认坐标确实存进网关时传 `verifyLayout:true`（多一次网关往返），结果在 `savedPositionsVerified`。有问题先修再交付，修不了就如实报告。也可随时用只读的 `mijia_check_layout {id}` 检查，或带上 `positions` / `layout` 预览效果。穿卡和交叉是估计值，不代表原生网页实际显示，只用来判断是否好维护。保存会整条重写规则，网关可能重新加载规则，进行中的延时不保证延续，挪卡片也一样。
-6. **改动很大**：MCP 下用 `scripts/rules.mjs pull` 把规则拉成本地文件，用普通文件编辑只改需要的行，再 `push`（服务端为 `mijia_put_graph_text`）；Web Agent 直接把改好的完整文本交给 `put_graph_text`。
+6. **改动很大**：用 `scripts/rules.mjs pull` 把规则拉成本地文件，用普通文件编辑只改需要的行，再 `push`（服务端为 `mijia_put_graph_text`）。
 7. **看执行情况**：`mijia_get_log {graph, minutes}`；先用 `summary:true` 看各节点执行次数，找出执行链断在哪一步。
 8. `mijia_update_graph` 是整图替换，仅兼容保留，只在补丁无法表达时使用。
 
-**⚠️ create_graph / patch_graph / put_graph_text / update_graph 内置了校验逻辑。如果节点连接有 error 级别的问题，工具会返回错误并拒绝调用 setGraph。修复后重新调用即可。**
+**⚠️ `mijia_create_graph` / `mijia_patch_graph` / `mijia_put_graph_text` / `mijia_update_graph` 内置了校验逻辑。如果节点连接有 error 级别的问题，工具会返回错误并拒绝调用 setGraph。修复后重新调用即可。**
 
 ## 节点定义
 

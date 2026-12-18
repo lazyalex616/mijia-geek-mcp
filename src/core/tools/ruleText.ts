@@ -105,9 +105,6 @@ const TIMER_TYPES: Record<string, { alias: string; key: string }> = {
 
 const DEFAULT_NOTE_BACKGROUND = '#80CAFF';
 
-/** 与类型同名的关键字，不能当作通用类型解析 */
-const ALIASES = new Set(['in', 'get', 'set', 'do', 'getvar', 'vget', 'vchange', 'vset', 'sset', 'delay', 'last', 'loop', 'ntimes', 'counter', 'range', 'at', 'sunset', 'sunrise']);
-
 function defaultInputPorts(type: string): string[] {
     if (NO_INPUT_TYPES.has(type)) return [];
     return DEFAULT_INPUTS[type] || [];

@@ -12,11 +12,11 @@
 
 </div>
 
-![网页版：一句话需求，Agent 读设备、给方案、校验后写入网关](docs/images/web-create.webp)
+![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
 Oh My Sage 直接连接局域网里的米家中枢网关。你说想要什么效果，它去读你家的设备和已有规则，给出方案，你确认后自动校验并写进网关，在米家 App 的极客版里立刻能看到。
 
-可以在任何支持 MCP 的 **AI Agent** 里用（腾讯 WorkBuddy、TRAE、Qoder、通义灵码、Kimi Code、Claude Code、Cursor、OpenCode、Codex 等），也可以打开**自带的网页版**直接聊天。
+可以在任何支持 MCP 的 **AI Agent** 里用（腾讯 WorkBuddy、TRAE、Qoder、通义灵码、Kimi Code、Claude Code、Cursor、OpenCode、Codex 等）。
 
 ## 它能做什么
 
@@ -28,8 +28,6 @@ Oh My Sage 直接连接局域网里的米家中枢网关。你说想要什么效
 | *「回家开灯昨晚为什么没触发？」* | 读网关执行日志，告诉你流程停在了哪个节点 |
 | *「离家规则的卡片乱成一团，整理一下」* | 检查重叠和穿过卡片的连线，按连接关系重新排版 |
 | *「sleepMode 这个变量没用了，删掉」* | 先扫描全部规则，还有规则在用就拒绝，并告诉你是哪几条 |
-
-以上几项网页版和 AI Agent 都能做：网页版内置同一套读写规则（含紧凑文本 `get_graph`/`patch_graph`/`put_graph_text`）、跨规则查询、执行日志、布局检查和变量工具。分批上传大规则的草稿工具只在 MCP 里提供。
 
 ---
 
@@ -120,61 +118,9 @@ npx -y add-mcp http://<服务器 IP>:3790/mcp -g -n oh-my-sage --header "Authori
 
 Skill 升级：`npx -y skills update mijia-automation -g`；卸载：`npx -y skills remove mijia-automation -g`。每个版本的改动见 [Releases](https://github.com/allocnode/oh-my-sage/releases)。
 
-### 网页版
-
-<details>
-<summary><b>不用 AI Agent，在浏览器里直接聊（需要自己的大模型 API Key）</b></summary>
-
-![网页版：Agent 读完设备后给出两个方案供选择](docs/images/web-options.webp)
-
-网页版要下载仓库运行，需要 [Git](https://git-scm.com/)：
-
-```bash
-git clone https://github.com/allocnode/oh-my-sage.git
-cd oh-my-sage
-npm install
-cp .env.example .env    # Windows PowerShell：Copy-Item .env.example .env
-```
-
-编辑 `.env`，填好这四项：
-
-```env
-LLM_BASE_URL=https://api.deepseek.com/v1
-LLM_MODEL=deepseek-flash
-LLM_API_KEY=<你的 API Key>
-GATEWAY_URL=http://<网关 IP>
-```
-
-| 服务商 | `LLM_BASE_URL` | `LLM_MODEL` 示例 |
-|--------|----------------|-----------------|
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-flash` |
-| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3.8-flash` |
-| Kimi | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro` |
-| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3-flashx` |
-| 豆包（火山方舟） | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-seed-2-1-pro-260628` |
-| OpenAI | `https://api.openai.com/v1` | `gpt-6.1-terra` |
-| 本地 Ollama | `http://localhost:11434/v1` | 你已拉取的模型名 |
-
-任何 OpenAI 兼容接口都可以。然后运行 `npm run dev`，浏览器打开 http://localhost:3000 ，输入登录码即可。长期使用可以 `npm run build` 后用 `npm start` 启动。更新：`git pull`、`npm install` 后重启。服务端已连上网关时，刷新页面不用重新输入登录码。
-
-`npm run dev` 和 `npm start` 只监听 `127.0.0.1`，只有本机能打开。要在手机等局域网设备上用，改用 `npm run dev:lan` / `npm run start:lan`，并在 `.env` 里设置：
-
-```env
-WEB_ALLOWED_HOSTS=<本机局域网 IP>
-WEB_AUTH_TOKEN=<访问令牌>
-```
-
-`WEB_ALLOWED_HOSTS` 是允许的主机名（逗号分隔），不在列表里的请求一律拒绝；设置 `WEB_AUTH_TOKEN` 后页面会先要求输入令牌。网页版能直接读写你的米家规则，局域网访问时一定要设令牌，也不要把它暴露到公网。
-
-会话记录默认保存在启动目录下的 `.sessionstore/`，Skill 从启动目录的 `.agents/skills/` 读取；设置 `OH_MY_SAGE_HOME=<目录>` 可以改用另一个目录。`LLM_CONTEXT_TOKENS`（默认 100000）是对话上下文的预算，超过时自动压缩较早的对话，模型上下文较小时调低。
-
-</details>
-
 ---
 
 ## 写入前一定校验
-
-![展开的执行过程：思考、结构校验、设备能力校验、创建规则](docs/images/web-process.webp)
 
 写入网关之前固定做两项检查，任意一项不通过就不写入，并把原因交给 AI 修正：
 
@@ -344,7 +290,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## 安全说明
 
-- **只在局域网里连网关**，通信用网关自己的登录码认证和加密，不经过云端。唯一的公网请求是校验设备能力时从 `miot-spec.org` 读取设备型号的公开定义；网页版另外会把对话发给你配置的大模型接口。
+- **只在局域网里连网关**，通信用网关自己的登录码认证和加密，不经过云端。MCP Server 唯一的公网请求是校验设备能力时从 `miot-spec.org` 读取设备型号的公开定义。
 - **常驻服务监听非本机地址时必须设置访问密码**（`MCP_AUTH_TOKEN`），否则拒绝启动。
 - **排障用的 `mijia_call_api` 只开放只读方法**，不能绕过校验写网关。
 - **删除前有检查**：变量还被规则使用时拒绝删除；删除规则时一起清理它自己的变量。
@@ -371,9 +317,8 @@ off set 客厅吸顶灯 2/1 = false
 
 ```
 .agents/skills/mijia-automation/  规则 Skill
-src/core/     共用核心：网关客户端、工具、校验、排版
+src/core/     网关客户端、工具、校验、排版
 src/mcp/      MCP Server（stdio / Streamable HTTP）
-src/app/ src/components/ src/server/  网页版
 deploy/       常驻服务脚本与 Docker，见 deploy/README.md
 ```
 
@@ -385,4 +330,4 @@ deploy/       常驻服务脚本与 Docker，见 deploy/README.md
 
 ## 致谢
 
-[Vercel AI SDK](https://sdk.vercel.ai/) · [Next.js](https://nextjs.org/) · [Ant Design](https://ant.design/) · [Model Context Protocol](https://modelcontextprotocol.io/)
+[Model Context Protocol](https://modelcontextprotocol.io/)
