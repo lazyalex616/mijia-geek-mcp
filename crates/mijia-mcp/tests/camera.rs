@@ -305,3 +305,30 @@ async fn camera_control_is_explicitly_bound_and_typed() {
     );
     assert!(hub.writes().is_empty());
 }
+
+#[tokio::test]
+async fn repeat_return_rearms_the_gateway_and_checks_the_last_event() {
+    let (ops, hub) = support::isolated(true);
+    let c = Camera::new(DID.to_owned(), Box::<Probe>::default())
+        .unwrap()
+        .with_peers(vec![("202".to_owned(), "xiaomi.camera.pc02".to_owned())])
+        .unwrap();
+    let ops = Arc::into_inner(ops).unwrap().with_camera(Some(c));
+    hub.install_signal_fixture(json!({"id":"demo","cfg":{"id":"demo","enable":true,"userData":{"name":"demo"}},"nodes":[
+      {"id":"pulse","type":"varChange","cfg":{"name":"varChange","version":1},"props":{"scope":"global","id":"camMaxReturn","operator":">","v1":0,"preload":false,"varType":"number"},"inputs":{},"outputs":{"output":["home.trigger"]}},
+      {"id":"home","type":"deviceOutput","cfg":{"name":"deviceOutput","version":1},"props":{"did":"202","siid":10,"piid":2,"value":1},"inputs":{"trigger":null},"outputs":{"output":[]}}
+    ]}));
+    login(&ops).await;
+    let graph = "demo".parse().unwrap();
+    for (generation, marker) in [(2, 17), (1, 19)] {
+        assert_eq!(
+            ops.return_signal(&graph, generation, "202", marker).await,
+            None
+        );
+    }
+    assert!(hub.writes().is_empty());
+    for expected in [1, 3, 5] {
+        assert_eq!(ops.return_signal(&graph, 1, "202", 17).await, Some(true));
+        assert_eq!(hub.writes().len(), expected);
+    }
+}

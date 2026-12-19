@@ -36,6 +36,16 @@ impl Fake {
         self.peer.data.lock().unwrap().devices = devices;
     }
 
+    #[allow(dead_code)]
+    pub fn install_signal_fixture(&self, graph: Value) {
+        let mut data = self.peer.data.lock().unwrap();
+        data.graphs = vec![graph];
+        data.variables = vec![
+            json!({"scope":"global","id":"camMaxAt","type":"number","value":17}),
+            json!({"scope":"global","id":"camMaxReturn","type":"number","value":0}),
+        ];
+    }
+
     pub fn writes(&self) -> Vec<WriteMethod> {
         self.peer.data.lock().unwrap().writes.clone()
     }

@@ -115,33 +115,55 @@ impl Operations {
         if read_marker(&active, check).await != Some(marker) {
             return None;
         }
-        let now = self.clock.millis();
-        if now == 0 || !current() {
+        let started = tokio::time::Instant::now();
+        let previous = read_marker(&active, id).await?;
+        drop(guard);
+        // A native >0 card can remain true across different positive values.
+        // Explicitly re-arm it. Never treat the neutral write as a movement.
+        if previous != 0 {
+            if !current() || !store_signal(&active, id, 0).await {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let latest = timeout(LIMIT, query::graph(hub.as_ref(), graph))
+                .await
+                .ok()?
+                .ok()?;
+            if !latest.enabled() || latest.revisions().ok()?.hash != rule.revisions().ok()?.hash {
+                return None;
+            }
+        }
+        if read_marker(&active, id).await != Some(0)
+            || read_marker(&active, check).await != Some(marker)
+            || started.elapsed() > Duration::from_secs(1)
+            || !current()
+        {
             return None;
         }
-        let (Ok(scope), Ok(variable)) = ("global".parse::<Scope>(), id.parse()) else {
+        let now = self.clock.millis();
+        if now == 0 {
             return None;
-        };
-        let intent = Intent::Variable(VariableEdit::Set {
-            scope: scope.clone(),
-            id: variable,
-            value: json!(now),
-        });
-        drop(guard);
-        let result = active
-            .writer
-            .execute(&intent, &Context::empty(scope), false)
-            .await;
-        Some(
-            current()
-                && result.is_ok_and(|r| {
-                    r["success"] == true
-                        && r["id"] == id
-                        && r["scope"] == "global"
-                        && r["value"] == now
-                }),
-        )
+        }
+        Some(store_signal(&active, id, now).await && current())
     }
+}
+
+async fn store_signal(active: &Connected, id: &str, stamp: u64) -> bool {
+    let (Ok(scope), Ok(variable)) = ("global".parse::<Scope>(), id.parse()) else {
+        return false;
+    };
+    let intent = Intent::Variable(VariableEdit::Set {
+        scope: scope.clone(),
+        id: variable,
+        value: json!(stamp),
+    });
+    active
+        .writer
+        .execute(&intent, &Context::empty(scope), false)
+        .await
+        .is_ok_and(|r| {
+            r["success"] == true && r["id"] == id && r["scope"] == "global" && r["value"] == stamp
+        })
 }
 
 fn wired(nodes: &[Value], id: &str, did: &str) -> bool {
