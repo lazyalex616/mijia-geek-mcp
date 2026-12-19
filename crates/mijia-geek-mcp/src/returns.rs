@@ -91,6 +91,7 @@ struct Track {
     defer_until: Option<Instant>,
     retry: Option<Instant>,
     failures: u32,
+    shared_slots: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +136,16 @@ impl Track {
         };
         self.traffic_hold(state, now)
     }
+    fn reconnect_delay(&self) -> Duration {
+        // A video viewer can take a motor slot while MIoT still responds.
+        // Avoid a four-minute tail after that viewer leaves. The caller only
+        // probes cameras with valid device properties, never missing devices.
+        if self.shared_slots {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(15 << self.failures.min(4))
+        }
+    }
     async fn position(&mut self, io: &Reader, did: &str) -> Option<(i32, i32)> {
         if self.retry.is_some_and(|t| t > Instant::now()) {
             return None;
@@ -152,7 +163,7 @@ impl Track {
         // A timed-out stream may be mid-frame. Reconnect with bounded backoff.
         self.session = None;
         self.failures = self.failures.saturating_add(1);
-        self.retry = Some(Instant::now() + Duration::from_secs(15 << self.failures.min(4)));
+        self.retry = Some(Instant::now() + self.reconnect_delay());
         None
     }
 }
@@ -191,7 +202,10 @@ impl Watch {
         ids.extend(self.peers.iter().map(|p| p.0.as_str()));
         let mut tracks = vec![];
         for _ in &ids {
-            tracks.push(Track::default());
+            tracks.push(Track {
+                shared_slots: self.viewers.relay_enabled(),
+                ..Track::default()
+            });
         }
         let mut ticks = interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -414,6 +428,17 @@ mod tests {
                 t.quiet.sent();
             }
         }
+    }
+    #[test]
+    fn viewer_contention_does_not_build_a_four_minute_delay() {
+        let mut t = Track {
+            shared_slots: true,
+            failures: 10,
+            ..Track::default()
+        };
+        assert_eq!(t.reconnect_delay(), Duration::from_secs(15));
+        t.shared_slots = false;
+        assert_eq!(t.reconnect_delay(), Duration::from_secs(240));
     }
     #[test]
     fn a_changed_target_or_elapsed_interval_forces_a_fresh_read() {
