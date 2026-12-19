@@ -2,6 +2,8 @@
 
 ## 0.4.0 local observations
 
+The [follow-up rehearsal](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50521484607) covers [e051327](https://github.com/lazyalex616/mijia-geek-mcp/commit/e051327). Windows passed 313 tests. Additional cases check that broad snapshots prioritize actual state over device metadata, that opt-in HA fallback maps only unique declared enum labels, and that the default reader rejects unverified cache and cloud values.
+
 [Native checks](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50519525650) exercise [088bf09](https://github.com/lazyalex616/mijia-geek-mcp/commit/088bf09). Local tests passed on Windows with 310 Rust cases. Both Linux architectures passed 311 Rust cases. The process helper listed as ignored runs from its parent. The separate [reader tests](../tests/reader) cover synthetic bindings, partial failures, opt-in fallback, queue provenance, duplicate protection and identifier formats. [MCP tests](../crates/mijia-mcp/tests/observations.rs) verify selection, cache sharing, snapshots, comparison, history, trace, compatibility and unbound sessions.
 
 The private Linux deployment image passed a disconnected non-root container replacement with a synthetic draft and pending write. Its extracted executable passed four transport checks, a temporary systemd installation, authenticated disconnected status, and uninstall. The local pairing mount was separately tested in a network-disabled temporary container without automatic login or camera configuration. No real user data is included in these fixtures.

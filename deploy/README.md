@@ -225,16 +225,18 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 ### 查询范围
 
-- `mijia_get_properties` 和 `mijia_snapshot` 接受 `room`、`category`、`group`、`query`、`online`、`capability`，筛选规则与设备目录一致。`capability` 过滤设备，`properties` 选择属性，不传则选择规格声明可读的项。可指定 `device` 或 `devices`，两者互斥。未指定范围会查询全部设备，建议先选择房间或少量感兴趣的属性。
+- `mijia_get_properties` 和 `mijia_snapshot` 接受 `room`、`category`、`group`、`query`、`online`、`capability`，筛选规则与设备目录一致。`capability` 过滤设备，`properties` 选择属性。单台设备的 `mijia_get_properties` 请求默认展开可读属性。大范围查询和普通快照默认优先读取主要状态。可指定 `device` 或 `devices`，两者互斥。未指定范围会查询全部设备，建议先选择房间或少量感兴趣的属性。
 - `devices` 最多 256 项，每项是 `{"device":"主卧/灯","properties":["开关","亮度"]}`。内层 `properties` 优先于外层默认值，每组最多 128 项。服务最多展开 512 台设备和 2048 个属性。按设备、服务、属性三元组去重，结果仍保留输入顺序。同名、无权限、离线、超时均可逐项返回。
 - `mijia_snapshot` 支持 `id` 限定规则当前引用的设备、属性和变量。只读取引用值，不执行规则。未指定规则时可传 `variableScope` 选择 `global` 或一个规则作用域。`onlyIssues=true` 只过滤向调用者展示的设备，快照仍保留比较所需记录。
 - `mijia_get_devices`、`mijia_get_device`、`mijia_health_check` 可显式加 `withReadings=true` 附加状态或诊断。原有查询默认不触发设备读数。健康检查的 `enabledOnly` 等参数限定规则扫描，附加的读数诊断针对设备清单。
+
+默认全屋快照按设备优先选择开关、灯光、温湿度、存在状态、门窗、电池、故障、实际功率等字段，最多每台 5 项。`scope=key_state` 和 `omittedProperties` 说明选择范围。明确指定 `properties`、`devices` 或规则 `id` 时按请求内容选取。`allProperties=true` 可展开所有声明可读的属性，建议按房间或设备拆分，避免耗尽批量处理预算。`timeout` 表示等待请求超时，`budget_exhausted` 表示批次或总时限不足，不能据此推断设备离线。
 
 ### 来源、时效和失败
 
 `mijia_get_data_sources` 列出本地路由、推送资格、订阅数及映射数量。它不逐项验证可读性。中枢路由没有返回值时保留具体错误。`hub` 表示本地请求，`hub_event` 表示本地属性推送。`readAt` 和 `observedAt` 以 Unix 毫秒表示。推送时间是接收时间，不能保证是设备的测量时间。没有来源时间时，`ageMs` 只能衡量距上次读取的时间。
 
-默认复用最近 30 秒的读数。`maxAgeSeconds=0` 不复用缓存。`refresh=true` 还会刷新网关清单。`staleSeconds` 默认 300 秒。`allowHa=true` 只在中枢不能给出读数时允许使用同一设备的 HA 实体缓存。`ha_cache` 来源可能混合，更新时间取实体最后更新；它不用于推断规则条件。新工具不会主动请求小米云属性值。原有的账号授权、证书续期、型号规格及摄像机功能仍有各自的联网要求。
+默认复用最近 30 秒的读数。`maxAgeSeconds=0` 不复用缓存。`refresh=true` 还会刷新网关清单。`staleSeconds` 默认 300 秒。`allowHa=true` 只在中枢不能给出读数时允许使用同一设备的 HA 实体缓存。`ha_cache` 来源可能混合，更新时间取实体最后更新；它不用于推断规则条件。仅当实体文本与设备声明的枚举描述唯一对应时才转换回底层编码，此时 `mappedFromLabel=true`，仍保留缓存来源与过期标记。新工具不会主动请求小米云属性值。原有的账号授权、证书续期、型号规格及摄像机功能仍有各自的联网要求。
 
 诊断阈值为 `batteryBelow`（默认 20%）、`staleMinutes`（默认 60 分钟）和 `unchangedMinutes`（默认 1440 分钟）。关注 `complete`、`errors`、`diagnostics.issues` 和 `diagnostics.lowBattery`。连续观察不足时不能确定传感器卡住。事件和超时统计覆盖当前进程实际观察到的时间段。
 
