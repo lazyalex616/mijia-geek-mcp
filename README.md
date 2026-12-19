@@ -1,22 +1,16 @@
-
 <div align="center">
 
 # mijia-geek-mcp
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![npm](https://img.shields.io/npm/v/oh-my-sage-mcp?label=npm)](https://www.npmjs.com/package/oh-my-sage-mcp)
 [![MCP](https://img.shields.io/badge/MCP-32_tools-6366f1)](#mcp-工具列表)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-blue)](https://www.typescriptlang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-This fork is migrating the MCP server to Rust. Its [native development build](deploy/README.md#native-development-build-unreleased) is unreleased. The `oh-my-sage-mcp` npm command below installs the upstream release. The fork's local TypeScript sources include changes that have not been published to npm.
-
-Native distribution belongs to [lazyalex616/mijia-geek-mcp](https://github.com/lazyalex616/mijia-geek-mcp). The development executable defaults to stdio; `mijia-geek-mcp --http` selects HTTP. `mijia-geek-mcp rules` uses a separately configured HTTP endpoint. See the [file workflow and migration notes](deploy/README.md#native-file-commands-and-installation-inspection). Both transports now advertise all 32 tools. The development binary supports local drafts and offline structure checks. Live login is disabled by default. See [gateway setup](deploy/README.md#physical-gateway-opt-in) for the explicit activation and hub binding requirements. See [Offline verification](docs/native-offline-verification.md) for tested behavior and remaining checks.
-
-In this branch, read `mijia_get_graph` first. Pass its `hash` as `baseHash` when patching, replacing, renaming, enabling, disabling or deleting an existing rule, including previews. To move cards or request a full layout, also pass `layoutHash` as `baseLayoutHash`. A lost response triggers read-only verification. An unknown result pauses affected writes: inspect the original graph ID and variable scopes before taking further action.
+本分支使用 Rust 实现全部 32 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -39,94 +33,23 @@ mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关�
 
 ## 快速开始
 
-### 准备
+### 连接已有服务
 
-1. 一台米家中枢网关，在米家 App 里开启「自动化极客版」。
-2. 网关的局域网 IP：米家 App → 中枢网关（多个时选主中枢）→ 右上角「···」→「自动化极客版」，页面上能看到。同一个页面还会显示 **6 位登录码**，连接时再来取，它只能用一次。
-3. 使用下方 npm 安装方式时，准备 [Node.js](https://nodejs.org/) 20 或更高版本。使用[原生程序](deploy/README.md#native-development-build-unreleased)或连接已部署的 HTTP 服务时，客户端无需本机 Node.js。
+在客户端添加 Streamable HTTP 端点 `http://<服务器 IP>:3790/mcp`，从私有配置提供 Bearer 令牌。先调用 `mijia_status` 并传 `verify=true`。已有会话可直接使用，未连接时再从米家中枢网关取得新的 6 位登录码，通过 `mijia_auth` 登录。多个客户端共享同一进程，不要在任务结束时断开网关。
 
-### 安装（两条命令）
+### 从源码构建
 
-These commands install the original npm service and its matching upstream Skill. They do not install this fork's unreleased Rust build.
+在本分支根目录准备 Rust 1.99.1 或更高版本、CMake 和本机 C/C++ 编译工具链。
 
-把 `<网关 IP>` 换成你的网关 IP，在终端里依次运行：
-
-```bash
-npx -y add-mcp oh-my-sage-mcp -g -n mijia-geek --env GATEWAY_URL=http://<网关 IP>
-npx -y skills add allocnode/oh-my-sage --skill mijia-automation -g
+```sh
+cargo build --release --locked -p mijia-geek-mcp
 ```
 
-- 第一条把 MCP Server 加进 AI Agent 的配置，会列出你电脑上装的 AI Agent，勾选要用的那几个。
-- 第二条安装规则 Skill，AI 创建和修改规则时要参考它，同样勾选你的 AI Agent。
+运行 `target/release/mijia-geek-mcp`（Windows 加 `.exe`）。默认通过 stdio 提供离线工具。`--http` 启动共享服务。需要真实网关时，在米家 App 开启自动化极客版，按[网关设置](deploy/README.md#physical-gateway-opt-in)显式启用连接、核对网关身份。服务重启后需重新登录。
 
-装完重启 AI Agent，在米家 App 里取一个新的登录码，对它说：
-
-```
-帮我连接米家网关，登录码是 <登录码>
-```
-
-连上以后直接提需求，比如「客厅有人的时候自动开灯，晚上别太亮」。
-
-<details>
-<summary><b>列表里没有我的 AI Agent？手动添加配置</b></summary>
-
-在 AI Agent 的 MCP 设置里选「手动添加」或「编辑 JSON」，粘贴：
-
-```json
-{
-  "mcpServers": {
-    "mijia-geek": {
-      "command": "npx",
-      "args": ["-y", "oh-my-sage-mcp"],
-      "env": { "GATEWAY_URL": "http://<网关 IP>" }
-    }
-  }
-}
-```
-
-不支持 Skill 的 AI Agent，可以把 [SKILL.md](.agents/skills/mijia-automation/SKILL.md) 的内容贴进它的规则文件（比如 `AGENTS.md`）。其他客户端的写法见 [部署指南](deploy/README.md#客户端配置)。
-
-</details>
-
-### 不想每次重启都输登录码
-
-上面的方式由 AI Agent 按需启动 MCP Server，AI Agent 一退出连接就断了。改成常驻服务后，网关只登录一次，所有 AI Agent 共用。
-
-![三种部署方式：按需启动、本机常驻、私有服务器](docs/images/deploy.webp)
-
-**本机常驻**（自己一台电脑用）：
-
-```bash
-npm install -g oh-my-sage-mcp
-
-# Windows（PowerShell，不需要管理员权限）
-powershell -ExecutionPolicy Bypass -File "$(npm root -g)/oh-my-sage-mcp/deploy/install-local.ps1" -GatewayUrl "http://<网关 IP>"
-# macOS / Linux
-bash "$(npm root -g)/oh-my-sage-mcp/deploy/install-local.sh" -g "http://<网关 IP>"
-
-# 把 AI Agent 的配置换成连接这个服务
-npx -y add-mcp http://127.0.0.1:3790/mcp -g -n mijia-geek
-```
-
-服务开机登录后自动运行，只对本机开放。
-
-**私有服务器 / NAS**（几台电脑共用，或者用豆包工作这类云端 AI Agent）：在服务器上用 Docker 部署，步骤见 [部署指南](deploy/README.md#方式三私有服务器docker)。部署好后，每台电脑运行：
-
-```bash
-npx -y add-mcp http://<服务器 IP>:3790/mcp -g -n mijia-geek --header "Authorization: Bearer <访问密码>"
-```
-
-### 升级与卸载
-
-| 用法 | 升级 | 卸载 |
-|------|------|------|
-| 按需启动 | 把 AI Agent 配置里的 `oh-my-sage-mcp` 写成 `oh-my-sage-mcp@latest`，再重启 AI Agent | 删掉 AI Agent 配置里的 `mijia-geek`（改名前添加的叫 `oh-my-sage`） |
-| 本机常驻 | `npm install -g oh-my-sage-mcp`，再运行一次安装脚本 | 安装脚本加 `-Uninstall`（Windows）或 `-u` 运行，再 `npm uninstall -g oh-my-sage-mcp` |
-| 私有服务器 | 见 [部署指南](deploy/README.md#方式三私有服务器docker) | 在 `deploy` 目录运行 `docker compose down` |
-
-Legacy Skill: `npx -y skills update mijia-automation -g` or `npx -y skills remove mijia-automation -g`. See [upstream release history](https://github.com/allocnode/oh-my-sage/releases) for the existing npm service. Native artifacts require a separate [fork release](https://github.com/lazyalex616/mijia-geek-mcp/releases).
-
----
+- [部署指南](deploy/README.md)涵盖 Docker、本机常驻、升级、回退及客户端示例。
+- 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
+- [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
 ## 写入前一定校验
 
@@ -134,6 +57,8 @@ Legacy Skill: `npx -y skills update mijia-automation -g` or `npx -y skills remov
 
 - **结构校验**：节点之间的连线是否完整，端口是否接对
 - **设备能力校验**：按设备真实的 MIOT Spec 核对属性是否存在、能不能写、取值是否在范围内，引用的变量是否存在
+
+修改已有规则先用 `mijia_get_graph` 读取当前 `hash`，将它作为 `baseHash`。移动卡片或全量重排还要把 `layoutHash` 作为 `baseLayoutHash`，预览也要提供版本。旧卡片 ID 可原样编辑，新卡片只用英文字母和数字。
 
 读写规则用一行一个节点的紧凑文本，设备直接写名称，修改只提交变化的几行，并带上读取时的 hash，规则在这期间被改过就拒绝写入：
 
@@ -309,26 +234,24 @@ off set 客厅吸顶灯 2/1 = false
 登录码只能用一次，不管成功还是失败，用过就作废了。取一个新的再试。
 
 **AI Agent 里看不到 mijia-geek，或者显示连接失败？**
-先核对客户端配置的入口。连接共享服务时检查 `/healthz`、`/mcp` 地址、Host 白名单和访问密码。运行本地程序时用 `mijia-geek-mcp --version` 检查原生版本，或用 `npx -y oh-my-sage-mcp --version` 检查 npm 安装。版本号只能证明程序可以启动。通过客户端调用 `mijia_status` 并指定 `verify=true` 可确认网关是否响应。
+本机运行 `mijia-geek-mcp --version` 检查安装路径。共享服务分别检查 `/healthz`、`/mcp`、Host 白名单和令牌，再用 `mijia_status` 的 `verify=true` 核对真实网关。
 
 **连不上网关？**
 确认电脑（或服务器）和网关在同一个局域网，地址是 `http://` 加网关 IP，并且「自动化极客版」已开启。
 
 **AI 说创建规则需要 Skill？**
-运行安装里的第二条命令，再重启 AI Agent。
+将仓库的 `.agents/skills/mijia-automation` 目录安装到客户端的技能目录并刷新客户端。
 
 ---
 
 ## 参与贡献
 
-Rust 变更请执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --workspace --locked`。旧版 TypeScript 使用 `npm run lint` 和 `npm run test:unit`。测试只使用模拟网关。
+Rust 变更请执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --workspace --locked`。测试只使用模拟网关。
 
 ```
 .agents/skills/mijia-automation/  规则 Skill
 crates/       Rust 规则、服务、网关、状态、MCP 和命令行
 tests/fixtures/  合成样本、工具接口和兼容性检查
-src/core/     网关客户端、工具、校验、排版
-src/mcp/      MCP Server（stdio / Streamable HTTP）
 deploy/       常驻服务脚本与 Docker，见 deploy/README.md
 ```
 

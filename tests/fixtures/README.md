@@ -6,9 +6,7 @@ All identifiers and records here are synthetic. These are source-level contracts
 
 The npm metadata for `oh-my-sage-mcp@0.2.0` identifies `6c3515998fef8e2be4dd83e33aa20fecc7a44a67` as `gitHead`. This is the upstream source reference. The reviewed fork removed the web runtime at `e598e5c1f07c203fb4bda7084b6977e5c0ebff9f`. Its local maintenance edits are identified below independently of Git staging. These are not claims about a running installation or a byte comparison of the published tarball.
 
-Each digest is SHA-256 of the concatenation, in ascending relative path order, of UTF-8 slash-separated path, NUL, and the 32 raw SHA-256 bytes of that file in UTF-8 without BOM with CRLF normalized to LF.
-
-Run `node tests/fixtures/verify-sources.mjs` to compare all four groups with the working copy. A mismatch prints a proposed row for review and fails the check. The command never updates the snapshot.
+The following historical rows describe [4cfe6af](https://github.com/lazyalex616/mijia-geek-mcp/tree/4cfe6af). Each digest covers sorted UTF-8 paths, NUL separators and raw SHA-256 digests of sources normalized to LF without a BOM. These paths no longer exist in the native tree.
 
 | Sources | Files | SHA-256 |
 | --- | ---: | --- |
@@ -38,17 +36,17 @@ Static review establishes the intended shapes. Offline transport, gateway, packa
 
 ## Schema reference
 
-`mcp/generate.mjs` statically walks the TypeScript syntax tree and converts only declarative schema nodes with the lockfile's Zod 3 converter and the MCP SDK 1.29.0 options. It does not import server code. `node tests/fixtures/mcp/generate.mjs` compares the snapshot. `--write` creates the missing JSON fixture exclusively. `mcp/calls.json` contains paired synthetic requests and results. Schema checks do not establish client interoperability. The generator is transition-only; the JSON is the durable reference.
+`mcp/catalog.json` is the runtime input and output contract. It began as a declaration-only snapshot from the prior SDK. The native patch schema accepts existing special-character IDs in `upsert`. The service enforces the stricter creation rule using the original graph. `mcp/calls.json` preserves example requests and exact replies.
 
-`mcp/legacy-client.mjs` is an executable acceptance case for the manual native rehearsal. It uses the locked reference SDK as an external client of the staged executable, negotiates `2025-03-26` and `2025-06-18` over stdio and loopback HTTP, compares all 32 tool definitions and disconnected calls, and checks validation, temporary draft operations, health and teardown. It creates an isolated state directory and proposes no gateway login. This is an executable test. All four initial two-tool exchanges passed before discovery expanded. [Offline verification](../../docs/native-offline-verification.md) records the subsequent 32-tool run. The client and its npm dependencies stay outside native artifacts.
+`mcp/package.py` starts the packaged executable offline in isolated state. It compares all 32 schemas, checks negotiated versions `2025-03-26` and `2025-06-18` over stdio and HTTP, and exercises status, validation, duplicate draft edits, health checks and teardown. Rust integration tests also cover synthetic connected reads and writes. The previous SDK's acceptance tests remain in the reference revision.
 
 ## Rule reference
 
-`rules/cards.json` is an interchange corpus of cards, including intentionally disconnected examples. It is not a deployable automation. The reference is `src/core/tools/ruleText.ts` (port maps, aliases, day filters, raw fallback), `ruleNote.ts` and `tests/core/ruleText.test.ts`. The extra nodes require lossless fallback. `rules/revisions.json` contains canonical strings and SHA-256 prefixes calculated independently using ECMAScript property ordering and number formatting. `rules/demo.rule` corresponds to the `demo` graph in the fake-hub corpus; positions belong to the hub, outside the text body.
+`rules/cards.json` is an interchange corpus of cards, including intentionally disconnected examples. It is not a deployable automation. The implementation is under `crates/mijia-rules/src/text/` and `notes.rs`. The extra nodes require lossless fallback. `rules/revisions.json` contains canonical strings and SHA-256 prefixes calculated independently using ECMAScript property ordering and number formatting. `rules/demo.rule` corresponds to the `demo` graph in the fake-hub corpus; positions belong to the hub, outside the text body.
 
 ## Hub reference
 
-The offline adapter comparison uses `node tests/fixtures/hub/verify-wire.mjs` with the locked TypeScript reference and Node libraries. Its deterministic inputs live only in the test context. The Rust transport checks the corresponding frames in `wire.json` with an in-memory peer. The `pending.json` file is a single synthetic deletion awaiting read-back. It is used only in private rehearsal directories and disposable volumes.
+The synthetic frames in `hub/wire.json` were independently verified before retirement. Rust tests exercise these fixed inputs offline. `hub/pending.json` contains a synthetic deletion awaiting read-back. Keep these fixtures out of production volumes.
 
 `hub/scenarios.json` lists significant RPC events and the exact allowed mutation sequence for each scenario. Extra read-only checks may occur. Resolve `body` against the named graph or variable; `.nodes` denotes a split detail response `{id,nodes}` and `.cfg` a list entry. `rename` overrides only the title. An `applied` flag describes the simulated peer and is hidden from the caller. Use a synthetic millisecond clock starting at 1. No network endpoint or authenticator is needed.
 

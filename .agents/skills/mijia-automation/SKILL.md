@@ -79,7 +79,7 @@ video → ui-sample → graph-diff → local-tested → gateway-roundtrip → ru
 
 1. 查看当前 MCP 工具列表是否包含上述专用变量工具。
 2. 工具缺失时检查运行中的 MCP 是否为旧构建；源码新增工具后必须重新构建并重启 MCP，当前进程不会动态注册新工具。
-3. 检查 `src/core/tools/variable.ts`、`src/mcp/tools/variable.ts` 和实际运行的 `dist`，确认功能是未实现、未构建还是未加载。
+3. 查看 `crates/mijia-mcp/src/tools/`、`crates/mijia-service/src/commit.rs` 和运行中服务的版本，确认工具已加载。
 4. `mijia_set_variable` 返回变量不存在时，改用 `mijia_create_variable`，不要尝试用规则节点自动创建。
 5. `mijia_call_api` 拒绝 `createVar` 等写方法时，改用专用工具，不要放宽通用工具的只读白名单。
 6. 若怀疑功能曾存在但被回归删除，检查 Git 历史或 Session 中的真实工具调用记录，再下结论。
@@ -212,8 +212,7 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
    - `name` / `enable`：改名或启停，与上面的节点改动一起写入，只保存一次。
 4. **不必再单独校验和回读**：写入前已做结构与设备能力两项校验；返回值里的 `diff` 就是改动节点写入后的文本，`warnings` 列出本次新出现的结构警告（如一个输入接了多条线）和日期过滤变化，警告不阻止写入，但应向用户说明。
 5. **交付前看布局**：返回值的 `layout` 列出重叠、可能重叠、穿卡连线数和交叉估计；需要确认坐标确实存进网关时传 `verifyLayout:true`（多一次网关往返），结果在 `savedPositionsVerified`。有问题先修再交付，修不了就如实报告。也可随时用只读的 `mijia_check_layout {id}` 检查，或带上 `positions` / `layout` 预览效果。穿卡和交叉是估计值，不代表原生网页实际显示，只用来判断是否好维护。保存会整条重写规则，网关可能重新加载规则，进行中的延时不保证延续，挪卡片也一样。
-6. **改动很大**：用 `scripts/rules.mjs pull` 把规则拉成本地文件，用普通文件编辑只改需要的行，再 `push`（服务端为 `mijia_put_graph_text`）。
-   The unreleased native equivalent is `mijia-geek-mcp rules pull <id>` followed by `mijia-geek-mcp rules push <file> --dry-run`. Keep the original `.rule` ID, base and layout headers. Confirm the selected HTTP server exposes the corresponding tools before use. A real push needs an approved change.
+6. **改动很大**时使用 `mijia-geek-mcp rules pull <id>` 拉取规则，保留文件头和原 ID。修改正文后先运行 `mijia-geek-mcp rules push <file> --dry-run`，获准后再正式提交。
 7. **看执行情况**：`mijia_get_log {graph, minutes}`；先用 `summary:true` 看各节点执行次数，找出执行链断在哪一步。
 8. `mijia_patch_graph`, `mijia_put_graph_text`, `mijia_update_graph` (full replacement), `mijia_toggle_graph` and `mijia_delete_graph` all require `baseHash` from a fresh `mijia_get_graph` read, including previews. On conflict, reread and reconsider the intended edit. Never substitute a hash from an error. The content revision excludes positions, name and enabled state; check metadata explicitly and include `baseLayoutHash` for moves and full layout.
 
@@ -258,3 +257,9 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - [完整节点定义与校验规则](references/mijia-complete-reference.md)
 - [规则文本格式](references/rule-text-format.md)
 - [知识索引](references/index.md)
+
+## 旧节点与写入恢复
+
+- 旧卡片沿用原 ID。带特殊字符的节点优先用 `merge` 或 `positions`，紧凑文本出现 `raw` 时保留原始字段。若一个端口字符串能指向两个不同节点，先核对画布，不要猜测目标。
+- 遇到部分完成或结果不明，先用 `mijia_get_graph` 读取当前卡片和连线，按作用域调用 `mijia_get_variables`。区分保留的占位规则、已创建的变量和最终保存的卡片。不要重发或主动清理未确认的资源。先前操作已核实的提示只针对上次操作。
+- 读取设备时区分型号、属性数据格式和在线状态。若有 `typeError`，报告具体服务与属性的编号、原始格式及缺失依据，不把它猜成数字。

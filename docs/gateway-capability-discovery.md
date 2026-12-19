@@ -1,13 +1,13 @@
 # 网关能力发现方法
 
-> 维护者文档：需要本仓库的 `ref/` 参考代码和 `src/` 源码，不随 Skill 分发。用户侧 Agent 需要的固件变化结论在 Skill 的 [gateway-firmware.md](../.agents/skills/mijia-automation/references/gateway-firmware.md)。
+> 维护者文档：需要本仓库的 `ref/` 参考代码和 `crates/` 源码，不随 Skill 分发。用户侧 Agent 需要的固件变化结论在 Skill 的 [gateway-firmware.md](../.agents/skills/mijia-automation/references/gateway-firmware.md)。
 
 这套流程用于发现网关已经支持、但当前 Core/MCP 尚未封装的能力。目标是形成可复核的证据链，而不是试猜接口名。
 
 ## 证据优先级
 
 1. **米家前端参考代码**：搜索仓库 `ref/` 中前端 bundle 实际调用的方法名、参数和响应处理。
-2. **项目现有封装**：搜索 `src/core/` 和 `src/mcp/`，确认该方法是已封装、部分封装还是完全缺失。
+2. **项目现有封装**：搜索 `crates/mijia-service/` 和 `crates/mijia-mcp/`，确认该方法是已封装、部分封装还是完全缺失。
 3. **真实规则与设备能力**：读取现有规则和 `mijia_get_device`，从网关已保存对象反推节点结构、URN、字段和值域。
 4. **安全的原始 API 验证**：只读方法可通过 `mijia_call_api` 验证。写入、删除和未知方法不能通过放宽白名单试探。
 5. **专用工具的最小可逆实验**：确认写 API 后先实现类型化 Core 包装和专用 MCP 工具，再用临时对象验证完整生命周期并清理。
@@ -17,11 +17,11 @@
 ## 从证据到实现
 
 1. 在 `ref/` 搜索功能关键词及候选方法名，例如 `createVar`、`deleteVar`、`getVarConfig`、`getVarValue`。
-2. 搜索所有 `gateway.callApi(...)` 和 `server.registerTool(...)`，列出现有 API 与 MCP 工具。
+2. 搜索所有 `ReadMethod`、`WriteMethod` 和 `tests/fixtures/mcp/catalog.json`，列出现有 API 与 MCP 工具。
 3. 对两份清单做差集，确认缺口，不要重复实现已有功能。
 4. 从前端调用点提取真实参数结构，不凭方法名猜参数。
-5. 在 `src/core/tools/` 添加最小包装，遵循 `{ success, data/error }` 返回约定。
-6. 在 `src/mcp/tools/` 注册专用工具并做输入校验。高风险写操作不要加入通用 `mijia_call_api` 白名单。
+5. 在 `crates/mijia-service/src/` 添加最小包装，沿用 `Result` 和现有错误分类。
+6. 在 `crates/mijia-mcp/src/tools/` 注册专用工具并做输入校验。高风险写操作不要加入通用 `mijia_call_api` 白名单。
 7. 导出新函数、运行类型检查和 MCP 构建，然后重启 MCP。工具列表在进程启动时固定，旧进程看不到新注册工具。
 8. 用临时对象执行创建、读取配置、读取值、修改、回读、删除、确认不存在的完整测试。
 9. 把实测约束写入 Schema、测试和 Skill，避免后续模型重复试错。

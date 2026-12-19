@@ -115,3 +115,8 @@ The service SHALL distinguish a confirmed save, a definite rejection, partial su
 - **WHEN** a prerequisite read is rejected after an acknowledged creation
 - **THEN** no compensation runs and the service reports partial completion with the affected identifiers
 - **AND** accepting a partial outcome requires the exact reviewed record and a matching read on the original hub
+
+#### Scenario: A deleted graph and its empty local scope are already settled
+- **WHEN** an ordinary rule deletion has an intermediate record and read-back on the original hub confirms the graph is absent before and after checking its local scope
+- **THEN** the service may clear only that exact record if the scope is absent or empty, without submitting another change
+- **AND** a remaining variable, unreadable response, replacement hub or changed record must prevent automatic clearance

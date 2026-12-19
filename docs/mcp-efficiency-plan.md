@@ -38,16 +38,16 @@
 
 | 内容 | 位置 |
 |---|---|
-| 紧凑文本格式（编码、解码、无损兜底、设备名称解析、`@tts`/`@pulse` 宏、`var` 声明） | `src/core/tools/ruleText.ts`，说明见 `.agents/skills/mijia-automation/references/rule-text-format.md` |
-| 备注 Markdown 互转与段落操作（追加、替换、变更记录、自动调整高度） | `src/core/tools/ruleNote.ts` |
-| `mijia_get_graph` 新增 `format:"text"`、`focus`/`depth`、`ifNoneMatch` | `src/mcp/tools/graph.ts` |
-| `mijia_patch_graph` 新增 `add`（重名拒绝）、`replace`（不存在拒绝）、`note`、`variables`、`dryRun`，返回改动明细文本 | `src/core/tools/graphText.ts` |
-| `mijia_create_graph` 支持 `text` | `src/mcp/tools/graph.ts` |
+| 紧凑文本格式（编码、解码、无损兜底、设备名称解析、`@tts`/`@pulse` 宏、`var` 声明） | `crates/mijia-rules/src/text/`，说明见 `.agents/skills/mijia-automation/references/rule-text-format.md` |
+| 备注 Markdown 互转与段落操作（追加、替换、变更记录、自动调整高度） | `crates/mijia-rules/src/notes.rs` |
+| `mijia_get_graph` 新增 `format:"text"`、`focus`/`depth`、`ifNoneMatch` | `crates/mijia-mcp/src/tools/` |
+| `mijia_patch_graph` 新增 `add`（重名拒绝）、`replace`（不存在拒绝）、`note`、`variables`、`dryRun`，返回改动明细文本 | `crates/mijia-service/src/plan.rs` |
+| `mijia_create_graph` 支持 `text` | `crates/mijia-mcp/src/tools/` |
 | 新工具 `mijia_put_graph_text`：用完整文本替换规则 | 同上 |
 | 新工具 `mijia_query_rules`：按变量、设备属性、节点类型跨规则查询 | 同上 |
 | 新工具 `mijia_get_log`：按规则、节点、时间过滤日志，可只看执行次数 | 同上 |
-| 规则文件同步脚本 `pull`/`push`/`status` | `scripts/rules.mjs` |
-| 在线往返检查脚本 | `scripts/check-rule-text.mts` |
+| 规则文件同步脚本 `pull`/`push`/`status` | `crates/mijia-geek-mcp/src/files.rs` |
+| 在线往返检查脚本 | `mijia-geek-mcp rules check` |
 
 实测（40 条规则、795 个节点）：
 

@@ -4,6 +4,10 @@
 
 实测 40 条规则（795 个节点）都能做到「JSON 转文本再转回 JSON」完全一致。文本体积约为 `mijia_get_graph` 默认 JSON 摘要的一半，写入时只需写有意义的部分，通常是同等 JSON 的五分之一左右。
 
+## 旧节点标识
+
+新卡片 ID 只使用英文字母和数字。旧卡片可以沿用原来的点号、横线、下划线和中文等字符。编辑带空格的旧 ID 时，在 `replace` 中使用 JSON 双引号。连线以最后一个点号区分节点和端口。出现简写无法无损表达的分隔符时保留 `raw` 格式。若整串恰好也是另一张卡片的 ID，或扩展端口本身包含点号，先核对原始连线，避免误删。
+
 ## 哪里用到
 
 | 用途 | 方式 |
@@ -11,7 +15,7 @@
 | 读取规则 | `mijia_get_graph {id, format:"text"}` |
 | 只看某几个节点及其上下游 | `mijia_get_graph {id, focus:["saveVol"], depth:1}` |
 | 新增、替换节点 | `mijia_patch_graph {id, baseHash, add:"...", replace:"..."}` |
-| 整条规则替换 | `mijia_put_graph_text {id, baseHash, text}`，或本地 `scripts/rules.mjs push` |
+| 整条规则替换 | `mijia_put_graph_text {id, baseHash, text}`，或本地 `mijia-geek-mcp rules push` |
 | 跨规则查询的返回结果 | `mijia_query_rules` 的 `lines` |
 | 写入后的改动明细 | `mijia_patch_graph` 返回的 `diff` |
 
@@ -81,7 +85,7 @@ wait delay 1.5s -> speak, restDelay
 
 ## 注释
 
-整行以 `#` 开头（前面可以有空格）的行是注释，解析时跳过，可以写在任意两行节点之间。注释不会保存到网关：`mijia_get_graph` 读回、`scripts/rules.mjs push` 写入后刷新本地文件时都不再有注释，需要长期保留的说明请写进备注（`<<< ... >>>`）。行尾注释不支持（`#` 及其后的内容会被当作参数）；备注块内部以 `#` 开头的行是备注正文，不是注释。
+整行以 `#` 开头（前面可以有空格）的行是注释，解析时跳过，可以写在任意两行节点之间。注释不会保存到网关：`mijia_get_graph` 读回、`mijia-geek-mcp rules push` 写入后刷新本地文件时都不再有注释，需要长期保留的说明请写进备注（`<<< ... >>>`）。行尾注释不支持（`#` 及其后的内容会被当作参数）；备注块内部以 `#` 开头的行是备注正文，不是注释。
 
 ## 备注
 
@@ -135,22 +139,19 @@ var $R.at number 0 "清空时间"
 
 宏只是写入时的展开，网关里保存的仍是普通节点，读回来时显示为展开后的节点。
 
-## 规则文件同步（仅限仓库克隆 + HTTP 模式）
+## 规则文件同步
 
-本节只适用于克隆了 mijia-geek-mcp（原 oh-my-sage）仓库、且 MCP 服务以 HTTP 模式运行的情况：`scripts/rules.mjs` 不在 npm 包和 Skill 里，stdio 模式也没有可供脚本调用的 HTTP 地址。
-
-MCP 服务可能运行在其他机器上，读不到本机文件，所以同步脚本在本机运行，通过 HTTP 调用 MCP：
+在本机运行原生命令，连接已登录的 HTTP 服务。私有令牌通过客户端环境变量 `OH_MY_SAGE_TOKEN` 传入。默认 stdio 进程没有 HTTP 地址。
 
 ```bash
 export OH_MY_SAGE_URL=http://127.0.0.1:3790/mcp
-export OH_MY_SAGE_TOKEN=<MCP_AUTH_TOKEN>
 
-node scripts/rules.mjs pull                 # 拉取全部规则到 ./rules/<规则ID>.rule
-node scripts/rules.mjs push rules/123.rule --dry-run   # 预览改动
-node scripts/rules.mjs push rules/123.rule  # 写入，并用网关返回的规范文本刷新本地文件
-node scripts/rules.mjs status               # 检查网关上的规则是否被改过
+mijia-geek-mcp rules pull                 # 拉取全部规则到 ./rules/<规则ID>.rule
+mijia-geek-mcp rules push rules/123.rule --dry-run   # 预览改动
+mijia-geek-mcp rules push rules/123.rule  # 写入，并用网关返回的规范文本刷新本地文件
+mijia-geek-mcp rules status               # 检查网关上的规则是否被改过
 ```
 
-文件头记录了规则 ID 和拉取时的 hash。网关上的规则在此期间被改过（例如在米家 App 里改过）时，push 会拒绝写入，需要先重新 pull。
+文件头记录了规则 ID 和拉取时的 hash。网关上的规则在此期间被改过（例如在米家 App 里改过）时，push 会拒绝写入，请先拉到另一个目录比较，保留本地未提交的改动。
 
 建议把 `rules/` 放进一个私有 git 仓库：写入前能看清 diff，改坏了也能退回。规则文件里有设备 ID，不要提交到公开仓库。

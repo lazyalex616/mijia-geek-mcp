@@ -1,6 +1,6 @@
 # Tasks
 
-Every path is relative to the repository root unless a crate is named. Follow the standing authorization in [AGENTS.md](../../../AGENTS.md) for local implementation, isolated tests, builds, commits, pushes and CI on the personal fork's `refactor/remove-web` branch. Use synthetic data, isolated state and fake peers for tests. Keep live hardware actions, release, cutover, retirement and archival separate.
+Every path is relative to the repository root unless a crate is named. Follow the standing authorization in [AGENTS.md](../../../AGENTS.md) for local implementation, isolated tests, builds, commits, pushes and CI on the personal fork's `refactor/remove-web` branch. Use synthetic data, isolated state and fake peers for tests. Keep live hardware actions, release, cutover and archival separate.
 
 ## 1. Freeze compatibility before changing runtimes
 
@@ -57,13 +57,13 @@ Every path is relative to the repository root unless a crate is named. Follow th
 - [x] 7.1 Require `cargo fmt --all -- --check`, `cargo check --workspace --locked --all-targets` and `cargo clippy --workspace --all-targets --locked -- -D warnings` to pass in the approved build environment. Confirm there are no unexpected dependencies from the rules crate to infrastructure.
 - [x] 7.2 Require operator or approved CI evidence for `cargo test --workspace --locked`, protocol fixtures, client compatibility, shutdown, crash recovery and packaged binaries. Check an offline workload matching `docs/mcp-efficiency-plan.md` for call counts, payload size, memory and latency; explain every significant regression using comparable measurements.
 - [x] 7.3 Rehearse replacement and rollback in an isolated environment. Verify a single active writer, retained drafts, unchanged client endpoints and explicit handling of pending writes. Record the hardware compatibility sign-off as a separate operator gate without conducting live device tests in this workflow.
-- [ ] 7.4 After explicit acceptance, retire superseded runtime sources, npm-only build scripts, old CI jobs and redundant dependencies in the native line. Verify a clean build and packaged execution without Node, confirm coverage has moved to native tests, and retain compatibility fixtures, attribution and the previous published release.
+- [x] 7.4 After explicit acceptance, retire superseded runtime sources, npm-only build scripts, old CI jobs and redundant dependencies in the native line. Verify a clean build and packaged execution without Node, confirm coverage has moved to native tests, and retain compatibility fixtures, attribution and the previous published release.
 
 ## Workflow follow-up
 
 - The owner approved routine isolated testing, the Linux test VM, branch commits and pushes, packaging and five-platform CI including macOS and retries. See [verification evidence](../../../docs/native-offline-verification.md) for actual service manager checks and their limits. Linux amd64 and native ARM64 containers passed replacement. The approved deployment passed read-only verification. Keep physical writes outside these tests and require explicit deployment opt-in, endpoint binding and verified device identity.
 
-- The operator must separately accept the migration before 7.4. Do not remove the fallback runtime or use published tags during rehearsal.
+- The owner explicitly approved 7.4 and replacement of the designated service. The native implementation, Docker target, installers and CI use the Rust binary. Historical TypeScript paths above refer to the [pre-retirement snapshot](https://github.com/lazyalex616/mijia-geek-mcp/tree/4cfe6af). Preserve that history, the compatibility fixtures and the previous public package.
 
 - Keep the change open until the implementation has been reviewed. Archive only on request after the acceptance evidence is available.
 - Use `mijia-geek-mcp` for native assets. Only `lazyalex616/mijia-geek-mcp` is an eligible GitHub release destination. Publishing, deployment and service switches still need separate approvals. Leave the upstream project, its issues and the published npm package alone.

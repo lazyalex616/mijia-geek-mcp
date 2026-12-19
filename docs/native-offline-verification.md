@@ -1,5 +1,24 @@
 # Native offline verification
 
+## Native-only deployment
+
+At [84b0e78](https://github.com/lazyalex616/mijia-geek-mcp/tree/84b0e78), the six private Rust crates supply the complete service, CLI and recovery store. [The native rehearsal](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50470055384) builds the current workspace and exercises packaged binaries with a standard-library [Python wire client](../tests/fixtures/mcp/package.py). No SDK or script runtime is shipped. The native image is built from Rust sources, the lockfile, the embedded JSON catalog and the license.
+
+Windows passed 159 Rust cases plus the process helper invoked by its parent test. The new service was checked locally as a headless Windows task and as an actual systemd user service on Ubuntu. Linux checks used the executable extracted from the tested production image, compared its digest, verified startup, queried status without a hub and removed the disposable service. The non-root container rehearsal replaces the service and checks that the private volume retains a draft and a pending record unchanged.
+
+The operator authorized removal of the former runtime. The previous native image remains available for rollback. On the approved NAS the service kept its interface, access controls, private hub binding and volume. A fresh login and inventory, rule and variable reads succeeded. File checks verified the saved rules without editing them. Capability checks distinguish missing device references and outdated model URNs from unknown property formats. No household data is included here.
+
+| Native coverage | Cases |
+|---|---|
+| Device definitions | Supported integer bounds, hexadecimal string literals, missing format, unknown vendor data, action arguments, missing models, online state and fallback labels |
+| Graph editing | Saved special-character IDs, ambiguous wires, unknown fields, revisions, ordering, coordinates, text round trips and disabled placeholders |
+| Recovery | Concurrent ownership, empty orphan locks, live or nonempty lock preservation, partial deletion read-back, stale evidence and unconfirmed writes |
+| Network and CLI | Common gateway address parser, two protocol versions over two transports, health, session handling, structured results and independent file updates |
+
+## Earlier migration measurements
+
+The sections below refer to older binaries and archived comparison tools. Historical counts are per revision. Test totals from different languages measure different cases.
+
 On 2026-12-19 we verified the fork on Windows x64 (Rust 1.99.1, Node 26.12.1) and Ubuntu 26.10 x64 (Rust 1.100.1, Node 26.14.0). We tested the extracted release builds of `0.2.0-dev.1` with the locked MCP SDK 1.29.0. All hub peers, drafts and rule files were synthetic.
 
 ## Maintenance verification on 2026-12-19
@@ -9,7 +28,7 @@ The [native rehearsal for 8f07a6c](https://github.com/lazyalex616/mijia-geek-mcp
 - A disposable Windows task launched a binary from a path with spaces through `conhost --headless`. The task used a limited interactive principal, a logon trigger and a one-minute watchdog. Neither host nor child had a visible main window. The child's PID owned the loopback listener. Authenticated CLI status was disconnected. Uninstallation removed the task, configuration, listener and process. Startup was invoked by Task Scheduler in the existing session. We did not sign out of the user's desktop.
 - On Ubuntu, the extracted x64 CI package passed both checksum checks and the actual systemd user installer. We checked the generated unit, its private mode, enablement, active state, executable, user ID, authenticated status and removal of the unit, process, enablement link and port binding.
 - On macOS, the [launchd test](../tests/install/launchd.sh) checked the packaged binary, a path with spaces, plist mode and syntax, RunAtLoad, running job, secret redaction, authenticated CLI status and removal on a disposable runner. Both Linux architectures passed the isolated container replacement check on native runners.
-- The updated file client checked all rules on the approved pilot through reads only. Keep deployment details and gateway data outside the repository. Production uses the earlier native build until a separate cutover.
+- The updated file client checked all rules on the approved pilot through reads only. Keep deployment details and gateway data outside the repository. The subsequent cutover is recorded above.
 
 For a repeat of the Windows workload, the median across 36 six-call sequences was 35.11 ms in Rust and 7.72 ms in TypeScript. The corresponding peak working sets were 16.86 and 112.09 MiB. Timing varies with local storage and host activity. These samples do not isolate individual code changes.
 
@@ -46,7 +65,7 @@ The same six-call workload was run with three processes and 12 measured sequence
 
 | OpenSpec tasks | Executed cases and observations |
 | --- | --- |
-| 2.3, 3.2, 3.3 | [Legacy client](../tests/fixtures/mcp/legacy-client.mjs) verified the server name, build version, negotiated protocol, schemas, disconnected calls, inline validation, draft creation, duplicate append and discard. [Transport cases](../crates/mijia-mcp/tests/compat.rs) exercised fake login, status, saved-rule reads and disconnect through both transports. Two HTTP clients shared the fake login. One idle session expired while a stream survived. [HTTP cases](../crates/mijia-mcp/tests/http.rs) checked hosts, bearer access, 413 responses and health checks. |
+| 2.3, 3.2, 3.3 | [Legacy client](https://github.com/lazyalex616/mijia-geek-mcp/blob/4cfe6af/tests/fixtures/mcp/legacy-client.mjs) verified the server name, build version, negotiated protocol, schemas, disconnected calls, inline validation, draft creation, duplicate append and discard. [Transport cases](../crates/mijia-mcp/tests/compat.rs) exercised fake login, status, saved-rule reads and disconnect through both transports. Two HTTP clients shared the fake login. One idle session expired while a stream survived. [HTTP cases](../crates/mijia-mcp/tests/http.rs) checked hosts, bearer access, 413 responses and health checks. |
 | 2.5, 3.1 | [Revision tests](../crates/mijia-rules/tests/revision.rs) matched canonical bytes and both revisions. [RPC](../crates/mijia-gateway/src/rpc.rs) and [session](../crates/mijia-gateway/src/session.rs) tests exercised reordered replies, same-ID pushes, late replies, queue limits, cancellation, deadlines and failed connection replacement using synthetic peers. |
 | 4.6, 5.7 | [Inventory](../crates/mijia-service/tests/inventory.rs), [queries](../crates/mijia-service/tests/query.rs) and the MCP cases checked focus, missing IDs, incomplete scans, device detail, variables, log counts, read allowlist, output schemas, revisions, byte limits and write receipts. The six frozen exchanges are compared after negotiation, where rmcp serializes the result for the peer's protocol. |
 | 5.3–5.6 | [Coordinator tests](../crates/mijia-state/tests/commit.rs) and [planning tests](../crates/mijia-service/tests/plan.rs) covered competing edits, independent reads, stale bases, no-op suppression, disabled placeholders, partial batches, rejection, missing receipts and restart recovery. The ten-second device-detail budget is checked using a virtual clock. |
@@ -58,13 +77,13 @@ The TypeScript reference produced the same fixed frames as the checked-in corpus
 
 Windows and Linux tests verified private state, concurrent owners, interrupted replacement, byte preservation, recovery after a child process exited and retained draft IDs. A Windows directory with a private inherited ACL preserved its single-account access across replacement and restart. Unix tests rejected nonprivate files and symlinks. The Windows test does not guarantee privacy of a caller-selected shared parent.
 
-[Rollback rehearsal](../tests/rehearsal/rollback.mjs) used an integrity-checked copy of the published npm release 0.2.0. It stopped each temporary process before starting the next on the same loopback endpoint. The old service wrote a draft, the new one extended it and created another, and the old service read and extended the drafts again. A native restart preserved the pending operation byte for byte. The rehearsal refused to start the older writer with a nonempty journal. This guard belongs to the rehearsal. A live operator must explicitly check outstanding operations before rollback.
+[Rollback rehearsal](https://github.com/lazyalex616/mijia-geek-mcp/blob/4cfe6af/tests/rehearsal/rollback.mjs) used an integrity-checked copy of the published npm release 0.2.0. It stopped each temporary process before starting the next on the same loopback endpoint. The old service wrote a draft, the new one extended it and created another, and the old service read and extended the drafts again. A native restart preserved the pending operation byte for byte. The rehearsal refused to start the older writer with a nonempty journal. This guard belongs to the rehearsal. A live operator must explicitly check outstanding operations before rollback.
 
 Windows and Git Bash installer tests used fake scheduling commands. Ubuntu verified the generated unit and ran its command in a transient user service, checked disconnected status, stopped the service and verified port release. Actual login startup, macOS and the complete package and container matrix remain separate checks.
 
 ## Comparable offline workload
 
-[Workload driver](../tests/rehearsal/workload.py) ran three separate processes per implementation on each OS. Each process performed one warm-up and 12 measured sequences. A sequence creates a 13-card rule, reads it, adds six cards plus a local variable and a note, reads it again, scans 40 rules with 795 cards, then deletes the test rule. Both implementations used the same synthetic inputs and stdio. The TypeScript baseline is this branch's compiled code. Rust used the real file journal and a simulated hub. No model inference or gateway network delays are included.
+[Historical comparison driver](https://github.com/lazyalex616/mijia-geek-mcp/blob/4cfe6af/tests/rehearsal/workload.py) ran three separate processes per implementation on each OS. Each process performed one warm-up and 12 measured sequences. A sequence creates a 13-card rule, reads it, adds six cards plus a local variable and a note, reads it again, scans 40 rules with 795 cards, then deletes the test rule. Both implementations used the same synthetic inputs and stdio. The TypeScript baseline is this branch's compiled code. Rust used the real file journal and a simulated hub. No model inference or gateway network delays are included.
 
 | Platform | Implementation | Ready, ms | Six calls, ms | Peak working set, MiB | Response bytes | Display text bytes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -77,19 +96,15 @@ Ready time includes initialization and tool discovery. Ready and peak memory are
 
 Filtering before rendering reduced a Windows variable scan from 7.09 ms in the initial run to 0.25 ms in the final runs. A confirmed final write outside a draft can clear the original reservation directly. This reduced the number of persistent updates per sequence from 13 to 10. If that clear fails, the next request only reconciles the existing reservation. Draft receipts and intermediate checkpoints remain durable.
 
-## Reproduction and limits
+## Reproducing the current checks
 
-Use a fresh temporary directory for each approved run. Set `OH_MY_SAGE_STATE_DIR` and temporary-file variables inside it, remove inherited gateway, session, token and proxy settings, and use cached dependencies with Cargo and npm offline. The local run restricted Node connections to loopback. Run the following from the worktree in an isolated environment with the installed build tools available.
+Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and do not supply credentials or real endpoints. Python 3.11+ is used for rehearsal scripts. Adjust executable suffixes for Windows.
 
-```powershell
+```sh
 cargo test --locked --workspace --no-fail-fast
-npm run test:unit
-cargo build --locked --offline --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-node tests/fixtures/hub/verify-wire.mjs
-node tests/fixtures/mcp/legacy-client.mjs target/release/mijia-geek-mcp.exe 0.2.0-dev.1
-node tests/rehearsal/rollback.mjs target/release/mijia-geek-mcp.exe <extracted-npm-package>
-node node_modules/typescript/bin/tsc -p tsconfig.mcp.json --outDir <temporary-build-directory>
-python tests/rehearsal/workload.py <temporary-build-directory> target/release/examples/offline_workload.exe
+cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.2.0-dev.2
+python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 
-The adapter clears its own HTTP POST buffer, without making guarantees about third-party buffers. Keep the hardware gate and final runtime retirement independent of these results.
+The workload uses a synthetic peer. A timing difference between runs alone does not establish a code-level speedup. Testing a mock write does not exercise physical device behavior.

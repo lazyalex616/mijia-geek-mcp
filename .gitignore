@@ -1,7 +1,6 @@
-# Dependencies
+# Exclude legacy installs and temporary rehearsal output
 node_modules/
-.pnp
-.pnp.js
+/work/
 
 # Testing
 coverage/
@@ -15,18 +14,10 @@ dist/
 .DS_Store
 *.pem
 
-# Debug
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
 # Local env files
 .env
 .env.*
 !deploy/.env.example
-
-# TypeScript
-*.tsbuildinfo
 
 # IDE
 .idea/
@@ -37,7 +28,7 @@ yarn-error.log*
 # OS
 Thumbs.db
 
-# Local rule files exported by scripts/rules.mjs (contain device IDs)
+# Local rule files exported by the native CLI (contain device IDs)
 /rules/
 *.rule
 !tests/fixtures/rules/*.rule
