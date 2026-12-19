@@ -8,6 +8,7 @@ pub struct Gateway {
     pub address: Option<String>,
     pub connector: Option<WebSocketConnector>,
     pub camera: Option<Camera>,
+    pub automatic: Option<crate::account::Automatic>,
 }
 
 pub enum Command {
@@ -81,6 +82,7 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
         None
     };
     let gateway = Gateway {
+        automatic: crate::account::configured(&env, address.as_deref(), connector.is_some())?,
         address,
         connector,
         camera: crate::camera::configured(&env)?,
@@ -108,6 +110,8 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_HTTP_PORT"
                 | "GATEWAY_URL"
                 | "MCP_AUTH_TOKEN"
+                | "MIJIA_AUTO_LOGIN"
+                | "MIJIA_ACCOUNT_FILE"
                 | "MIJIA_LIVE_GATEWAY"
                 | "MIJIA_TRUSTED_HUB_DID"
                 | "MIJIA_CAMERA_CREDENTIALS"
@@ -135,7 +139,8 @@ mod tests {
             Ok(Command::Stdio(Gateway {
                 address: None,
                 connector: None,
-                camera: None
+                camera: None,
+                automatic: None
             }))
         ));
         assert!(matches!(
@@ -145,7 +150,8 @@ mod tests {
                 Gateway {
                     address: None,
                     connector: None,
-                    camera: None
+                    camera: None,
+                    automatic: None
                 }
             ))
         ));
@@ -156,7 +162,8 @@ mod tests {
                 Gateway {
                     address: None,
                     connector: None,
-                    camera: None
+                    camera: None,
+                    automatic: None
                 }
             ))
         ));
@@ -171,10 +178,10 @@ mod tests {
         assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| "invalid".into())).is_err());
         let bare = |key: &str| (key == "GATEWAY_URL").then(|| "127.0.0.1:4321/".into());
         assert!(
-            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None, automatic:None})) if s=="http://127.0.0.1:4321")
         );
         assert!(
-            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None, automatic:None})) if s=="http://127.0.0.1:4321")
         );
         for bad in [
             "http:///missing",
@@ -193,7 +200,7 @@ mod tests {
                 "MIJIA_LIVE_GATEWAY" => Some(value.to_string()),
                 "GATEWAY_URL" => Some("http://test.invalid".into()),
                 "MIJIA_TRUSTED_HUB_DID" => None,
-                "MIJIA_CAMERA_CREDENTIALS" | "MIJIA_CAMERA_DID" => None,
+                "MIJIA_CAMERA_CREDENTIALS" | "MIJIA_CAMERA_DID" | "MIJIA_AUTO_LOGIN" => None,
                 other if other.starts_with("MCP_") => None,
                 _ => panic!("unexpected gateway setting"),
             };

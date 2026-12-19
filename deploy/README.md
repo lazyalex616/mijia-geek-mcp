@@ -16,11 +16,11 @@
 
 ## 网关连接
 
-先启用米家中枢网关的自动化极客版。客户端先调用 `mijia_status` 并指定 `verify=true`，已连接时复用。未连接时仅在 MCP 客户端中使用一次新的登录码调用 `mijia_auth`。登录码不能放进配置、文件、命令行或日志。重启服务会丢失内存中的登录，单个客户端退出不会影响其他 HTTP 客户端。
+先启用米家中枢网关的自动化极客版。客户端先调用 `mijia_status` 并指定 `verify=true`，已连接时复用。手动模式下，在 MCP 客户端中使用新的登录码调用 `mijia_auth`。登录码不能放进配置、文件、命令行或日志。重启服务会丢失内存中的登录，单个客户端退出不会影响其他 HTTP 客户端。
 
 ### Physical gateway opt-in
 
-The Rust executable uses the offline connector unless `MIJIA_LIVE_GATEWAY=1`. Startup and discovery never initiate a login. With a configured `GATEWAY_URL`, the adapter rejects a different normalized endpoint before sending a login code. Use a fresh code only in the interactive `mijia_auth` call. A restart needs a new login. Reuse an established session.
+The Rust executable uses the offline connector unless `MIJIA_LIVE_GATEWAY=1`. Startup login requires an explicit [automatic login configuration](#自动登录). Tool discovery alone does not request a code. With a configured `GATEWAY_URL`, the adapter rejects a different normalized endpoint before sending a login code. Manual login accepts a fresh code only through `mijia_auth`. Reuse an established session.
 
 - Without both a configured endpoint and a trusted hub identifier, an authenticated physical connection is read-only.
 - For a supported single-hub installation, configure `MIJIA_TRUSTED_HUB_DID` privately using the independently verified device ID of the intended physical hub. Keep this value out of the repository. The adapter checks the authenticated inventory for exactly one `xiaomi.gateway.hub1`, online and matching the configured numeric ID. Conflicting identity, ambiguous records or a failed inventory check reject the replacement connection. This is a deployment binding, not hardware attestation.
@@ -28,6 +28,32 @@ The Rust executable uses the offline connector unless `MIJIA_LIVE_GATEWAY=1`. St
 - The native state store keeps the write intent durable before dispatch. When the last operation is settled under the stable lock, removal of the empty journal is equivalent to an empty object. An unreadable or nonempty journal must prevent a rollback until reviewed.
 
 CLI、MCP 和 WebSocket 适配器共用网关地址解析器。可用 HTTP(S) URL 或裸 IPv4 地址，允许可选端口。主机名和 IPv6 需写完整 URL。拒绝带凭据、查询串、片段、空端口、零端口或畸形主机的输入。网关地址与客户端访问的 `/mcp` 地址是两个不同配置项。
+
+## 自动登录
+
+0.3.2 支持使用已有国区米家账号的授权，在服务启动和意外断线时自动向绑定的中枢申请新登录码。需要能够访问小米云和同一局域网的中枢。未启用时保持原来的手动流程。此功能独立于摄像机，启用它无需接入摄像机。
+
+1. 设置 `MIJIA_LIVE_GATEWAY=1`、固定的私网 IPv4 `GATEWAY_URL` 和独立确认过的 `MIJIA_TRUSTED_HUB_DID`。要求中枢型号为 `xiaomi.gateway.hub1`，云端清单中的设备编号和局域网地址必须匹配。连接后还会再次核实网关身份。
+2. 设置 `MIJIA_AUTO_LOGIN=1` 和 `MIJIA_ACCOUNT_FILE`，后者为进程内可见的私有 JSON 文件绝对路径。文件需含字符串字段 `account` 和 `pass_token`。已启用[摄像机直连](camera.md)时可复用同一只读挂载，两个路径变量都指向该文件。Unix 使用仅服务账号可以读取的普通文件，推荐权限 `0400`。保管好账号凭据，不要把令牌放入命令行、版本控制或对话。
+3. 重启服务后用 `mijia_status` 的 `verify=true` 检查，连接成功即可直接使用。HTTP 在监听成功后启动登录，stdio 在协议初始化完成后启动。不要在多个独立服务上同时为同一中枢开启自动登录。
+
+Docker Compose 可在私有覆盖文件中设置以下字段。使用单独的账号文件时，示例如下。
+
+```yaml
+services:
+  oh-my-sage-mcp:
+    environment:
+      MIJIA_AUTO_LOGIN: "1"
+      MIJIA_ACCOUNT_FILE: /run/secrets/mijia-account.json
+    volumes:
+      - /private/path/mijia-account.json:/run/secrets/mijia-account.json:ro
+```
+
+`mijia_status` 中的 `autoLogin` 字段只在自动模式下显示。正常运行时为 `active`，等待重连时为 `pending`，主动断开时为 `paused`，拒绝或耗尽重试次数时为 `stopped`。以 `connected` 和 `responsive` 确认当前会话能否使用。
+
+服务每 15 秒检查内存中的连接状态。已有会话不刷新登录码。每次新建连接只消费一个新码，不返回、不持久化，也不重放上一次的设备或规则操作。仅在临时网络故障或超时后退避重试，一次连续离线最多尝试三次，间隔依次为一分钟和五分钟。明确拒绝或身份不匹配时停止自动尝试。手动 `mijia_disconnect` 会停用本进程的自动登录，之后仍可手动登录。
+
+若账号会话过期、云端不可达或网关信息变化，请先核对账号、固定地址和中枢身份。必要时手动登录。更新挂载的凭据后重启以重新启用自动登录。小米账号和中枢的授权由各自的服务控制，自动登录不能替代失效账号的重新授权。
 
 ## 客户端配置
 

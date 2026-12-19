@@ -35,7 +35,7 @@ mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关�
 
 ### 连接已有服务
 
-在客户端添加 Streamable HTTP 端点 `http://<服务器 IP>:3790/mcp`，从私有配置提供 Bearer 令牌。先调用 `mijia_status` 并传 `verify=true`。已有会话可直接使用，未连接时再从米家中枢网关取得新的 6 位登录码，通过 `mijia_auth` 登录。多个客户端共享同一进程，不要在任务结束时断开网关。
+在客户端添加 Streamable HTTP 端点 `http://<服务器 IP>:3790/mcp`，从私有配置提供 Bearer 令牌。先调用 `mijia_status` 并传 `verify=true`。已有会话可直接使用。已配置[自动登录](deploy/README.md#自动登录)时，服务启动和意外断线后会自行申请一次性登录码。手动模式通过 `mijia_auth` 登录。多个客户端共享同一进程，不要在任务结束时断开网关。
 
 ### 从源码构建
 
@@ -45,7 +45,7 @@ mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关�
 cargo build --release --locked -p mijia-geek-mcp
 ```
 
-运行 `target/release/mijia-geek-mcp`（Windows 加 `.exe`）。默认通过 stdio 提供离线工具。`--http` 启动共享服务。需要真实网关时，在米家 App 开启自动化极客版，按[网关设置](deploy/README.md#physical-gateway-opt-in)显式启用连接、核对网关身份。服务重启后需重新登录。
+运行 `target/release/mijia-geek-mcp`（Windows 加 `.exe`）。默认通过 stdio 提供离线工具。`--http` 启动共享服务。需要真实网关时，在米家 App 开启自动化极客版，按[网关设置](deploy/README.md#physical-gateway-opt-in)显式启用连接、核对网关身份。在国区账号下可选用自动登录。
 
 - [部署指南](deploy/README.md)涵盖 Docker、本机常驻、升级、回退及客户端示例。
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
@@ -104,7 +104,7 @@ off set 客厅吸顶灯 2/1 = false
     </tr>
     <tr>
       <td><code>mijia_disconnect</code></td>
-      <td>断开网关连接（共享连接下所有客户端都会断开，需要新的登录码才能重连）</td>
+      <td>断开网关连接（所有客户端都会断开，且本进程停止自动登录。可手动重新登录）</td>
     </tr>
     <tr>
       <td><code>mijia_status</code></td>
@@ -254,7 +254,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## 安全说明
 
-- **只在局域网里连网关**，通信用网关自己的登录码认证和加密，不经过云端。MCP Server 唯一的公网请求是校验设备能力时从 `miot-spec.org` 读取设备型号的公开定义。
+- **规则和变量通过局域网连接网关**。设备能力校验会从 `miot-spec.org` 读取公开型号定义。启用自动登录或摄像机直连时，服务还会访问小米云以登录账号、核对设备并申请对应授权。
 - **常驻服务监听非本机地址时必须设置访问密码**（`MCP_AUTH_TOKEN`），否则拒绝启动。
 - **排障用的 `mijia_call_api` 只开放只读方法**，不能绕过校验写网关。
 - **删除前有检查**：变量还被规则使用时拒绝删除；删除规则时一起清理它自己的变量。

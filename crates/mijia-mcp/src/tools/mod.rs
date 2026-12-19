@@ -215,7 +215,13 @@ impl Operations {
         let mutating = contract.mutating(&args);
         let outcome = match name {
             "mijia_auth" => self.auth(&mut args).await,
-            "mijia_status" => Ok(status(self.connections.as_ref(), args["verify"] == true).await),
+            "mijia_status" => {
+                let mut value = status(self.connections.as_ref(), args["verify"] == true).await;
+                if let Some(state) = self.connections.automatic_login() {
+                    value["autoLogin"] = json!(state);
+                }
+                Ok(value)
+            }
             "mijia_disconnect" => self
                 .connections
                 .disconnect()

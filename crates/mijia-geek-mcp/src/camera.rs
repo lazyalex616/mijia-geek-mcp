@@ -1,16 +1,13 @@
 //! Camera credentials are private deployment inputs. Read only on demand,
 //! never from a tool argument, and keep out of command lines and responses.
+use crate::account::read;
 use mijia_service::{
     Error, Result,
     commit::camera::{CalibrationPort, Camera, Status},
     ports::Operation,
 };
 use mijia_state::FileState;
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
-use zeroize::Zeroizing;
+use std::path::{Path, PathBuf};
 
 pub struct Settings {
     path: PathBuf,
@@ -54,29 +51,6 @@ pub fn configured(
         path: PathBuf::from(path),
         did,
     }))
-}
-
-fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let fail = || Error::Storage("private camera credentials unavailable");
-    let meta = path.symlink_metadata().map_err(|_| fail())?;
-    if !meta.is_file() || meta.len() > 8192 {
-        return Err(fail());
-    }
-    let f = std::fs::File::open(path).map_err(|_| fail())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let file = f.metadata().map_err(|_| fail())?;
-        if file.mode() & 0o077 != 0 || file.dev() != meta.dev() || file.ino() != meta.ino() {
-            return Err(fail());
-        }
-    }
-    let mut data = Zeroizing::new(Vec::with_capacity(8193));
-    f.take(8193).read_to_end(&mut data).map_err(|_| fail())?;
-    if data.is_empty() || data.len() > 8192 {
-        return Err(fail());
-    }
-    Ok(data)
 }
 
 impl CalibrationPort for DirectCamera {

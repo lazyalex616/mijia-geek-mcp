@@ -1,5 +1,9 @@
 # Native offline verification
 
+## 0.3.2 automatic login
+
+The Windows suite passed 219 tests and the Linux suite passed 220. Each binary passed the four protocol checks. The synthetic session tests use a paused clock and fake one-use inputs to verify session reuse, bounded retry, cancellation, manual login and disconnect. Real account login is opt-in and must never run as part of package or CI checks.
+
 ## Device directory in 0.3.0
 
 The [0.3.0 workflow](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50477962259) exercises [c4f79a3](https://github.com/lazyalex616/mijia-geek-mcp/tree/c4f79a3). The local workspace passed 188 Rust tests. A process-only helper is run explicitly from its parent test. The staged Windows executable and the executable extracted from the Linux deployment image passed both MCP protocols over stdio and HTTP with 35 tools. A temporary Linux systemd unit verified startup, user, path with spaces, authenticated status and removal.
@@ -112,7 +116,7 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.1
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.2
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 

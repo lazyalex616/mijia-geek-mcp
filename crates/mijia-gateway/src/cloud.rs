@@ -1,4 +1,4 @@
-//! One-shot mainland Xiaomi Home authorization for one verified MISS/CS2 camera.
+//! Mainland Xiaomi Home authorization for a pinned hub or camera.
 //!
 //! Protocol adaptation of go2rtc v1.9.14, pkg/xiaomi/cloud.go and
 //! internal/xiaomi/xiaomi.go (https://github.com/AlexxIT/go2rtc).
@@ -38,7 +38,8 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::MODEL;
+use mijia_service::commit::camera::MODEL;
+use mijia_service::{Error, ports::LoginCode};
 
 const LOGIN: &str = "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio";
 const API: &str = "https://api.io.mi.com/app";
@@ -71,6 +72,22 @@ pub(super) async fn authorize(
         return Err(INVALID);
     }
 
+    let (client, auth) = authorized(account, pass_token).await?;
+    let devices: Devices = auth.request(&client, LIST, "{}").await?;
+    verify_device(&devices, did, mac, ip)?;
+    let params = serde_json::json!({
+        "app_pubkey": client_public,
+        "did": did,
+        "support_vendors": "TUTK_CS2_MTP",
+    });
+    let result: MissGrant = auth.request(&client, MISS, &params.to_string()).await?;
+    result.into_credentials()
+}
+
+async fn authorized(account: &str, pass_token: &str) -> CloudResult<(Client, Auth)> {
+    if !decimal_id(account) || !cookie_value(pass_token) {
+        return Err(AUTH);
+    }
     // Check all redirects ourselves. In particular, never forward passToken.
     let client = Client::builder()
         .user_agent(concat!("mijia-geek-mcp/", env!("CARGO_PKG_VERSION")))
@@ -81,15 +98,7 @@ pub(super) async fn authorize(
         .build()
         .map_err(|_| NETWORK)?;
     let auth = login(&client, account, pass_token).await?;
-    let devices: Devices = auth.request(&client, LIST, "{}").await?;
-    verify_device(&devices, did, mac, ip)?;
-    let params = serde_json::json!({
-        "app_pubkey": client_public,
-        "did": did,
-        "support_vendors": "TUTK_CS2_MTP",
-    });
-    let result: MissGrant = auth.request(&client, MISS, &params.to_string()).await?;
-    result.into_credentials()
+    Ok((client, auth))
 }
 
 fn decimal_id(value: &str) -> bool {
@@ -445,7 +454,7 @@ impl Auth {
     async fn request<T: DeserializeOwned>(
         &self,
         client: &Client,
-        path: &'static str,
+        path: &str,
         params: &str,
     ) -> CloudResult<T> {
         let nonce = nonce()?;
@@ -639,5 +648,107 @@ mod tests {
             );
         }
         assert_eq!(decode::<Devices>(&key, b"not base64!").err(), Some(CLOUD));
+    }
+}
+
+#[derive(Deserialize)]
+struct Account<'a> {
+    account: &'a str,
+    pass_token: &'a str,
+}
+
+#[derive(Deserialize)]
+struct LinkReply {
+    passcode: String,
+}
+
+fn verify_hub(devices: &Devices, did: &str, ip: Ipv4Addr) -> bool {
+    let mut matching = devices
+        .list
+        .iter()
+        .filter(|d| d.did.as_deref() == Some(did));
+    matches!(matching.next(),Some(d) if d.model.as_deref() == Some(crate::transport::MODEL)
+        && d.localip.as_deref().and_then(|s| s.parse().ok()) == Some(ip))
+        && matching.next().is_none()
+}
+
+fn cloud_failure(reason: &'static str) -> Error {
+    if reason == NETWORK {
+        Error::Disconnected
+    } else {
+        Error::Unavailable("Xiaomi Home account or gateway authorization")
+    }
+}
+
+/// Request one fresh code through the signed-in owner's account. A returned
+/// code can only be consumed by the existing hub connector. Never cache it.
+pub async fn gateway_code(raw: &[u8], did: &str, ip: Ipv4Addr) -> mijia_service::Result<LoginCode> {
+    if !ip.is_private() || !(5..=18).contains(&did.len()) || !decimal_id(did) {
+        return Err(Error::Invalid("pinned gateway"));
+    }
+    let account: Account<'_> = serde_json::from_slice(raw)
+        .map_err(|_| Error::Invalid("private Xiaomi Home account file"))?;
+    let (client, auth) = authorized(account.account, account.pass_token)
+        .await
+        .map_err(cloud_failure)?;
+    let devices: Devices = auth
+        .request(&client, LIST, "{}")
+        .await
+        .map_err(cloud_failure)?;
+    if !verify_hub(&devices, did, ip) {
+        return Err(Error::Conflict("Xiaomi Home gateway identity mismatch"));
+    }
+    // Keep the RPC and its request shape fixed. No user-selected method or URL.
+    let params = r#"{"method":"miIO.get_central_link_passcode","params":"{}"}"#;
+    let reply: LinkReply = auth
+        .request(&client, &format!("/home/rpc/{did}"), params)
+        .await
+        .map_err(|_| Error::Unavailable("Xiaomi Home could not issue a hub login code"))?;
+    LoginCode::parse(reply.passcode)
+}
+
+#[cfg(test)]
+mod hub_tests {
+    use super::*;
+    #[test]
+    fn match_exactly_one_hub_before_requesting_a_code() {
+        let ip = Ipv4Addr::new(192, 168, 9, 4);
+        let d = serde_json::json!({"did":"12345","localip":ip,"model":crate::transport::MODEL});
+        for (rows, ok) in [
+            (serde_json::json!([d]), true),
+            (serde_json::json!([]), false),
+            (serde_json::json!([d, d]), false),
+            (
+                serde_json::json!([{"did":"12345","model":MODEL,"localip":ip}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"did":"12345","model":crate::transport::MODEL,"localip":"192.168.9.5"}]),
+                false,
+            ),
+        ] {
+            let devices: Devices =
+                serde_json::from_value(serde_json::json!({"list":rows})).unwrap();
+            assert_eq!(verify_hub(&devices, "12345", ip), ok);
+            assert!(!verify_hub(&devices, "12346", ip));
+        }
+    }
+    #[tokio::test]
+    async fn invalid_account_or_hub_never_initiates_login() {
+        let ip = Ipv4Addr::new(192, 168, 9, 4);
+        assert!(matches!(
+            gateway_code(b"{}", "12345", ip).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            gateway_code(b"{}", "12345/other", ip).await,
+            Err(Error::Invalid("pinned gateway"))
+        ));
+        assert!(matches!(
+            gateway_code(b"{}", "12345", Ipv4Addr::LOCALHOST).await,
+            Err(Error::Invalid("pinned gateway"))
+        ));
+        assert!(matches!(cloud_failure(AUTH), Error::Unavailable(_)));
+        assert!(matches!(cloud_failure(NETWORK), Error::Disconnected));
     }
 }

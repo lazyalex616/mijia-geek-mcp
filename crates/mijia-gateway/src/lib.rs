@@ -1,6 +1,7 @@
 //! Adapters for hub protocol frames and model definitions.
 
 pub mod camera;
+pub mod cloud;
 pub mod miot;
 pub mod protocol;
 mod rpc;
