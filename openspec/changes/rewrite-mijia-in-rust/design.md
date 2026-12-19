@@ -39,7 +39,7 @@ Compile-time dependencies (A -> B means A imports B)
 
   mijia-geek-mcp -> mijia-mcp, mijia-service, mijia-gateway, mijia-state
   mijia-mcp      -> mijia-service, mijia-rules
-  mijia-gateway  -> mijia-service, mijia-rules
+  mijia-gateway  -> mijia-service
   mijia-state    -> mijia-service, mijia-rules
   mijia-service  -> mijia-rules
   mijia-rules    -> no other workspace crate

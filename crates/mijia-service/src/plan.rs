@@ -218,11 +218,12 @@ fn apply_patch(
     existing: &[Value],
     ctx: &Context,
 ) -> Result<(Vec<Value>, Vec<Declaration>)> {
-    let parsed = text::combined(&patch.add, &patch.replace, ctx, existing)?;
+    let parsed = if patch.add.is_empty() && patch.replace.is_empty() {
+        text::Parsed::default()
+    } else {
+        text::combined(&patch.add, &patch.replace, ctx, existing)?
+    };
     let mut upsert = patch.upsert.clone();
-    for node in &mut upsert {
-        normalize(node)?;
-    }
     upsert.extend(parsed.nodes);
     let mut variables = patch.variables.clone();
     variables.extend(declarations(parsed.variables)?);
@@ -312,16 +313,11 @@ pub fn candidate(
                     nodes,
                     name,
                     enable,
-                } => {
-                    let mut candidate = before.to_owned();
-                    if let Some(nodes) = nodes {
-                        candidate = nodes.clone();
-                        for item in &mut candidate {
-                            normalize(item)?;
-                        }
-                    }
-                    (candidate, name.as_deref(), *enable)
-                }
+                } => (
+                    nodes.clone().unwrap_or_else(|| before.to_owned()),
+                    name.as_deref(),
+                    *enable,
+                ),
                 Edit::Patch(patch) => {
                     options = patch.layout.clone();
                     if patch
@@ -360,10 +356,13 @@ pub fn candidate(
                 .map(|node| (node["id"].as_str().unwrap(), node))
                 .collect();
             let mut explicit_move = options.mode == Mode::Full;
-            for n in &after {
-                if n["cfg"].get("pos").is_some()
-                    && let Some(original) = n["id"].as_str().and_then(|key| old.get(key))
-                {
+            for n in &mut after {
+                let Some(original) = n["id"].as_str().and_then(|key| old.get(key)) else {
+                    // 只补全新增卡片。旧卡片的缺省字段也是已保存状态的一部分。
+                    normalize(n)?;
+                    continue;
+                };
+                if n["cfg"].get("pos").is_some() {
                     explicit_move |= position_key(n)? != position_key(original)?;
                 }
             }
@@ -526,17 +525,10 @@ pub fn validate(mut candidate: Candidate, ctx: &Context, mut vars: Variables) ->
         .map(String::as_str)
         .collect();
     if !changed.is_empty() {
-        let blocks = text::blocks(nodes, ctx)?;
-        receipt["diff"] = json!(
-            nodes
-                .iter()
-                .zip(blocks)
-                .filter_map(|(node, line)| changed
-                    .contains(node["id"].as_str().unwrap())
-                    .then_some(line))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+        let blocks = text::matching_blocks(nodes, ctx, |node| {
+            changed.contains(node["id"].as_str().unwrap())
+        })?;
+        receipt["diff"] = json!(blocks.join("\n"));
     }
     if candidate.return_text {
         receipt["text"] = json!(text::render(nodes, ctx)?);

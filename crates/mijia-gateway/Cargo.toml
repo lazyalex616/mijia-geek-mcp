@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 mijia-service.workspace = true
-mijia-rules.workspace = true
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }

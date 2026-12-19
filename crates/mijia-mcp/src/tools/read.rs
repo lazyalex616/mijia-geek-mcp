@@ -1,8 +1,14 @@
+use futures_util::{StreamExt, stream};
 use mijia_rules::{
     GraphId,
     validation::{self, Variables},
 };
-use mijia_service::{Error, Result, inventory::READ_TIMEOUT, ports::ReadMethod, query};
+use mijia_service::{
+    Error, Result,
+    inventory::READ_TIMEOUT,
+    ports::{HubReader, ReadMethod},
+    query,
+};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 
@@ -98,11 +104,7 @@ impl Operations {
                         READ_TIMEOUT,
                     )
                     .await?;
-                Ok(if config {
-                    json!({"id":id,"scope":scope,"config":data})
-                } else {
-                    json!({"id":id,"scope":scope,"value":data["value"]})
-                })
+                variable_response(id, scope, config, data)
             }
             "mijia_call_api" => {
                 query::diagnostic(
@@ -133,6 +135,48 @@ impl Operations {
     }
 }
 
+fn variable_response(id: &str, scope: &str, config: bool, data: Value) -> Result<Value> {
+    if !data.is_object()
+        || data.get("id").is_some_and(|actual| actual != id)
+        || data.get("scope").is_some_and(|actual| actual != scope)
+    {
+        return Err(Error::Protocol("variable record"));
+    }
+    if config {
+        return Ok(json!({"id":id,"scope":scope,"config":data}));
+    }
+    if !data["value"].is_string() && !data["value"].is_number() {
+        return Err(Error::Protocol("variable value"));
+    }
+    Ok(json!({"id":id,"scope":scope,"value":data["value"]}))
+}
+
+async fn variable_types(reader: &dyn HubReader, nodes: &[Value]) -> Result<Variables> {
+    let scopes = validation::references(nodes)
+        .into_iter()
+        .filter(|r| r.scope != "rule")
+        .map(|r| r.scope.to_owned())
+        .collect::<HashSet<_>>();
+    // 独立作用域并行读取，限制对网关队列的占用。读取失败和空表必须保留区别。
+    let reads = stream::iter(scopes)
+        .map(|scope| async move {
+            let rows = query::variable_list(reader, &scope).await;
+            (scope, rows)
+        })
+        .buffer_unordered(12);
+    tokio::pin!(reads);
+    let mut variables = Variables::new();
+    while let Some((scope, rows)) = reads.next().await {
+        if let Ok(rows) = rows {
+            let table = variables.entry(scope).or_default();
+            for row in rows {
+                table.insert(string(&row, "id")?.into(), string(&row, "type")?.into());
+            }
+        }
+    }
+    Ok(variables)
+}
+
 impl Connected {
     async fn capabilities(&self, nodes: &[Value], args: &Value) -> Result<Value> {
         let mut seen = HashSet::new();
@@ -145,16 +189,24 @@ impl Connected {
         let mut devices = serde_json::Map::new();
         let mut urns = HashSet::new();
         let mut inspected = 0;
-        if !ids.is_empty() {
-            for (id, record) in ids.iter().zip(self.inventory.detail(&ids).await?) {
-                if record["found"] == true && record.get("specError").is_none() {
-                    inspected += 1;
-                    urns.insert(record["urn"].to_string());
-                }
-                devices.insert(id.clone(), record);
+        let details = async {
+            if ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                self.inventory.detail(&ids).await
             }
+        };
+        let (records, mut variables) = tokio::try_join!(
+            details,
+            variable_types(self.inventory.lease().hub.as_ref(), nodes)
+        )?;
+        for (id, record) in ids.into_iter().zip(records) {
+            if record["found"] == true && record.get("specError").is_none() {
+                inspected += 1;
+                urns.insert(record["urn"].to_string());
+            }
+            devices.insert(id, record);
         }
-        let mut variables = Variables::new();
         for declaration in array(args, "variables") {
             variables.entry("rule".to_owned()).or_default().insert(
                 string(&declaration, "id")?.into(),
@@ -162,27 +214,72 @@ impl Connected {
             );
         }
         variables.entry("rule".into()).or_default();
-        for scope in validation::references(nodes)
-            .into_iter()
-            .map(|r| r.scope)
-            .collect::<HashSet<_>>()
-        {
-            if scope == "rule" {
-                continue;
-            }
-            if let Ok(rows) = query::variable_list(self.inventory.lease().hub.as_ref(), scope).await
-            {
-                let table = variables.entry(scope.to_string()).or_default();
-                for row in rows {
-                    table.insert(string(&row, "id")?.into(), string(&row, "type")?.into());
-                }
-            }
-        }
         let mut issues = validation::capabilities(nodes, &devices);
         issues.extend(validation::variable_issues(nodes, &variables));
         let mut result = validation::report(&issues);
         result["inspectedDeviceCount"] = json!(inspected);
         result["inspectedUrnCount"] = json!(urns.len());
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mijia_service::ports::Operation;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn variable_reads_do_not_relabel_a_different_record() {
+        for config in [false, true] {
+            for mismatch in [
+                json!({"id":"other","value":1}),
+                json!({"scope":"other","value":1}),
+                Value::Null,
+            ] {
+                assert!(variable_response("x", "global", config, mismatch).is_err());
+            }
+        }
+        assert!(variable_response("x", "global", false, json!({})).is_err());
+        assert_eq!(
+            variable_response("x", "global", false, json!({"value":0})).unwrap()["value"],
+            0
+        );
+        assert!(variable_response("x", "global", true, json!({"type":"number"})).is_ok());
+    }
+
+    struct Delayed(AtomicUsize);
+
+    impl HubReader for Delayed {
+        fn read(&self, method: ReadMethod, params: Value, _: Duration) -> Operation<'_, Value> {
+            assert_eq!(method, ReadMethod::GetVarList);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                match params["scope"].as_str().unwrap() {
+                    "rule" => panic!("local declarations must not trigger a read"),
+                    "S0" => Err(Error::Disconnected),
+                    "S1" => Ok(json!([])),
+                    _ => Ok(json!([{"id":"x","type":"number"}])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_scopes_are_bounded_and_unavailable_is_not_empty() {
+        let hub = Delayed(AtomicUsize::new(0));
+        let nodes = (0..13)
+            .map(|n| format!("S{n}"))
+            .chain(["rule".into(), "S0".into()])
+            .map(|scope| json!({"type":"varGet","props":{"scope":scope,"id":"x"}}))
+            .collect::<Vec<_>>();
+        let before = tokio::time::Instant::now();
+        let variables = variable_types(&hub, &nodes).await.unwrap();
+        assert_eq!(hub.0.load(Ordering::SeqCst), 13);
+        assert_eq!(before.elapsed().as_secs(), 2);
+        assert!(!variables.contains_key("S0"));
+        assert!(variables["S1"].is_empty());
+        assert_eq!(variables["S2"]["x"], "number");
     }
 }

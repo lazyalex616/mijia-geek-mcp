@@ -126,8 +126,18 @@ impl Options {
         let loopback =
             host == "localhost" || host.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback());
         let token = env("MCP_AUTH_TOKEN").map(Zeroizing::new);
+        // HTTP 请求头不能传递首尾空白或非可见字符。拒绝无法匹配的配置，
+        // 也不能把全空白的配置当成关闭鉴权。
+        if token.as_ref().is_some_and(|value| {
+            value.trim() != value.as_str()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t'))
+        }) {
+            return Err("invalid MCP_AUTH_TOKEN");
+        }
         let digest = token
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| !value.is_empty())
             .map(|secret| Zeroizing::new(Sha256::digest(secret.as_bytes()).into()));
         if !loopback && digest.is_none() {
             return Err("MCP_AUTH_TOKEN is required off loopback");
@@ -206,6 +216,7 @@ struct Shared {
     transport: Transport,
     options: Options,
     handler: Handler,
+    stop: CancellationToken,
 }
 
 fn rpc_error(status: StatusCode, code: i32, message: &str) -> Response {
@@ -216,20 +227,27 @@ fn rpc_error(status: StatusCode, code: i32, message: &str) -> Response {
         .into_response()
 }
 
-fn oversized(version: Version, unread: Body) -> Response {
+fn reject_upload(version: Version, unread: Body, mut response: Response) -> Response {
     // 丢弃接收端，让 Hyper 关闭未读完的请求。不能等待客户端发完，也不能复用此 HTTP/1 连接。
     drop(unread);
-    let mut response = rpc_error(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        -32000,
-        "请求体过大（上限 8 MiB）",
-    );
     if matches!(version, Version::HTTP_10 | Version::HTTP_11) {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     response
+}
+
+fn oversized(version: Version, unread: Body) -> Response {
+    reject_upload(
+        version,
+        unread,
+        rpc_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            -32000,
+            "请求体过大（上限 8 MiB）",
+        ),
+    )
 }
 
 async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
@@ -264,7 +282,17 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         // This is the adapter's copy of the POST, which may contain a login
         // code. Wipe it on early return and when rmcp drops the final Bytes.
         let mut data = Zeroizing::new(Vec::<u8>::new());
-        while let Some(frame) = body.frame().await {
+        loop {
+            // 尚未提交给 rmcp 的请求可以直接中止，不能让半个 POST 拖住停机。
+            let frame = tokio::select! {
+                biased;
+                _ = shared.stop.cancelled() => return reject_upload(
+                    parts.version, body,
+                    rpc_error(StatusCode::SERVICE_UNAVAILABLE, -32000, "服务正在关闭"),
+                ),
+                frame = body.frame() => frame,
+            };
+            let Some(frame) = frame else { break };
             let Ok(frame) = frame else {
                 return rpc_error(StatusCode::BAD_REQUEST, -32000, "读取请求体失败");
             };
@@ -299,7 +327,12 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 }
 
 pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Router {
-    let transport = make_transport(handler.clone(), options.hosts.clone(), options.idle, stop);
+    let transport = make_transport(
+        handler.clone(),
+        options.hosts.clone(),
+        options.idle,
+        stop.clone(),
+    );
     Router::new()
         .route("/healthz", get(health))
         .route("/mcp", any(dispatch))
@@ -307,6 +340,7 @@ pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Ro
             transport,
             options,
             handler,
+            stop,
         }))
 }
 

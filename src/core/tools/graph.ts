@@ -12,7 +12,7 @@ import { arrangeNodes, type LayoutMode, type LayoutReport, type LayoutResult } f
 import { validateGraphCapabilitiesWithGateway, validateGraphVariablesWithGateway, variableReferences } from './capabilityValidation';
 import { getDeviceList, getDeviceListFor, invalidateGraph, readGraphList, scanGraphs } from './gatewayCache';
 import { canonicalize, positionChangedIds, staleError } from './graphHash';
-import { checkReferences, readScopes, readVariableMap, VariableBatch } from './variableWrite';
+import { checkReferences, graphDependencies, readScopes, readVariableMap, VariableBatch } from './variableWrite';
 import { graphKey, requireSettled, scopeKey, sendOnce, serializeWrite, UnknownWrite, variableKey, writeFailure } from './writeSafety';
 import type { RuleTextVariable } from './ruleText';
 
@@ -134,12 +134,7 @@ function fingerprint(value: unknown): string {
 // server-maintained timestamp may differ when confirming a lost acknowledgment.
 function savedFingerprint(graph: Graph): string {
     const { lastUpdateTime: _time, ...userData } = graph.cfg.userData;
-    return fingerprint({ id: graph.id, nodes: graph.nodes, cfg: { ...graph.cfg, userData } });
-}
-
-/** Rule saves depend on the referenced variables, not on every variable in their scopes. */
-export function graphDependencies(nodes: GraphNode[]): string[] {
-    return variableReferences(nodes).map(variableKey);
+    return fingerprint({ ...graph, cfg: { ...graph.cfg, userData } });
 }
 
 /** Only cards absent from the saved rule get default metadata; saved cards are written back as read. */
@@ -393,6 +388,7 @@ export async function writeGraphNodes(
         }
 
         const graph = {
+            ...existing,
             id,
             nodes: processedNodes,
             cfg: {
@@ -422,7 +418,7 @@ export async function writeGraphNodes(
             return { success: true, message: '无变化', data: { nodes: existing.nodes, placedIds: [] } };
         }
         await checkSnapshot(gateway, existing);
-        await saveGraph(gateway, graph, declarations, graphDependencies(existing.nodes));
+        await saveGraph(gateway, graph, declarations, [...graphDependencies(existing.nodes)]);
 
         return { success: true, message: `规则 ${id} 更新成功`, data: { nodes: graph.nodes, placedIds, ...(layout ? { layout } : {}) } };
     } catch (error) {
@@ -436,7 +432,7 @@ export const deleteGraph = serializeGraphWrite(async (gateway: GatewayClient, id
         if (!current.success) return current;
         const stale = staleError(current.data!.nodes, base);
         if (stale) return { success: false, error: stale };
-        await requireSettled(gateway, graphDependencies(current.data!.nodes));
+        await requireSettled(gateway, [...graphDependencies(current.data!.nodes)]);
         const scope = `R${id}`;
         const hasRuleVariables = (await readScopes(gateway)).has(scope);
         const variables = hasRuleVariables ? await readVariableMap(gateway, scope) : new Map<string, Variable>();

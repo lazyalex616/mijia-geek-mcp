@@ -75,10 +75,21 @@ pub async fn graph_list(reader: &dyn HubReader) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn usable_nodes(value: &Value, id: &str) -> bool {
+fn usable_nodes(value: &Value, summary: &Value) -> bool {
     let mut seen = HashSet::new();
-    value.get("id").is_none_or(|actual| actual == id)
-        && value["cfg"].get("id").is_none_or(|actual| actual == id)
+    let cfg = &value["cfg"];
+    // 列表与详情来自两次读取，版本冲突的卡片不能作为删除变量的依据。
+    if let (Some(listed), Some(detail)) = (
+        summary["userData"].get("lastUpdateTime"),
+        cfg["userData"].get("lastUpdateTime"),
+    ) && !mijia_rules::same_value(listed, detail)
+    {
+        return false;
+    }
+    value
+        .get("id")
+        .is_none_or(|actual| *actual == summary["id"])
+        && cfg.get("id").is_none_or(|actual| *actual == summary["id"])
         && value["nodes"].as_array().is_some_and(|nodes| {
             nodes.iter().all(|n| {
                 n["id"]
@@ -255,7 +266,7 @@ impl Inventory {
             .hub
             .read(ReadMethod::GetGraph, json!({"id":id}), READ_TIMEOUT)
             .await?;
-        if !usable_nodes(&graph, id) {
+        if !usable_nodes(&graph, summary) {
             return Err(Error::Protocol("incomplete graph"));
         }
         let Value::Array(nodes) = graph["nodes"].take() else {
@@ -297,7 +308,10 @@ impl Inventory {
             }
         }
         if let Some(ids) = ids {
-            rows.retain(|row| ids.iter().any(|id| row["id"] == *id));
+            let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+            rows.retain(|row| {
+                selected.contains(row["id"].as_str().expect("validated graph list ID"))
+            });
         }
         Ok(stream::iter(rows)
             .map(|summary| async move {
@@ -328,10 +342,14 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
     if services.is_empty() {
         return Err(Error::Protocol("empty model"));
     }
+    let mut service_ids = HashSet::new();
     for service in services {
         let siid = service["iid"]
             .as_u64()
             .ok_or(Error::Protocol("service ID"))?;
+        if !service_ids.insert(siid) {
+            return Err(Error::Protocol("duplicate service"));
+        }
         let description = |item: &Value| {
             format!(
                 "{}-{}",
@@ -398,14 +416,26 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
         }
         for (key, id_key, args_key) in [("events", "eiid", "arguments"), ("actions", "aiid", "in")]
         {
-            for item in array(service, key)? {
+            let mut capability_ids = HashSet::new();
+            'capability: for item in array(service, key)? {
                 let id = item["iid"]
                     .as_u64()
                     .ok_or(Error::Protocol("capability ID"))?;
-                let args=array(item,args_key)?.iter().map(|arg| {
-                    let piid=arg.as_u64().ok_or(Error::Protocol("argument property"))?;
-                    Ok(by_id.get(&piid).cloned().unwrap_or_else(||json!({"siid":siid,"piid":piid,"desc":format!("Property {piid}"),"dtype":"unknown","access":[]})))
-                }).collect::<Result<Vec<_>>>()?;
+                if !capability_ids.insert(id) {
+                    return Err(Error::Protocol("duplicate capability"));
+                }
+                let mut args = Vec::new();
+                for arg in array(item, args_key)? {
+                    let piid = arg.as_u64().ok_or(Error::Protocol("argument property"))?;
+                    if let Some(property) = by_id.get(&piid) {
+                        args.push(property.clone());
+                    } else if key == "actions" {
+                        // 输入属性缺失时无法验证参数类型和范围，不能将占位符用于写入。
+                        continue 'capability;
+                    } else {
+                        args.push(json!({"siid":siid,"piid":piid,"desc":format!("Property {piid}"),"dtype":"unknown","access":[]}));
+                    }
+                }
                 let mut entry =
                     json!({"siid":siid, (id_key):id,"desc":description(item),(args_key):args});
                 if key == "events" {

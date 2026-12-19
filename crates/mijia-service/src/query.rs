@@ -29,14 +29,21 @@ pub async fn graph(reader: &dyn HubReader, id: &GraphId) -> Result<Graph> {
 
 /// Verify an editable file using the server-provided full graph and locally
 /// supplied device descriptors. No client or mutation interface is available.
-pub fn check_round_trip(raw: Value, devices: Map<String, Value>) -> Result<usize> {
+pub fn check_round_trip(raw: Value, devices: &mut Map<String, Value>) -> Result<usize> {
     let graph = Graph::try_from(raw)?;
     let ctx = Context {
         scope: graph.id().parse::<GraphId>()?.scope(),
-        devices,
+        devices: std::mem::take(devices),
     };
-    let text = text::render(graph.nodes(), &ctx)?;
-    let parsed = text::parse(&text, &ctx, &[])?;
+    // 同一批规则共享一次设备清单。即使解析失败也归还清单。
+    let result = verify_text(&graph, &ctx);
+    *devices = ctx.devices;
+    result
+}
+
+fn verify_text(graph: &Graph, ctx: &Context) -> Result<usize> {
+    let text = text::render(graph.nodes(), ctx)?;
+    let parsed = text::parse(&text, ctx, &[])?;
     if graph.revisions()?.hash != mijia_rules::revision::Revisions::of(&parsed.nodes)?.hash {
         return Err(Error::Conflict("rule round trip"));
     }
@@ -88,7 +95,7 @@ fn focus_ids<'a>(nodes: &'a [Value], focus: &[String], depth: u64) -> HashSet<&'
     for n in nodes {
         let id = n["id"].as_str().unwrap();
         for (_, target) in links(n) {
-            if let Some((to, _)) = target.split_once('.')
+            if let Some((to, _)) = target.rsplit_once('.')
                 && neighbors.contains_key(to)
             {
                 neighbors.entry(id).or_default().push(to);
@@ -579,7 +586,7 @@ pub async fn variable_list(reader: &dyn HubReader, scope: &str) -> Result<Vec<Va
         }
         let key = item["id"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .ok_or(Error::Protocol("variable ID"))?
             .to_owned();
         if !seen.insert(key) {
@@ -655,7 +662,7 @@ pub fn logs(raw: &str, query: &Value, now: u64) -> Result<Value> {
         let target = tail.split('|').next().unwrap_or_default();
         let contains = |name: &str| {
             ids.iter()
-                .any(|id| id == name.split('.').next().unwrap_or_default())
+                .any(|id| id == name.rsplit_once('.').map_or(name, |(node, _)| node))
         };
         if !matches!(kind, "i" | "l") {
             continue;

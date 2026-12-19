@@ -49,6 +49,35 @@ fn split_detail_focus_and_full_revisions() {
 }
 
 #[test]
+fn focus_and_link_logs_resolve_legacy_dotted_ids_without_prefix_matches() {
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    let mut nodes = parse(
+        "source onLoad -> dest\ndest delay 1s\nother delay 2s",
+        &ctx,
+        &[],
+    )
+    .unwrap()
+    .nodes;
+    nodes[0]["outputs"]["output"] = json!(["dest.old.input"]);
+    nodes[2]["id"] = json!("dest.old");
+    let graph = Graph::try_from(json!({"id":"demo","cfg":{"id":"demo","userData":{"name":"Demo"},"enable":false},"nodes":nodes})).unwrap();
+    let focused = shape(&graph, &json!({"focus":["source"]}), &ctx).unwrap();
+    let parsed = parse(focused["text"].as_str().unwrap(), &ctx, &[]).unwrap();
+    assert_eq!(parsed.nodes.len(), 2);
+    assert_eq!(parsed.nodes[1]["id"], "dest.old");
+    let now = 1767268800000;
+    let log = format!("3|{now}|l|g|source.output|dest.old.input|null");
+    assert_eq!(
+        logs(&log, &json!({"nodes":["dest.old"]}), now).unwrap()["total"],
+        1
+    );
+    assert_eq!(
+        logs(&log, &json!({"nodes":["dest"]}), now).unwrap()["total"],
+        0
+    );
+}
+
+#[test]
 fn log_counts_include_the_entire_window_and_use_utc_plus_eight() {
     let now = 1767268800000;
     let log = format!(

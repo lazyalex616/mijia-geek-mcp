@@ -267,9 +267,7 @@ impl Expected {
                             READ_TIMEOUT,
                         )
                         .await?;
-                    return Ok(
-                        item.get("value").is_some() && variable_digest(&item, true)? == *digest
-                    );
+                    return matches_variable_value(&item, scope, id, digest);
                 }
                 let table = query::variable_list(hub, scope.as_str()).await?;
                 let Some(item) = table.iter().find(|v| v["id"] == id.as_str()) else {
@@ -285,6 +283,32 @@ impl Expected {
                 || query::variable_list(hub, scope.as_str()).await?.is_empty()),
         }
     }
+}
+
+fn matches_variable_value(
+    item: &Value,
+    scope: &Scope,
+    id: &VariableId,
+    digest: &DigestBytes,
+) -> Result<bool> {
+    // 旧版只返回 value。若回执带有标识，必须与原写入目标一致。
+    Ok(item.get("id").is_none_or(|key| key == id.as_str())
+        && item.get("scope").is_none_or(|s| s == scope.as_str())
+        && item.get("value").is_some()
+        && variable_digest(item, true)? == *digest)
+}
+
+#[test]
+fn value_recovery_rejects_a_matching_value_from_a_different_target() {
+    let scope = "global".parse().unwrap();
+    let id = "v".parse().unwrap();
+    let digest = variable_digest(&json!({"value":1}), true).unwrap();
+    let matches = |item: Value| matches_variable_value(&item, &scope, &id, &digest).unwrap();
+    assert!(matches(json!({"value":1})));
+    assert!(matches(json!({"scope":"global","id":"v","value":1})));
+    assert!(!matches(json!({"scope":"Rdemo","id":"v","value":1})));
+    assert!(!matches(json!({"scope":"global","id":"other","value":1})));
+    assert!(!matches(json!({"scope":"global","id":"v"})));
 }
 
 fn variable_digest(value: &Value, value_only: bool) -> Result<DigestBytes> {

@@ -218,6 +218,88 @@ fn metadata_only_updates_preserve_unknown_fields_and_incomplete_positions() {
 }
 
 #[test]
+fn legacy_cards_resubmitted_without_edits_do_not_restart_the_rule() {
+    let mut raw = sample().into_raw();
+    raw["nodes"][0]["cfg"] = json!({"pos":{"x":12,"y":1},"custom":null});
+    let graph = Graph::try_from(raw).unwrap();
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    for change in [
+        Edit::Replace {
+            nodes: Some(graph.nodes().to_vec()),
+            name: None,
+            enable: None,
+        },
+        Edit::Patch(Box::new(Patch {
+            upsert: graph.nodes().to_vec(),
+            ..Default::default()
+        })),
+        Edit::Text {
+            text: mijia_rules::text::render(graph.nodes(), &ctx).unwrap(),
+            layout: Default::default(),
+        },
+    ] {
+        let intent = edit(&graph, change);
+        let planned = plan::candidate(&intent, Some(graph.clone()), &ctx, 123).unwrap();
+        assert_eq!(planned.mode, Action::None);
+        assert_eq!(planned.graph.unwrap().raw(), graph.raw());
+    }
+    let intent = edit(
+        &graph,
+        Edit::Patch(Box::new(Patch {
+            add:
+                r#"b raw {"type":"onLoad","cfg":{},"props":{},"inputs":{},"outputs":{"output":[]}}"#
+                    .into(),
+            ..Default::default()
+        })),
+    );
+    let planned = plan::candidate(&intent, Some(graph.clone()), &ctx, 123).unwrap();
+    let updated = planned.graph.unwrap();
+    assert_eq!(updated.nodes()[0], graph.nodes()[0]);
+    assert_eq!(updated.nodes()[1]["cfg"]["name"], "onLoad");
+    assert_eq!(updated.nodes()[1]["cfg"]["version"], 1);
+}
+
+#[test]
+fn card_moves_require_a_layout_revision_and_retain_measurements() {
+    let mut raw = sample().into_raw();
+    raw["nodes"][0]["cfg"]["pos"] = json!({"x":0,"y":0,"width":710,"height":100,"user":null});
+    raw["nodes"][0]["cfg"]["simplified"] = json!(true);
+    let graph = Graph::try_from(raw).unwrap();
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    let mut replacement = sample().nodes().to_vec();
+    replacement[0]["cfg"]["pos"] = json!({"x":42,"y":12});
+    for change in [
+        Edit::Replace {
+            nodes: Some(replacement.clone()),
+            name: None,
+            enable: None,
+        },
+        Edit::Patch(Box::new(Patch {
+            upsert: replacement.clone(),
+            ..Default::default()
+        })),
+    ] {
+        let mut intent = edit(&graph, change);
+        assert!(matches!(
+            plan::candidate(&intent, Some(graph.clone()), &ctx, 2),
+            Err(Error::Revision(RevisionError::Layout))
+        ));
+        if let Intent::Existing { base, .. } = &mut intent {
+            base.base_layout_hash = Some(graph.revisions().unwrap().layout_hash);
+        }
+        let planned = plan::candidate(&intent, Some(graph.clone()), &ctx, 2).unwrap();
+        assert_eq!(planned.changes.moved, ["a"]);
+        assert!(planned.changes.changed.is_empty());
+        let updated = planned.graph.unwrap();
+        assert_eq!(updated.nodes()[0]["cfg"]["simplified"], true);
+        assert_eq!(
+            updated.nodes()[0]["cfg"]["pos"],
+            json!({"x":42,"y":12,"width":710,"height":100,"user":null})
+        );
+    }
+}
+
+#[test]
 fn invalid_card_data_cannot_bypass_checks_using_a_delta_or_raw_json() {
     let graph = sample();
     let ctx = Context::empty("Rdemo".parse().unwrap());

@@ -148,3 +148,11 @@ test('a malformed property is omitted with its dependent action, without droppin
         assert.equal(normalized.events?.[0].arguments[0].dtype, 'unknown');
     }
 });
+
+test('输入属性缺失的动作不能接受任意数值，无参数动作应当保留', () => {
+    const spec = normalizeMiotSpec({ services: [{
+        iid: 1, description: 'Speaker',
+        actions: [{ iid: 1, description: 'Set level', in: [99] }, { iid: 2, description: 'Stop' }],
+    }] });
+    assert.deepEqual(spec.actions?.map((item) => item.aiid), [2]);
+});

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 mijia-service.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.24"
 tokio.workspace = true

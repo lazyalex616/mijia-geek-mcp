@@ -572,6 +572,31 @@ test('raw nodes preserve unknown fields and var is a legal node ID', () => {
     assert.equal(textToNodes('var\t$R.x number 0', ctx).variables[0].id, 'x');
 });
 
+test('既有下划线 ID 的普通卡片和备注可以通过 raw 行无损往返', () => {
+    const ctx = context();
+    const nodes = [n('prior_name', 'onLoad', {}), { ...sample()[0], id: 'prior_note' }, n('# old node', 'onLoad', {})];
+    const exported = nodesToText(nodes, ctx);
+    const restored = textToNodes(exported, ctx).nodes;
+    assert.equal(restored.length, nodes.length);
+    assert.ok(nodes.every((node, i) => sameNode(restored[i], node)));
+    assert.throws(() => textToNodes('new_name onLoad', ctx), /节点 ID/);
+});
+
+test('raw 行内外节点 ID 不一致时拒绝覆盖', () => {
+    assert.throws(() => textToNodes('a raw {"id":"b","type":"onLoad"}', context()), /ID 不一致/);
+});
+
+test('备注块的差异不能静默覆盖正文', () => {
+    assert.throws(() => textToNodes('<<< n +{"cfg":{"contents":null}}\n正文\n>>>', context()), /覆盖备注正文/);
+});
+
+test('同 ID 替换掉备注时，预览也必须报告备注变化', async () => {
+    const before = [sample()[0]];
+    const { gateway } = fakeGateway(before);
+    const preview = await putGraphText(gateway, '100', { baseHash: graphHash(before), text: 'note1 onLoad', dryRun: true });
+    assert.equal(preview.success && preview.data!.noteChanged, true, JSON.stringify(preview));
+});
+
 test('compact text checks clock inputs, variable comparisons and repeated ports', () => {
     const ctx = context();
     assert.equal(textToNodes('a getvar lamp1 2/1 $R.power', ctx).nodes[0].props.dtype, 'boolean');
@@ -587,6 +612,11 @@ test('replacing a multi-input card retains ports used by untouched sources', () 
     const replacement = textToNodes('j signalOr', ctx, existing).nodes;
     assert.deepEqual(replacement.map((v) => v.id), ['j']);
     assert.deepEqual(replacement[0].inputs, { input0: null, input1: null, input2: null });
+});
+
+test('紧凑文本按原生实现的上限检查端口编号，避免按错误编号分配大量输入', () => {
+    const ctx = context();
+    assert.throws(() => textToNodes('s onLoad -> j.input4096\nj signalOr', ctx), /端口编号/);
 });
 
 test('an empty or variable-only replacement cannot clear an existing rule', async () => {

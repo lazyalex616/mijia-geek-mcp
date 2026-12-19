@@ -221,6 +221,53 @@ async fn push_uses_the_last_complete_receipt_and_preview_leaves_bytes_alone() {
 }
 
 #[tokio::test]
+async fn incomplete_or_duplicate_lists_stop_before_any_file_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for reply in [
+        json!({"count":1,"graphs":[{"id":"demo"}],"truncated":true}),
+        json!({"count":2,"graphs":[{"id":"demo"}]}),
+        json!({"count":2,"graphs":[{"id":"demo"},{"id":"demo"}]}),
+        json!({"count":2,"graphs":[{"id":"demo"},{"id":"../invalid"}]}),
+    ] {
+        let peer = Fake {
+            reply: Some(reply),
+            ..Default::default()
+        };
+        assert!(
+            Command::Pull(dir.path().to_owned(), vec![])
+                .execute(&peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(peer.sent.lock().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn unchanged_pull_preserves_existing_file_identity_and_detects_concurrent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.rule");
+    let alias = dir.path().join("original");
+    let rule = Rule::parse(EXAMPLE).unwrap();
+    fs::write(&path, EXAMPLE).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    save(&rule, &path, Some(EXAMPLE)).unwrap();
+    fs::write(&alias, "concurrent edit").unwrap();
+    assert!(matches!(
+        save(&rule, &path, Some(EXAMPLE)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(read(&path).unwrap(), "concurrent edit");
+    assert!(
+        rule.matches_status(
+            &json!({"id":"demo","graphId":"other","hash":CONTENT,"layoutHash":LAYOUT})
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn direct_read_and_round_trip_request_only_the_expected_data() {
     let check = Fake::default();
     command(&["check"]).execute(&check).await.unwrap();

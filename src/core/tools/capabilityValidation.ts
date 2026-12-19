@@ -4,6 +4,7 @@ import type { Graph, GraphNode, ValidationError } from '../types/graph';
 import type { Variable } from '../types';
 import { fetchMiotSpec } from './device';
 import { getDeviceListFor } from './gatewayCache';
+import { readVariableMap } from './variableWrite';
 
 export interface DeviceCapabilities {
     urn: string;
@@ -127,7 +128,7 @@ function validateAction(node: GraphNode, device: DeviceCapabilities): Validation
     return errors;
 }
 
-export function variableReferences(nodes: GraphNode[]): VariableReference[] {
+export function variableReferences(nodes: GraphNode[], issues?: ValidationError[]): VariableReference[] {
     const references: VariableReference[] = [];
     const add = (node: GraphNode, value: unknown, expectedType?: 'number' | 'string'): void => {
         if (!value || typeof value !== 'object') return;
@@ -140,7 +141,11 @@ export function variableReferences(nodes: GraphNode[]): VariableReference[] {
         if (!props || typeof props !== 'object') continue;
         const declaredType = props.varType === 'string' || props.dtype === 'string' ? 'string' : 'number';
         const resultType = node.type === 'varSetString' ? 'string' : ['varSetNumber', 'deviceInputSetVar', 'deviceGetSetVar', 'varChange', 'varGet'].includes(node.type) ? declaredType : undefined;
-        if (resultType) add(node, props, resultType);
+        // 事件赋值引用位于 arguments，其余赋值与读取节点必须直接指定目标。
+        const eventAssignment = node.type === 'deviceInputSetVar' && Array.isArray(props.arguments) && props.piid === undefined;
+        if (resultType && !eventAssignment && (typeof props.id !== 'string' || !props.id.trim() || typeof props.scope !== 'string' || !props.scope.trim())) {
+            issues?.push(error(node, 'incomplete_variable_reference', '缺少变量 ID 或作用域'));
+        } else if (resultType) add(node, props, resultType);
         if (node.type === 'deviceOutput' && typeof props.aiid !== 'number') {
             const dtype = props.dtype;
             add(node, props, dtype === 'string' ? 'string' : dtype === 'number' ? 'number' : undefined);
@@ -160,16 +165,6 @@ export function variableReferences(nodes: GraphNode[]): VariableReference[] {
     return references;
 }
 
-export function graphReferencesVariable(nodes: GraphNode[], id: string, scope: string): boolean {
-    // Destructive checks must also notice references inside vendor extensions.
-    const matches = (value: unknown): boolean => {
-        if (!value || typeof value !== 'object') return false;
-        const entry = value as Record<string, unknown>;
-        return (entry.scope === scope && entry.id === id) || Object.values(entry).some(matches);
-    };
-    return nodes.some((node) => matches(node.props));
-}
-
 /** 变量校验选项 */
 export interface VariableValidationOptions {
     /** 本规则变量声明（创建前尚未写入网关）；scope 为 "rule" 的引用只在这里解析 */
@@ -186,21 +181,18 @@ export async function validateGraphVariablesWithGateway(gateway: GatewayClient, 
     const variablesByScope = new Map<string, Map<string, Variable>>();
     const ruleVariables = options?.ruleVariables ? new Map(options.ruleVariables.map((variable) => [variable.id, variable])) : undefined;
     const declared = new Map((options?.declaredVariables || []).map((variable) => [`${variable.scope}/${variable.id}`, variable]));
-    const references = variableReferences(nodes);
+    const references = variableReferences(nodes, errors);
     // 用到的作用域同时读取，而不是逐个排队
     const scopes = [...new Set(references.map((reference) => reference.scope).filter((scope) => scope !== 'rule'))];
     const scopeResults = await Promise.all(scopes.map(async (scope) => {
         try {
-            const response = await gateway.callApi<Variable[] | Record<string, Variable>>('getVarList', { scope }, 10000);
-            const entries = Array.isArray(response)
-                ? response.flatMap((variable) => typeof variable.id === 'string' ? [[variable.id, variable] as const] : [])
-                : Object.entries(response || {});
-            return { scope, variables: new Map(entries) as Map<string, Variable> };
+            return { scope, variables: await readVariableMap(gateway, scope) };
         } catch (cause) {
             return { scope, cause };
         }
     }));
     const failedScopes = new Map<string, unknown>();
+    const reportedScopes = new Set<string>();
     for (const result of scopeResults) {
         if ('variables' in result) variablesByScope.set(result.scope, result.variables!);
         else failedScopes.set(result.scope, result.cause);
@@ -219,9 +211,11 @@ export async function validateGraphVariablesWithGateway(gateway: GatewayClient, 
                 if (reference.expectedType && pending.type !== reference.expectedType) errors.push(error(reference.node, 'variable_type_mismatch', `变量 ${reference.scope}/${reference.id} 类型为 ${pending.type}，需要 ${reference.expectedType}`));
                 continue;
             }
-            errors.push(error(reference.node, 'variable_scope_unavailable', `无法读取变量作用域 ${reference.scope}: ${String(failedScopes.get(reference.scope))}`));
-            failedScopes.delete(reference.scope);
-            variablesByScope.set(reference.scope, new Map());
+            if (!reportedScopes.has(reference.scope)) {
+                errors.push(error(reference.node, 'variable_scope_unavailable', `无法读取变量作用域 ${reference.scope}: ${String(failedScopes.get(reference.scope))}`));
+                reportedScopes.add(reference.scope);
+            }
+            continue;
         }
         const variable = variablesByScope.get(reference.scope)!.get(reference.id) ?? pending;
         if (!variable) errors.push(error(reference.node, 'unknown_variable', `变量 ${reference.scope}/${reference.id} 不存在`));

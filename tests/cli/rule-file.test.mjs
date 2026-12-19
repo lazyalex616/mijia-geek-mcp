@@ -1,9 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatRuleFile, parseRuleFile, pulledRuleFile, requireCallable, requireRevision } from '../../scripts/rule-file.mjs';
+import { checkPreview, formatRuleFile, listedRuleIds, parseRuleFile, pulledRuleFile, requireCallable, requireRevision } from '../../scripts/rule-file.mjs';
 
 const text = '<<< note\n# id: 900\n# name: example\n# base: 0123456789abcdef\n>>>\na onLoad';
 const rule = { id: '123', name: 'Example', enable: true, hash: '1111111111111111', text };
+
+test('pull rejects incomplete inventories before writing any files', () => {
+  assert.deepEqual(listedRuleIds({ count: 1, graphs: [rule] }), [rule.id]);
+  for (const data of [{ count: 2, graphs: [rule] }, { count: 1, graphs: [rule], truncated: true },
+    { count: 2, graphs: [rule, rule] }, { count: 2, graphs: [rule, {}] }]) assert.throws(() => listedRuleIds(data));
+});
+
+test('previews validate both revisions and rule IDs, bodies cannot inject missing headers', () => {
+  const previous = { id: rule.id, baseLayoutHash: rule.hash };
+  const reply = { graphId: rule.id, hash: rule.hash, layoutHash: rule.hash };
+  assert.doesNotThrow(() => checkPreview(reply, previous));
+  for (const patch of [{ id: 'other' }, { layoutHash: undefined }, { layoutHash: 'bad' }, { truncated: true }]) {
+    assert.throws(() => checkPreview({ ...reply, ...patch }, previous));
+  }
+  for (const header of ['# enable: false', '# layout: 1111111111111111']) {
+    assert.throws(() => formatRuleFile({ ...rule, enable: undefined, text: header + '\na onLoad' }), /文件头/);
+  }
+});
 
 test('direct calls cannot send unversioned rule edits to a legacy server', () => {
   for (const name of ['patch_graph', 'put_graph_text', 'update_graph', 'toggle_graph', 'delete_graph']) {

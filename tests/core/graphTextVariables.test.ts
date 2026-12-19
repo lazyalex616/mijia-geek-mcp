@@ -124,6 +124,17 @@ test('patchGraphV2 重复声明同一变量但类型冲突时报错且不写入'
     assert.equal(calls.some((call) => call.method === 'createVar' || call.method === 'setGraph'), false);
 });
 
+test('变量类型相同但初值或显示名称不同时也要拒绝重复声明', async () => {
+    for (const add of ['var $R.x number 1', 'var $R.x number 0 "other"']) {
+        const { gateway, calls } = fakeGateway(base());
+        const result = await patchGraphV2(gateway, '100', {
+            baseHash, add, variables: [{ id: 'x', scope: 'rule', type: 'number', value: 0 }],
+        });
+        assert.match(result.success ? '' : result.error, /R100\/x 声明了两次/);
+        assert.ok(calls.every(({ method }) => method.startsWith('get')));
+    }
+});
+
 // ==================== 批量文本里的连线 ====================
 
 test('patchGraphV2 add 的字符串里含 -> 时按词法切分，不误删字符串内容', async () => {

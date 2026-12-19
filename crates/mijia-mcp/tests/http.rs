@@ -32,6 +32,10 @@ fn defaults_and_invalid_settings() {
         ("MCP_SESSION_TTL_MINUTES", "0"),
         ("MCP_HTTP_HOST", "::"),
         ("MCP_HTTP_HOST", "[localhost]"),
+        ("MCP_AUTH_TOKEN", " "),
+        ("MCP_AUTH_TOKEN", " padded"),
+        ("MCP_AUTH_TOKEN", "padded "),
+        ("MCP_AUTH_TOKEN", "line\nbreak"),
         ("MCP_ALLOWED_HOSTS", "nas.local:abc"),
         ("MCP_ALLOWED_HOSTS", "http://nas.local"),
         ("MCP_ALLOWED_HOSTS", "[::1]:x"),
@@ -43,6 +47,45 @@ fn defaults_and_invalid_settings() {
     ] {
         assert!(Options::parse(|key| (key == name).then(|| value.to_owned())).is_err());
     }
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_an_incomplete_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let app = router(
+        support::handler(),
+        Options::parse(|_| None).unwrap(),
+        stop.clone(),
+    );
+    let shutdown = stop.clone().cancelled_owned();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap();
+    });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\nContent-Length: 64\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    // 100 Continue 表明分发器已经在等待正文。客户端保持发送端打开。
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut interim))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stop.cancel();
+    timeout(Duration::from_secs(3), server)
+        .await
+        .expect("shutdown waited for unfinished request")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 "));
 }
 
 #[tokio::test]

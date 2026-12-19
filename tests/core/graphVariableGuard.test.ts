@@ -705,6 +705,20 @@ test('missing rule metadata is written back as read, without an invented transfo
     for (const { input } of writes) assert.equal(Object.hasOwn(input.cfg?.userData ?? input.userData, 'transform'), false);
 });
 
+test('改名保留规则顶层扩展，丢失回执后必须核对扩展字段', async () => {
+    let saved: Record<string, unknown> | undefined;
+    const extension = { user: { data: [0, null, 'abc'] } };
+    const gateway = { async callApi(method: string, input: Record<string, unknown>) {
+        if (method === 'getGraph') return saved ? { ...saved, extension: null } : { id: '1', nodes: [], extension };
+        if (method === 'getGraphList') return [{ id: '1', enable: true }];
+        if (method === 'setGraph') saved = input;
+        throw new Error('timeout');
+    } } as unknown as GatewayClient;
+    const result = await updateGraph(gateway, '1', { baseHash: graphHash([]), name: 'Renamed' });
+    assert.deepEqual(saved?.extension, extension);
+    assert.equal(!result.success && result.outcome, 'unknown');
+});
+
 test('a full update fills metadata only on new cards and leaves saved legacy cards untouched', async () => {
     let saved: Graph | undefined;
     const legacy: GraphNode = { id: 'old', type: 'onLoad', cfg: { pos: { x: 0, y: 0 } }, props: {}, inputs: {}, outputs: { output: [] } };

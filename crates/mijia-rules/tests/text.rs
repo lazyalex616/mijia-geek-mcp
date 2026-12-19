@@ -95,6 +95,32 @@ fn links_between_replacements_and_additions_resolve_with_untouched_sources() {
 }
 
 #[test]
+fn indexed_exports_keep_numbered_inputs_and_ignore_replaced_wires() {
+    let ctx = context();
+    let text = "s onLoad -> gate.input5\ngate signalOr -> gate.input2";
+    let initial = parse(text, &ctx, &[]).unwrap();
+    assert_eq!(render(&initial.nodes, &ctx).unwrap(), text);
+    let focused =
+        mijia_rules::text::matching_blocks(&initial.nodes, &ctx, |n| n["id"] == "gate").unwrap();
+    assert_eq!(focused, ["gate signalOr -> gate.input2"]);
+    let next = combined(
+        "",
+        "s onLoad\ngate signalOr -> gate.input2",
+        &ctx,
+        &initial.nodes,
+    )
+    .unwrap();
+    assert_eq!(
+        next.nodes[1]["inputs"],
+        json!({"input0":null,"input1":null,"input2":null})
+    );
+    assert_eq!(
+        render(&next.nodes, &ctx).unwrap(),
+        "s onLoad\ngate signalOr -> gate.input2"
+    );
+}
+
+#[test]
 fn macros_literals_and_names() {
     let mut ctx = context();
     let result=parse("var $R.s string \"hi\"\nvar onLoad\n@pulse a $x hold=3min\n@tts b \"Test speaker\" volume=50 text=$R.s\nq getvar Lamp 2/1 $R.y\ns sset $R.s = \"a -> b\"",&ctx,&[]).unwrap();

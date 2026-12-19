@@ -59,3 +59,11 @@ test('变量能力校验覆盖设备事件参数赋值', async () => {
 
     assert.deepEqual(errors.map((item) => item.type), ['unknown_variable']);
 });
+
+test('缺少变量 ID 或作用域的节点不能跳过能力校验', async () => {
+    const gateway = { async callApi() { throw new Error('无须访问网关'); } } as unknown as GatewayClient;
+    for (const type of ['varGet', 'varSetNumber', 'varSetString', 'varChange', 'deviceInputSetVar', 'deviceGetSetVar']) {
+        const errors = await validateGraphVariablesWithGateway(gateway, [node(type, { id: 'x' }), node(type, { scope: 'global' })]);
+        assert.deepEqual(errors.map((issue) => issue.type), ['incomplete_variable_reference', 'incomplete_variable_reference']);
+    }
+});

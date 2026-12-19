@@ -244,33 +244,70 @@ fn apply_diff(node: &mut Value, diff: &Value) -> Parse<()> {
     Ok(())
 }
 
-fn resolve_targets(parsed: &mut [Line], existing: &[Value]) -> Result<(), Diagnostic> {
-    let mut kinds = HashMap::new();
-    for item in parsed.iter() {
-        let id = item.node["id"].as_str().unwrap().to_owned();
-        if kinds
-            .insert(id, item.node["type"].as_str().unwrap().to_owned())
-            .is_some()
-        {
-            return Err(Diagnostic {
-                line: item.line,
-                message: "duplicate node ID",
-            });
+// 导出时每张卡片都要回读校验。整图共用一次索引，避免逐行扫描所有连线。
+#[derive(Default)]
+struct Targets {
+    kinds: HashMap<String, String>,
+    counts: HashMap<String, usize>,
+}
+
+impl Targets {
+    fn build(parsed: &[Line], existing: &[Value]) -> Result<Self, Diagnostic> {
+        let mut index = Self::default();
+        for item in parsed {
+            let id = item.node["id"].as_str().unwrap();
+            if index.kinds.contains_key(id) {
+                return Err(Diagnostic {
+                    line: item.line,
+                    message: "duplicate node ID",
+                });
+            }
+            index.add(&item.node);
         }
-    }
-    let untouched = existing
-        .iter()
-        .filter(|node| {
-            node["id"]
+        for node in existing {
+            if node["id"]
                 .as_str()
-                .is_some_and(|id| !kinds.contains_key(id))
-        })
-        .collect::<Vec<_>>();
-    for node in &untouched {
+                .is_some_and(|id| !index.kinds.contains_key(id))
+            {
+                index.add(node);
+            }
+        }
+        Ok(index)
+    }
+
+    fn add(&mut self, node: &Value) {
         if let (Some(id), Some(kind)) = (node["id"].as_str(), node["type"].as_str()) {
-            kinds.insert(id.to_owned(), kind.to_owned());
+            self.kinds.insert(id.to_owned(), kind.to_owned());
+        }
+        // 编号输入必须显式指定，解析隐式端口前就能统计最大下标。
+        for (_, target) in links(node) {
+            if let Some((id, port)) = target.rsplit_once('.')
+                && let Some(digits) = port
+                    .strip_prefix("input")
+                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && let Ok(index) = digits.parse::<usize>()
+            {
+                let max = self.counts.entry(id.to_owned()).or_insert(1);
+                *max = (*max).max(index);
+            }
         }
     }
+}
+
+enum Neighbors<'a> {
+    Existing(&'a [Value]),
+    Export(&'a Targets),
+}
+
+fn resolve_targets(parsed: &mut [Line], neighbors: Neighbors<'_>) -> Result<(), Diagnostic> {
+    let built;
+    let Targets { kinds, counts } = match neighbors {
+        Neighbors::Existing(nodes) => {
+            built = Targets::build(parsed, nodes)?;
+            &built
+        }
+        Neighbors::Export(index) => index,
+    };
     for item in parsed.iter_mut().filter(|line| !line.raw) {
         let fail = |message| Diagnostic {
             line: item.line,
@@ -293,20 +330,6 @@ fn resolve_targets(parsed: &mut [Line], existing: &[Value]) -> Result<(), Diagno
                         .ok_or_else(|| fail("target requires an explicit port"))?;
                     *target = json!(format!("{id}.{port}"));
                 }
-            }
-        }
-    }
-    let mut counts = HashMap::new();
-    for node in untouched.into_iter().chain(parsed.iter().map(|p| &p.node)) {
-        for (_, target) in links(node) {
-            if let Some((id, port)) = target.rsplit_once('.')
-                && let Some(digits) = port
-                    .strip_prefix("input")
-                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && let Ok(index) = digits.parse::<usize>()
-            {
-                let max = counts.entry(id.to_owned()).or_insert(1usize);
-                *max = (*max).max(index);
             }
         }
     }
@@ -351,13 +374,13 @@ fn resolve_targets(parsed: &mut [Line], existing: &[Value]) -> Result<(), Diagno
 }
 
 pub fn parse(text: &str, ctx: &Context, existing: &[Value]) -> Result<Parsed, Diagnostic> {
-    parse_with_boundary(text, ctx, existing, None)
+    parse_with_boundary(text, ctx, Neighbors::Existing(existing), None)
 }
 
 fn parse_with_boundary(
     text: &str,
     ctx: &Context,
-    existing: &[Value],
+    neighbors: Neighbors<'_>,
     split: Option<(usize, HashSet<&str>)>,
 ) -> Result<Parsed, Diagnostic> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -450,7 +473,7 @@ fn parse_with_boundary(
             }
         }
     }
-    resolve_targets(&mut entries, existing)?;
+    resolve_targets(&mut entries, neighbors)?;
     Ok(Parsed {
         nodes: entries.into_iter().map(|item| item.node).collect(),
         variables,
@@ -472,7 +495,7 @@ pub fn combined(
     parse_with_boundary(
         &format!("{add}\n{replace}"),
         ctx,
-        existing,
+        Neighbors::Existing(existing),
         Some((boundary, existing_ids)),
     )
 }

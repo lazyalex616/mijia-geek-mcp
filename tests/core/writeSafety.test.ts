@@ -122,6 +122,27 @@ test('a lost variable value write blocks only that variable and settles once it 
     assert.deepEqual(mutations, ['setVarValue', 'createVar', 'setGraph', 'setGraph']);
 });
 
+test('规则保存未确认时，扩展字段中的变量引用也要阻止删除', async () => {
+    const { gateway, mutations } = hub('old');
+    const result = await patchGraphV2(gateway, '100', {
+        baseHash, merge: [{ id: 'a', props: { vendor: [{ input: { scope: 'global', id: 'x' } }] } }],
+    });
+    assert.equal(!result.success && result.outcome, 'unknown');
+    const deletion = await deleteVariable(gateway, 'x');
+    assert.equal(!deletion.success && deletion.outcome, 'unknown');
+    assert.deepEqual(mutations, ['setGraph']);
+});
+
+test('noteId 指向带有 contents 的普通节点时也不能修改它', async () => {
+    const { gateway, mutations } = hub();
+    const result = await patchGraphV2(gateway, '100', {
+        baseHash, merge: [{ id: 'a', cfg: { contents: [{ insert: '保留\n' }] } }],
+        noteId: 'a', note: [{ set: '新备注' }],
+    });
+    assert.match(result.success ? '' : result.error, /不是备注/);
+    assert.deepEqual(mutations, []);
+});
+
 test('only acknowledged creations are eligible for cleanup after an explicit rejection', async () => {
     for (const mode of ['rejected', 'late-variable'] as const) {
         const { gateway, mutations } = hub(mode);

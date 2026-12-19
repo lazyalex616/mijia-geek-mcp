@@ -5,7 +5,8 @@ use std::{
 };
 
 use mijia_service::{Error, Result};
-use serde_json::{Value, json};
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
 const MAX_STORE: u64 = 64 * 1024 * 1024;
@@ -83,6 +84,28 @@ pub(super) fn lock(path: &Path, wait: bool) -> Result<File> {
     Ok(file)
 }
 
+// 直接反序列化为 Value 时，重复的草稿或操作 ID 会静默覆盖前一条记录。
+// 在构造文档时检查原始键，保留记录内部的扩展字段、数值精度和顺序。
+struct Records;
+
+impl<'de> Visitor<'de> for Records {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object with unique record IDs")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Value, M::Error> {
+        let mut records = Map::new();
+        while let Some((key, record)) = map.next_entry()? {
+            if records.insert(key, record).is_some() {
+                return Err(serde::de::Error::custom("duplicate record ID"));
+            }
+        }
+        Ok(Value::Object(records))
+    }
+}
+
 pub(super) fn load(path: &Path) -> Result<Value> {
     if !regular_file(path)? {
         return Ok(json!({}));
@@ -95,12 +118,15 @@ pub(super) fn load(path: &Path) -> Result<Value> {
     if bytes.len() as u64 > MAX_STORE {
         return Err(Error::Storage("document too large"));
     }
-    let value: Value =
-        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
-            .map_err(|_| Error::Storage("invalid state JSON"))?;
-    if !value.is_object() {
-        return Err(Error::Storage("invalid state document"));
-    }
+    let mut decoder = serde_json::Deserializer::from_slice(
+        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
+    );
+    let value = decoder
+        .deserialize_map(Records)
+        .map_err(|_| Error::Storage("invalid state document"))?;
+    decoder
+        .end()
+        .map_err(|_| Error::Storage("invalid state JSON"))?;
     Ok(value)
 }
 
@@ -186,6 +212,32 @@ fn sync_parent(_parent: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_record_ids_and_trailing_input_are_not_silently_discarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.json");
+        replace(&path, &json!({})).unwrap();
+        for invalid in [
+            r#"{"id":1,"id":2}"#,
+            r#"{"id":1,"i\u0064":2}"#,
+            r#"{"id":1} {}"#,
+            r#"[]"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(matches!(load(&path), Err(Error::Storage(_))));
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::write(
+            &path,
+            "\u{feff}{\"id\":{\"vendor\":12345678901234567890123456789}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap()["id"]["vendor"].to_string(),
+            "12345678901234567890123456789"
+        );
+    }
 
     #[test]
     fn interruption_after_sync_preserves_old_document() {

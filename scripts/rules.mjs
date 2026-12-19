@@ -22,7 +22,7 @@ import { link, lstat, open, readFile, rename, unlink, mkdir, readdir } from 'nod
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { formatRuleFile, parseRuleFile, pulledRuleFile, requireCallable, requireRevision, validFileId, validHash } from './rule-file.mjs';
+import { checkPreview, formatRuleFile, listedRuleIds, parseRuleFile, pulledRuleFile, requireCallable, requireRevision, validFileId, validHash } from './rule-file.mjs';
 
 function fail(message) {
   throw new Error(message);
@@ -49,7 +49,7 @@ async function connect() {
   if (!url) fail("请设置 OH_MY_SAGE_URL，例如 http://127.0.0.1:3790/mcp");
   const token = process.env.OH_MY_SAGE_TOKEN;
   const transport = new StreamableHTTPClientTransport(new URL(url), {
-    requestInit: token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
+    requestInit: { redirect: 'error', ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}) },
   });
   const client = new Client({ name: "mijia-geek-rules", version: "1.0.0" });
   await client.connect(transport);
@@ -81,6 +81,10 @@ async function readRule(file, optional = false) {
 }
 
 async function saveRule(file, before, content) {
+  if (content === before) {
+    if (await readRule(file) !== before) fail(`${file} 在请求期间被修改，已保留本地文件`);
+    return;
+  }
   const temp = `${file}.${randomUUID()}.tmp`;
   const output = await open(temp, 'wx', 0o600);
   try {
@@ -103,7 +107,7 @@ async function pull(client, ids, dir) {
   let targets = ids;
   if (targets.length === 0) {
     const list = await callTool(client, "mijia_get_graphs", { response_format: "json" });
-    targets = list.graphs.map((graph) => graph.id);
+    targets = listedRuleIds(list);
   }
   for (const id of targets) {
     if (!validFileId(id)) fail('规则 ID 不适合作为文件名');
@@ -123,15 +127,15 @@ async function push(client, files, dryRun) {
     const previous = parseRuleFile(content, file);
     const { id, baseHash, baseLayoutHash, text } = previous;
     const data = await callTool(client, "mijia_put_graph_text", { id, baseHash, baseLayoutHash, text, dryRun: Boolean(dryRun) });
-    if (dryRun && (data.graphId !== id || !validHash(data.hash) || data.truncated)) fail(`${file} 的预览结果不完整或 ID 不一致`);
+    if (dryRun) checkPreview(data, previous);
     console.log(`${file}: ${data.message}`);
     if (data.added?.length) console.log(`  新增: ${data.added.join(", ")}`);
     if (data.changed?.length) console.log(`  修改: ${data.changed.join(", ")}`);
     if (data.removed?.length) console.log(`  删除: ${data.removed.join(", ")}`);
     if (data.noteChanged) console.log("  备注已更新");
     for (const warning of data.warnings ?? []) console.warn(`${file}: ${warning}`);
-    if (data.truncated) console.warn(`${file}: 回执已截断，本地文件未覆盖，请先核对状态，不要重复提交`);
-    else if (!dryRun) {
+    if (data.truncated) fail(`${file}: 回执已截断，本地文件未覆盖，请先核对状态，不要重复提交`);
+    if (!dryRun) {
       try { await saveRule(file, content, formatRuleFile(data, previous)); }
       catch (error) { fail(`${file}: 网关已返回结果，本地文件更新失败，请先核对状态，不要重复提交：${error.message}`); }
     }
@@ -144,7 +148,8 @@ async function status(client, dir) {
     const content = await readRule(join(dir, name));
     const { id, baseHash, baseLayoutHash } = parseRuleFile(content, name);
     const data = await callTool(client, "mijia_get_graph", baseLayoutHash ? { id, detail: 'summary' } : { id, ifNoneMatch: baseHash });
-    if (data.id !== id || data.truncated || !validHash(data.hash) || (baseLayoutHash && !validHash(data.layoutHash))) fail(`${name} 的版本回执不完整`);
+    if (data.id !== id || (data.graphId !== undefined && data.graphId !== id) || data.truncated || !validHash(data.hash)
+      || ((baseLayoutHash || data.layoutHash !== undefined) && !validHash(data.layoutHash))) fail(`${name} 的版本回执不完整`);
     const same = data.hash === baseHash && (!baseLayoutHash || data.layoutHash === baseLayoutHash);
     console.log(`${same ? "网关版本未变" : "网关已变化"}  ${name}`);
   }

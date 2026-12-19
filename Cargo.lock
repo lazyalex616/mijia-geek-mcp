@@ -1302,7 +1302,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "k256",
- "mijia-rules",
  "mijia-service",
  "rand_core 0.6.4",
  "reqwest",
@@ -1336,6 +1335,7 @@ version = "0.2.0-dev.1"
 dependencies = [
  "axum",
  "bytes",
+ "futures-util",
  "http",
  "http-body-util",
  "jsonschema",
@@ -1387,6 +1387,7 @@ version = "0.2.0-dev.1"
 dependencies = [
  "mijia-rules",
  "mijia-service",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

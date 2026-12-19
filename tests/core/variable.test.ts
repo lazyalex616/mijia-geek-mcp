@@ -2,6 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { GatewayClient } from '../../src/core/gateway/client';
 import { createVariable, deleteVariable, getVariableConfig, getVariables, getVariableValue } from '../../src/core/tools/variable';
+import { validateGraphVariablesWithGateway } from '../../src/core/tools/capabilityValidation';
+
+test('变量查询和规则校验都必须拒绝重复、错位或不完整的变量表', async () => {
+    const entry = { id: 'x', scope: 'global', type: 'number' };
+    for (const response of [null, [entry, entry], { x: { ...entry, id: 'y' } }, [entry, {}], [{ ...entry, scope: 'R1' }]]) {
+        const gateway = { async callApi() { return response; } } as unknown as GatewayClient;
+        assert.equal((await getVariables(gateway)).success, false);
+        const issues = await validateGraphVariablesWithGateway(gateway, [
+            { id: 'n', type: 'varGet', props: { id: 'x', scope: 'global' }, cfg: {}, inputs: {}, outputs: {} },
+        ]);
+        assert.deepEqual(issues.map((issue) => issue.type), ['variable_scope_unavailable']);
+    }
+});
 
 test('变量生命周期 API 使用网关真实参数和响应结构', async () => {
     const calls: Array<{ method: string; params: unknown; timeout: number }> = [];

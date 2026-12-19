@@ -12,8 +12,8 @@ import type { ToolResponse, Variable } from '../types';
 import { validateGraph } from './base';
 import { validateGraphCapabilitiesWithGateway } from './capabilityValidation';
 import { fetchMiotSpec } from './device';
-import { checkSnapshot, getGraph, graphDependencies, normalizeNewNodes, serializeGraphWrite, writeGraphNodes } from './graph';
-import { readScopes, readVariableMap, VariableBatch } from './variableWrite';
+import { checkSnapshot, getGraph, normalizeNewNodes, serializeGraphWrite, writeGraphNodes } from './graph';
+import { graphDependencies, readScopes, readVariableMap, VariableBatch } from './variableWrite';
 import { graphKey, requireSettled, variableKey, writeFailure } from './writeSafety';
 import { applyGraphPatch, type GraphPatch } from './graphEdit';
 import { graphHash, layoutHash, positionChangedIds, positionKey, staleError } from './graphHash';
@@ -278,13 +278,14 @@ export async function checkGraphLayout(gateway: GatewayClient, id: string, input
     }
 }
 
-function diffIds(before: GraphNode[], after: GraphNode[]): { added: string[]; changed: string[]; removed: string[] } {
+function diffIds(before: GraphNode[], after: GraphNode[]): { added: string[]; changed: string[]; removed: string[]; noteChanged: boolean } {
     const old = new Map(before.map((node) => [node.id, node]));
     const now = new Map(after.map((node) => [node.id, node]));
     const added = after.filter((node) => !old.has(node.id)).map((node) => node.id);
     const removed = before.filter((node) => !now.has(node.id)).map((node) => node.id);
     const changed = after.filter((node) => old.has(node.id) && !sameNode(old.get(node.id)!, node)).map((node) => node.id);
-    return { added, changed, removed };
+    const noteChanged = [...added, ...changed, ...removed].some((id) => old.get(id)?.type === 'nop' || now.get(id)?.type === 'nop');
+    return { added, changed, removed, noteChanged };
 }
 
 /** 保留原坐标与简化卡片状态（cfg.simplified）；备注正文变化时按行数调整高度 */
@@ -425,9 +426,8 @@ async function commitNodes(
     // 与 writeGraphNodes 相同的补全只作用于新卡片，预览与正式写入的 hash 一致
     const arranged = { ...laidOut, nodes: normalizeNewNodes(before, laidOut.nodes) };
     const nodes = arranged.nodes;
-    const { added, changed, removed } = diffIds(before, nodes);
+    const { added, changed, removed, noteChanged } = diffIds(before, nodes);
     const moved = positionChangedIds(before, nodes);
-    const noteChanged = [...added, ...changed, ...removed].some((nodeId) => (nodes.find((node) => node.id === nodeId) || before.find((node) => node.id === nodeId))?.type === 'nop');
     const diff = changeText(before, nodes, [...added, ...changed], options.ctx);
     const issues = structuralIssues(id, nodes);
     const warnings = [...filterWarnings(before, nodes, changed), ...newStructuralWarnings(id, before, issues)];
@@ -589,7 +589,7 @@ function applyPositions(nodes: GraphNode[], positions: PatchV2Input['positions']
     };
 }
 
-/** 合并重复的变量声明（同一作用域/ID 只建一次）；类型冲突时报错 */
+/** 同一作用域和 ID 的声明必须一致，只创建一次。 */
 function dedupeVariables(variables: RuleTextVariable[]): { variables: RuleTextVariable[]; error?: string } {
     const byKey = new Map<string, RuleTextVariable>();
     for (const variable of variables) {
@@ -597,6 +597,9 @@ function dedupeVariables(variables: RuleTextVariable[]): { variables: RuleTextVa
         const previous = byKey.get(key);
         if (!previous) byKey.set(key, variable);
         else if (previous.type !== variable.type) return { variables, error: `变量 ${key} 声明了两次且类型不一致（${previous.type} / ${variable.type}）` };
+        else if (previous.value !== variable.value || (previous.name?.trim() || previous.id) !== (variable.name?.trim() || variable.id)) {
+            return { variables, error: `变量 ${key} 声明了两次且初值或显示名称不一致` };
+        }
     }
     return { variables: [...byKey.values()] };
 }
@@ -642,7 +645,7 @@ export const patchGraphV2 = serializeGraphWrite(async (gateway: GatewayClient, i
         }
 
         if (input.note && input.note.length > 0) {
-            const noteIndex = input.noteId ? nodes.findIndex((node) => node.id === input.noteId) : nodes.findIndex((node) => node.type === 'nop');
+            const noteIndex = nodes.findIndex((node) => node.type === 'nop' && (!input.noteId || node.id === input.noteId));
             if (noteIndex === -1) {
                 const noteId = input.noteId || 'note1';
                 if (nodes.some((node) => node.id === noteId)) return { success: false, error: `节点 ${noteId} 已存在且不是备注` };

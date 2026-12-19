@@ -81,9 +81,19 @@ pub fn references<'a>(nodes: &'a [Value]) -> Vec<Reference<'a>> {
 
 pub fn variable_issues(nodes: &[Value], variables: &Variables) -> Vec<Issue> {
     let mut issues = vec![];
+    let incomplete = |value: &Value| {
+        ["id", "scope"]
+            .iter()
+            .any(|field| value[field].as_str().is_none_or(|s| s.trim().is_empty()))
+    };
     for node in nodes {
         let p = &node["props"];
-        if matches!(
+        // 只有设备事件赋值在 arguments 中指定目标，普通变量卡片不能由 eiid 跳过校验。
+        let event = node["type"] == "deviceInputSetVar"
+            && p["eiid"].is_number()
+            && p["arguments"].is_array()
+            && p.get("piid").is_none();
+        let direct = matches!(
             node["type"].as_str(),
             Some(
                 "varSetNumber"
@@ -93,9 +103,15 @@ pub fn variable_issues(nodes: &[Value], variables: &Variables) -> Vec<Issue> {
                     | "deviceGetSetVar"
                     | "deviceInputSetVar"
             )
-        ) && !p["eiid"].is_number()
-            && (!p["id"].is_string() || !p["scope"].is_string())
-        {
+        ) && !event;
+        let broken_expression =
+            matches!(node["type"].as_str(), Some("varSetNumber" | "varSetString"))
+                && p["elements"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["type"] == "var" && incomplete(item))
+                });
+        if (direct && incomplete(p)) || broken_expression {
             issues.push(error(
                 node,
                 "incomplete_variable_reference",

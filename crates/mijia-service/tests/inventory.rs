@@ -18,6 +18,7 @@ struct Fake {
     pause: tokio::sync::Notify,
     release: tokio::sync::Notify,
     pause_first: bool,
+    mismatch_first: bool,
 }
 
 const MODEL: &str = "urn:miot-spec-v2:device:light:0000A001:fixture:1";
@@ -46,6 +47,11 @@ impl HubReader for Fake {
                 }
                 ReadMethod::GetGraph if params["id"] == "demo" => {
                     let previous = self.reads.fetch_add(1, Ordering::Relaxed);
+                    if self.mismatch_first && previous == 0 {
+                        return Ok(
+                            json!({"id":"demo","nodes":[],"cfg":{"userData":{"lastUpdateTime":2}}}),
+                        );
+                    }
                     if self.pause_first && previous == 0 {
                         self.pause.notify_one();
                         self.release.notified().await;
@@ -164,6 +170,18 @@ async fn filtered_search_reads_only_selected_graphs_and_keeps_incomplete_results
 }
 
 #[tokio::test]
+async fn split_scan_conflicts_are_unreadable_and_never_cached() {
+    let fake = Arc::new(Fake {
+        mismatch_first: true,
+        ..Fake::default()
+    });
+    let cache = inventory(&fake, 1);
+    assert!(cache.scan(true).await.unwrap()[0].nodes.is_none());
+    assert!(cache.scan(false).await.unwrap()[0].nodes.is_some());
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn invalidation_also_applies_to_an_in_flight_scan() {
     let fake = Arc::new(Fake {
         pause_first: true,
@@ -179,6 +197,37 @@ async fn invalidation_also_applies_to_an_in_flight_scan() {
     assert!(first.is_ok());
     cache.scan(false).await.unwrap();
     assert_eq!(fake.reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn writes_require_input_definitions_on_the_same_service() {
+    let model = json!({"services":[
+        {"iid":2,"properties":[{"iid":1,"format":"bool"}],
+         "events":[{"iid":1,"arguments":[2]}],
+         "actions":[{"iid":1,"in":[1,2]},{"iid":2,"in":[1]},{"iid":3}]},
+        {"iid":3,"properties":[{"iid":2,"format":"uint8"}]}
+    ]});
+    let capabilities = mijia_service::inventory::normalize(&model).unwrap();
+    let actions = capabilities["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["aiid"], 2);
+    assert_eq!(actions[0]["in"][0]["dtype"], "bool");
+    assert_eq!(actions[1]["aiid"], 3);
+    assert_eq!(
+        capabilities["events"][0]["arguments"][0]["dtype"],
+        "unknown"
+    );
+}
+
+#[test]
+fn ambiguous_capability_ids_are_rejected() {
+    for model in [
+        json!({"services":[{"iid":2},{"iid":2}]}),
+        json!({"services":[{"iid":2,"events":[{"iid":1},{"iid":1}]}]}),
+        json!({"services":[{"iid":2,"actions":[{"iid":1},{"iid":1}]}]}),
+    ] {
+        assert!(mijia_service::inventory::normalize(&model).is_err());
+    }
 }
 
 #[test]

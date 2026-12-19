@@ -65,6 +65,16 @@ pub fn carry(before: &[Value], after: &mut [Value]) -> Result<(), ModelError> {
                 cfg.insert(key.into(), value.clone());
             }
         }
+        // 整卡替换只给出 x、y 时，也要保留已测量的尺寸和网关扩展字段。
+        if let Some(previous) = old["cfg"]["pos"].as_object()
+            && let Some(pos) = cfg.get_mut("pos").and_then(Value::as_object_mut)
+        {
+            for (key, value) in previous {
+                if !pos.contains_key(key) {
+                    pos.insert(key.clone(), value.clone());
+                }
+            }
+        }
         if note
             && cfg.get("contents") != old["cfg"].get("contents")
             && let Some(md) = cfg.get("contents").and_then(notes::markdown)
@@ -84,23 +94,34 @@ pub fn patch(
     merge: &[Value],
     remove: &[String],
 ) -> Result<Vec<Value>, ModelError> {
-    let previous = index(before)?;
-    let mut seen = HashSet::new();
-    for key in remove {
-        if !previous.contains_key(key.as_str()) || !seen.insert(key.as_str()) {
-            return Err(ModelError::Conflict("unknown or duplicate removal"));
-        }
+    let removed: HashSet<_> = remove.iter().map(String::as_str).collect();
+    if removed.len() != remove.len() {
+        return Err(ModelError::Conflict("unknown or duplicate removal"));
     }
+    let mut seen = HashSet::new();
     for node in upsert.iter().chain(merge) {
-        if !seen.insert(id(node)?) {
+        let key = id(node)?;
+        if removed.contains(key) || !seen.insert(key) {
             return Err(ModelError::Conflict("duplicate edit ID"));
         }
     }
-    let mut next: Vec<_> = before
-        .iter()
-        .filter(|node| !remove.iter().any(|id| node["id"] == *id))
-        .cloned()
-        .collect();
+    // 保留旧顺序，用原卡片的 ID 建立索引，批量修改无需逐项全表查找。
+    let mut next = Vec::with_capacity(before.len());
+    let mut offsets = HashMap::with_capacity(before.len());
+    for node in before {
+        let key = id(node)?;
+        if offsets.insert(key, next.len()).is_some() {
+            return Err(ModelError::Conflict("duplicate node ID"));
+        }
+        if !removed.contains(key) {
+            next.push(node.clone());
+        }
+    }
+    for key in &removed {
+        if offsets.remove(key).is_none() {
+            return Err(ModelError::Conflict("unknown or duplicate removal"));
+        }
+    }
     if !remove.is_empty() {
         for node in &mut next {
             if let Some(ports) = node.get_mut("outputs").and_then(Value::as_object_mut) {
@@ -108,7 +129,7 @@ pub fn patch(
                     targets.retain(|value| {
                         value.as_str().is_none_or(|wire| {
                             let dest = wire.rsplit_once('.').map_or(wire, |(dest, _)| dest);
-                            !remove.iter().any(|id| id == dest)
+                            !removed.contains(dest)
                         })
                     });
                 }
@@ -117,7 +138,8 @@ pub fn patch(
     }
     for mut node in upsert {
         let key = id(&node)?;
-        if let Some(old) = next.iter_mut().find(|n| n["id"] == key) {
+        if let Some(&offset) = offsets.get(key) {
+            let old = &mut next[offset];
             if node["type"] != old["type"] {
                 return Err(ModelError::Conflict("cannot change node type in patch"));
             }
@@ -134,10 +156,10 @@ pub fn patch(
     }
     for change in merge {
         let key = id(change)?;
-        let node = next
-            .iter_mut()
-            .find(|n| n["id"] == key)
+        let offset = offsets
+            .get(key)
             .ok_or(ModelError::Incomplete("unknown merge ID"))?;
+        let node = &mut next[*offset];
         if lookup(node["type"].as_str().unwrap_or_default()).is_none() {
             return Err(ModelError::Unsupported(key.into()));
         }

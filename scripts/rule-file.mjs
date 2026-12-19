@@ -36,6 +36,23 @@ export function validHash(value) {
   return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
 }
 
+export function listedRuleIds(data) {
+  if (data?.truncated || !Array.isArray(data?.graphs) || data.count !== data.graphs.length) {
+    throw new Error('规则清单不完整，已取消拉取');
+  }
+  const ids = data.graphs.map(graph => graph?.id);
+  if (!ids.every(validFileId) || new Set(ids).size !== ids.length) throw new Error('规则清单包含无效或重复的 ID');
+  return ids;
+}
+
+export function checkPreview(data, previous) {
+  if (data?.graphId !== previous.id || (data.id !== undefined && data.id !== previous.id)
+    || data.truncated || !validHash(data.hash)
+    || ((previous.baseLayoutHash || data.layoutHash !== undefined) && !validHash(data.layoutHash))) {
+    throw new Error('预览结果不完整或 ID 不一致');
+  }
+}
+
 const existingRuleTools = new Set(['mijia_patch_graph', 'mijia_put_graph_text', 'mijia_update_graph', 'mijia_toggle_graph', 'mijia_delete_graph']);
 
 // Unchanged positions in full nodes/upsert are not moves; the server checks those against the saved layout.
@@ -80,6 +97,9 @@ export function formatRuleFile(data, previous) {
   const enabledLine = enable === undefined ? '' : `# enable: ${enable}\n`;
   const layoutLine = data.layoutHash ? `# layout: ${data.layoutHash}\n` : '';
   const content = `# id: ${id}\n# name: ${name}\n${enabledLine}# base: ${data.hash}\n${layoutLine}\n${data.text.trimEnd()}\n`;
-  parseRuleFile(content, `${id}.rule`);
+  const parsed = parseRuleFile(content, `${id}.rule`);
+  if (parsed.baseLayoutHash !== data.layoutHash || (enable === undefined && parsed.enable !== undefined)) {
+    throw new Error('规则正文不能补充回执缺少的文件头');
+  }
   return content;
 }

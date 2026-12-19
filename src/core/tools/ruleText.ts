@@ -738,6 +738,8 @@ function multiInputs(id: string, refs: Map<string, Set<string>>): Record<string,
         const match = /^input(\d+)$/.exec(port);
         if (match) max = Math.max(max, Number(match[1]));
     }
+    // 与原生实现保持一致，在按最大端口编号补全之前检查上限。
+    if (max > 4095) throw new Error(`节点 ${id} 的输入端口编号不能超过 4095`);
     return Object.fromEntries(Array.from({ length: max + 1 }, (_, i) => [`input${i}`, null]));
 }
 
@@ -758,16 +760,17 @@ function parseNodeLine(text: string, ctx: RuleTextContext, line: number): Parsed
     const head = (arrow === -1 ? tokens : tokens.slice(0, arrow)).map((token) => token.text);
     const [id, alias] = head;
     if (!id || !alias) fail(line, '每行至少包含 节点ID 和 类型');
-    if (!/^[A-Za-z0-9]+$/.test(id)) fail(line, `节点 ID 只能包含字母和数字：${id}`);
-
     if (alias === 'raw') {
         if (arrow !== -1 || head.length !== 3) fail(line, 'raw 写法为 节点ID raw {完整JSON}，连线写在 JSON 的 outputs 里');
+        const rawId = id.startsWith('"') ? parseLiteral(id, line) : id;
+        if (typeof rawId !== 'string' || !rawId || rawId.trim() !== rawId || /\p{Cc}/u.test(rawId)) fail(line, 'raw 节点 ID 无效');
         const full = parseLiteral(head[2], line) as Record<string, unknown>;
         if (!full || typeof full !== 'object' || typeof full.type !== 'string') fail(line, 'raw JSON 必须包含 type');
+        if (full.id !== undefined && full.id !== rawId) fail(line, 'raw 行内外节点 ID 不一致');
         return {
             node: {
                 ...full,
-                id,
+                id: rawId,
                 type: full.type as string,
                 cfg: (full.cfg as Record<string, unknown>) || {},
                 props: (full.props as Record<string, unknown>) || {},
@@ -779,6 +782,7 @@ function parseNodeLine(text: string, ctx: RuleTextContext, line: number): Parsed
         };
     }
 
+    if (!/^[A-Za-z0-9]+$/.test(id)) fail(line, `节点 ID 只能包含字母和数字：${id}`);
     let args = head.slice(2);
     let diff: NodeDiff | undefined;
     if (args.length > 0 && args[args.length - 1].startsWith('+{')) {
@@ -836,7 +840,8 @@ function noteBaseline(id: string, md: string): GraphNode {
 
 function rawLine(node: GraphNode): string {
     const { id, ...rest } = withoutPos(node);
-    return `${id} raw ${JSON.stringify(rest)}`;
+    const token = /^[A-Za-z0-9_-]+$/.test(id) ? id : JSON.stringify(id);
+    return `${token} raw ${JSON.stringify(rest)}`;
 }
 
 function encodeNote(node: GraphNode): string[] | null {
@@ -862,6 +867,11 @@ function encodeBlocks(nodes: GraphNode[], ctx: RuleTextContext, wanted?: Readonl
     const out: string[] = [];
     for (const node of nodes) {
         if (wanted && !wanted.has(node.id)) continue;
+        // 保留旧网关已有的特殊 ID，普通简写继续限制为字母数字。
+        if (!/^[A-Za-z0-9]+$/.test(node.id)) {
+            out.push(rawLine(node));
+            continue;
+        }
         if (node.type === 'nop') {
             const note = encodeNote(node);
             if (note) {
@@ -1060,6 +1070,7 @@ export function textToNodes(text: string, ctx: RuleTextContext, existing: GraphN
             if (!/^[A-Za-z0-9]+$/.test(id)) fail(line, `节点 ID 只能包含字母和数字：${id}`);
             if (header.length > 2 || (header.length === 2 && !header[1].startsWith('+{'))) fail(line, `备注块 ${id} 标题有多余的内容`);
             const diff = header[1]?.startsWith('+{') ? parseLiteral(header[1].slice(1), line) as NodeDiff : undefined;
+            if (diff?.cfg && Object.hasOwn(diff.cfg, 'contents')) fail(line, '备注差异不能覆盖备注正文');
             const body: string[] = [];
             index++;
             while (index < lines.length && lines[index].trim() !== '>>>') body.push(lines[index++]);

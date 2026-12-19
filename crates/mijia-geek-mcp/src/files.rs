@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -166,7 +166,10 @@ impl Rule {
     }
 
     fn matches_status(&self, data: &Value) -> Result<bool> {
-        if data["id"] != self.id || data["truncated"] == true {
+        if data["id"] != self.id
+            || data.get("graphId").is_some_and(|id| id != &self.id)
+            || data["truncated"] == true
+        {
             return Err(Error::Protocol("invalid status receipt"));
         }
         let base = hash(data["hash"].as_str())?;
@@ -208,13 +211,20 @@ fn read(path: &Path) -> Result<String> {
 }
 
 fn save(rule: &Rule, path: &Path, previous: Option<&str>) -> Result<()> {
+    let encoded = rule.encode();
+    if previous == Some(encoded.as_str()) {
+        if read(path)? != encoded {
+            return Err(Error::Conflict("rule file changed during the request"));
+        }
+        return Ok(());
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file =
         NamedTempFile::new_in(parent).map_err(|_| Error::Storage("cannot create private file"))?;
-    file.write_all(rule.encode().as_bytes())
+    file.write_all(encoded.as_bytes())
         .map_err(|_| Error::Storage("cannot write rule file"))?;
     file.as_file()
         .sync_all()
@@ -239,15 +249,21 @@ async fn targets(client: &dyn Tools, ids: &[String]) -> Result<Vec<String>> {
     let result = client
         .call("mijia_get_graphs", json!({"response_format":"json"}))
         .await?;
-    result["graphs"]
+    let rows = result["graphs"]
         .as_array()
-        .ok_or(Error::Protocol("missing graph list"))?
-        .iter()
+        .ok_or(Error::Protocol("missing graph list"))?;
+    if result["truncated"] == true || result["count"].as_u64() != Some(rows.len() as u64) {
+        return Err(Error::Protocol("incomplete graph list"));
+    }
+    let mut seen = HashSet::with_capacity(rows.len());
+    rows.iter()
         .map(|g| {
-            g["id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or(Error::Protocol("missing ID"))
+            let id = g["id"].as_str().ok_or(Error::Protocol("missing ID"))?;
+            check_id(id)?;
+            if !seen.insert(id) {
+                return Err(Error::Protocol("duplicate graph ID"));
+            }
+            Ok(id.to_owned())
         })
         .collect()
 }
@@ -403,21 +419,26 @@ impl Command {
                 }
             }
             Self::Check(ids) => {
-                let listing = client
+                let mut listing = client
                     .call("mijia_call_api", json!({"method":"getDevList","params":{}}))
                     .await?;
-                let devices = listing["result"]["devList"]
-                    .as_object()
+                if listing["truncated"] == true {
+                    return Err(Error::Protocol("incomplete devices"));
+                }
+                let devices = listing
+                    .get_mut("result")
+                    .and_then(|d| d.get_mut("devList"))
+                    .and_then(Value::as_object_mut)
                     .ok_or(Error::Protocol("missing devices"))?;
                 for id in targets(client, ids).await? {
                     check_id(&id)?;
                     let mut data = client
                         .call("mijia_get_graph", json!({"id":id,"detail":"full"}))
                         .await?;
-                    if data["graph"]["id"] != id {
+                    if data["truncated"] == true || data["graph"]["id"] != id {
                         return Err(Error::Conflict("mismatched graph ID"));
                     }
-                    let count = check_round_trip(data["graph"].take(), devices.clone())?;
+                    let count = check_round_trip(data["graph"].take(), devices)?;
                     println!("{id}: {count} nodes");
                 }
             }

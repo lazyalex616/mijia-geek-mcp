@@ -1,7 +1,7 @@
 import type { GatewayClient } from '../gateway/client';
 import type { ToolError, Variable } from '../types';
+import type { GraphNode } from '../types/graph';
 import type { RuleTextVariable } from './ruleText';
-import { graphReferencesVariable } from './capabilityValidation';
 import { scanGraphs } from './gatewayCache';
 import { requireSettled, scopeKey, sendOnce, UnknownWrite, variableKey } from './writeSafety';
 
@@ -21,7 +21,7 @@ export async function readVariableMap(gateway: GatewayClient, scope: string): Pr
     const items = Array.isArray(result) ? result.map((v) => [v?.id, v] as const) : Object.entries(result);
     const vars = new Map<string, Variable>();
     for (const [id, v] of items) {
-        if (typeof id !== 'string' || !id || (v?.id !== undefined && v.id !== id) || (v?.scope !== undefined && v.scope !== scope)
+        if (typeof id !== 'string' || !id.trim() || (v?.id !== undefined && v.id !== id) || (v?.scope !== undefined && v.scope !== scope)
             || (v?.type !== 'number' && v?.type !== 'string') || vars.has(id)) throw new Error(`变量表 ${scope} 不完整`);
         vars.set(id, v);
     }
@@ -48,13 +48,30 @@ export async function deleteOne(gateway: GatewayClient, v: Ref, related: string[
     });
 }
 
+/** 扩展字段也可能引用变量。删除检查和未确认写入使用相同的依赖集，不推断未知字段的类型。 */
+export function graphDependencies(nodes: GraphNode[]): Set<string> {
+    const keys = new Set<string>();
+    const visit = (value: unknown): void => {
+        if (!value || typeof value !== 'object') return;
+        const { scope, id } = value as Record<string, unknown>;
+        if (typeof scope === 'string' && typeof id === 'string') keys.add(variableKey({ scope, id }));
+        for (const item of Object.values(value)) visit(item);
+    };
+    for (const node of nodes) visit(node.props);
+    return keys;
+}
+
 export async function checkReferences(gateway: GatewayClient, refs: Ref[], deletingGraph?: string): Promise<void> {
     if (!refs.length) return;
     const scanned = (await scanGraphs(gateway, { fresh: true })).filter((row) => row.summary.id !== deletingGraph);
     const unreadable = scanned.filter((item) => !item.nodes).map((item) => item.summary.id);
     if (unreadable.length) throw new Error(`读取规则失败: ${unreadable.join(', ')}`);
+    const references = new Map(refs.map((ref) => [variableKey(ref), [] as string[]]));
+    for (const item of scanned) {
+        for (const key of graphDependencies(item.nodes!)) references.get(key)?.push(item.summary.id);
+    }
     for (const { scope, id } of refs) {
-        const hits = scanned.filter((item) => graphReferencesVariable(item.nodes!, id, scope)).map((item) => item.summary.id);
+        const hits = references.get(variableKey({ scope, id }))!;
         if (hits.length) throw new Error(`变量 ${scope}/${id} 仍被规则引用: ${hits.join(', ')}`);
     }
 }

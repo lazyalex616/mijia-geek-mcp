@@ -116,6 +116,26 @@ fn incomplete_inventory_and_missing_variables_are_explicit() {
 }
 
 #[test]
+fn variable_references_cannot_be_hidden_by_event_fields_or_partial_expressions() {
+    let variables = Variables::from([(
+        "global".to_owned(),
+        [("x".to_owned(), "number".to_owned())].into(),
+    )]);
+    for node in [
+        json!({"type":"varGet","props":{"eiid":1}}),
+        json!({"type":"deviceGetSetVar","props":{"eiid":1}}),
+        json!({"type":"varSetNumber","props":{"id":"x","scope":"global","elements":[{"type":"var","id":"x"}]}}),
+    ] {
+        assert_eq!(
+            kinds(&variable_issues(&[node], &variables)),
+            ["incomplete_variable_reference"]
+        );
+    }
+    let event = json!({"type":"deviceInputSetVar","props":{"eiid":1,"arguments":[{"scope":"global","id":"x"}]}});
+    assert!(variable_issues(&[event], &variables).is_empty());
+}
+
+#[test]
 fn legacy_durations_only_block_edited_cards() {
     let nodes = |text: &str| serde_json::from_str::<Vec<Value>>(text).unwrap();
     let before = nodes(

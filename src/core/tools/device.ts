@@ -142,15 +142,10 @@ export function normalizeMiotSpec(spec: MiotSpec): Pick<DeviceInfo, 'properties'
         }
 
         for (const action of service.actions || []) {
-            // 输入参数的约束无效时占位参数会放行任意数值，因此不提供这个动作
-            if ((action.in || []).some((piid) => malformed.has(piid))) continue;
-            const inputs = (action.in || []).map((piid) => byId.get(piid) || {
-                siid: service.iid,
-                piid,
-                desc: `Property ${piid}`,
-                dtype: 'unknown',
-                access: [],
-            });
+            // 缺失或无效的输入属性无法校验，不能用接受任意数值的占位参数替代。
+            const inputIds = action.in ?? [];
+            if (inputIds.some((piid) => malformed.has(piid) || !byId.has(piid))) continue;
+            const inputs = inputIds.map((piid) => byId.get(piid)!);
             const capability: MiotActionCapability = {
                 siid: service.iid,
                 aiid: action.iid,

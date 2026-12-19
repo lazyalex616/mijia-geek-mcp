@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
-use super::{Context, Diagnostic, Parse, parse};
+use super::{Context, Diagnostic, Neighbors, Parse, Targets, parse, parse_with_boundary};
 use crate::{NodeId, nodes::lookup, notes, revision::canonical};
 
 fn logical(node: &Value) -> Value {
@@ -223,7 +223,7 @@ fn head(node: &Value, ctx: &Context) -> Option<String> {
     Some(format!("{} {text}", node["id"].as_str()?))
 }
 
-fn outputs(node: &Value, types: &HashMap<&str, &str>) -> Option<String> {
+fn outputs(node: &Value, types: &HashMap<String, String>) -> Option<String> {
     let card = lookup(node["type"].as_str()?)?;
     let outputs = node["outputs"].as_object()?;
     let mut names: Vec<_> = card.outputs.iter().map(|s| s.to_string()).collect();
@@ -310,12 +310,7 @@ fn delta(base: &Value, desired: &Value) -> Option<String> {
     })
 }
 
-fn shorthand(
-    node: &Value,
-    nodes: &[Value],
-    ctx: &Context,
-    types: &HashMap<&str, &str>,
-) -> Option<String> {
+fn shorthand(node: &Value, ctx: &Context, index: &Targets) -> Option<String> {
     let (begin, end) = if node["type"] == "nop" {
         let md = notes::markdown(&node["cfg"]["contents"])?;
         (
@@ -323,10 +318,16 @@ fn shorthand(
             format!("\n{md}\n>>>"),
         )
     } else {
-        (head(node, ctx)?, outputs(node, types)?)
+        (head(node, ctx)?, outputs(node, &index.kinds)?)
     };
     let original = logical(node);
-    let decode = |line: &str| parse(line, ctx, nodes).ok()?.nodes.into_iter().next();
+    let decode = |line: &str| {
+        let mut decoded = parse_with_boundary(line, ctx, Neighbors::Export(index), None).ok()?;
+        if decoded.nodes.len() != 1 || !decoded.variables.is_empty() {
+            return None;
+        }
+        decoded.nodes.pop()
+    };
     let baseline = decode(&format!("{begin}{end}"))?;
     let suffix = delta(&baseline, &original)?;
     let line = format!("{begin}{suffix}{end}");
@@ -384,13 +385,10 @@ pub fn matching_blocks(
     if selected.peek().is_none() {
         return Ok(vec![]);
     }
-    let types = nodes
-        .iter()
-        .filter_map(|node| Some((node["id"].as_str()?, node["type"].as_str()?)))
-        .collect();
+    let index = Targets::build(&[], nodes)?;
     selected
         .map(|(i, node)| {
-            if let Some(line) = shorthand(node, nodes, ctx, &types) {
+            if let Some(line) = shorthand(node, ctx, &index) {
                 return Ok(line);
             }
             raw(node).map_err(|message| Diagnostic {

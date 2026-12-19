@@ -18,6 +18,7 @@ use rmcp::model::CallToolResult;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -319,16 +320,16 @@ impl Connected {
             return Ok(ctx);
         }
         ctx.devices = self.inventory.devices(&tokens).await?.as_ref().clone();
-        let mut ids = vec![];
+        let mut ids = HashSet::new();
         for token in tokens {
             let did = ctx.resolve(&token).map_err(Error::Invalid)?;
-            if !ids.contains(&did) {
-                ids.push(did);
-            }
+            ids.insert(did);
         }
-        for (did, record) in ids.iter().zip(self.inventory.detail(&ids).await?) {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let details = self.inventory.detail(&ids).await?;
+        for (did, record) in ids.into_iter().zip(details) {
             if record["found"] == true {
-                ctx.devices.insert(did.clone(), record);
+                ctx.devices.insert(did, record);
             }
         }
         Ok(ctx)

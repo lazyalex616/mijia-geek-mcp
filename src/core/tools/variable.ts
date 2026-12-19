@@ -19,10 +19,8 @@ export function coerceVariableValue(type: 'number' | 'string', value: number | s
 
 export async function getVariables(gateway: GatewayClient, scope: string = 'global'): Promise<ToolResponse<Variable[]>> {
     try {
-        const variables = await gateway.callApi<Variable[] | Record<string, Variable>>('getVarList', { scope }, 10000);
-        const data = Array.isArray(variables)
-            ? variables
-            : Object.entries(variables || {}).map(([id, variable]) => ({ ...variable, id, scope }));
+        const variables = await readVariableMap(gateway, scope);
+        const data = Array.from(variables, ([id, variable]) => ({ ...variable, id, scope }));
         return { success: true, data };
     } catch (error) {
         return { success: false, error: `获取变量列表失败: ${error}` };

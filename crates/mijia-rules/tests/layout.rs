@@ -104,6 +104,30 @@ fn note_resizing_retains_manual_position() {
 }
 
 #[test]
+fn mixed_patches_keep_original_indices_after_removals_and_reject_duplicate_edits() {
+    let mut original = vec![node("a", "onLoad"), node("b", "delay"), node("c", "delay")];
+    original[0]["outputs"]["output"] = json!(["b.input", "c.input"]);
+    let mut replacement = original[2].clone();
+    replacement["props"]["timeout"] = json!(10);
+    let merge = json!({"id":"a","cfg":{"name":"Start"}});
+    let updated = patch(
+        &original,
+        vec![replacement.clone(), node("d", "delay")],
+        std::slice::from_ref(&merge),
+        &["b".into()],
+    )
+    .unwrap();
+    assert_eq!(updated[0]["outputs"]["output"], json!(["c.input"]));
+    assert_eq!(updated[0]["cfg"]["name"], "Start");
+    assert_eq!(updated[1], replacement);
+    assert_eq!(updated[2]["id"], "d");
+    assert!(patch(&original, vec![replacement], &[], &["c".into()]).is_err());
+    assert!(patch(&original, vec![original[0].clone()], &[merge], &[]).is_err());
+    assert!(patch(&original, vec![], &[], &["ghost".into()]).is_err());
+    assert!(patch(&original, vec![], &[], &["a".into(), "a".into()]).is_err());
+}
+
+#[test]
 fn dotted_and_bare_targets_split_at_the_last_dot() {
     let mut list = vec![
         node("a", "onLoad"),
