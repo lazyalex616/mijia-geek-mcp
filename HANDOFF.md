@@ -4,7 +4,9 @@ The working branch is `refactor/remove-web` in the `lazyalex616/mijia-geek-mcp` 
 
 ## Start here
 
-Codex took over this worktree on 2026-12-19 at base `e598e5c`. The original OpenCode session delivered its handoff and returned to idle. Keep the Rust, OpenSpec and test files together. The MCP handshake name and client configuration key are `mijia-geek`. The repository and native executable remain `mijia-geek-mcp`. Released npm software and the running service were left in place.
+Codex took over this worktree on 2026-12-19 at base `e598e5c`. The original OpenCode session delivered its handoff and returned to idle. Keep the Rust, OpenSpec and test files together. The MCP handshake name and client configuration key are `mijia-geek`. The repository and native executable remain `mijia-geek-mcp`. Released npm software is unchanged. The approved pilot now runs the native service. Subsequent source commits do not automatically replace it.
+
+The owner granted standing approval for routine project work on the fork branch, including isolated tests, builds, commit, push and five-platform CI with macOS. Follow [AGENTS.md](AGENTS.md) without asking again for those operations. Keep release, retirement, live service changes and real mutations separate.
 
 - [Proposal](openspec/changes/rewrite-mijia-in-rust/proposal.md), [architecture](openspec/changes/rewrite-mijia-in-rust/design.md) and [implementation checklist](openspec/changes/rewrite-mijia-in-rust/tasks.md). The five capability deltas are linked from the architecture document.
 - Use `OPENSPEC_TELEMETRY=0`. `openspec status --change rewrite-mijia-in-rust` describes planning completeness. `openspec instructions apply --change rewrite-mijia-in-rust --json` shows accepted tasks and the next gates. Leave unchecked tasks open where runtime evidence is missing. Keep the change open until acceptance.

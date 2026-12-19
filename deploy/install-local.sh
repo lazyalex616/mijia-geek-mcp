@@ -4,7 +4,8 @@
 #   Linux: systemd --user 服务（Restart=on-failure）
 #
 # 用法（npm install -g oh-my-sage-mcp 后运行包里的这个脚本，或在仓库根目录先 npm run build:mcp）：
-#   bash "$(npm root -g)/oh-my-sage-mcp/deploy/install-local.sh" [-g http://<网关 IP>] [-p 端口] [-t 访问密码，默认取 $MCP_AUTH_TOKEN] [-n 服务名]
+#   bash "$(npm root -g)/oh-my-sage-mcp/deploy/install-local.sh" [-g http://<网关 IP>] [-p 端口] [-n 服务名]
+#   从环境变量 MCP_AUTH_TOKEN 读取访问密码，避免在命令行中填写。
 #   --native /absolute/path/to/mijia-geek-mcp [--inspect] | -u, --uninstall
 set -euo pipefail
 
@@ -161,10 +162,26 @@ fi
 # ==================== 卸载 ====================
 if [ "$UNINSTALL" = 1 ]; then
   if [ "$OS" = Darwin ]; then
-    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    job="gui/$(id -u)/$LABEL"
+    # 已卸载的任务允许清理文件。卸载失败或仍在退出时保留配置，以便重试。
+    if ! launchctl bootout "$job" 2>/dev/null && launchctl print "$job" >/dev/null 2>&1; then
+      echo 'Cannot unload launchd service. Configuration retained.' >&2
+      exit 1
+    fi
+    for _ in $(seq 1 20); do
+      launchctl print "$job" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if launchctl print "$job" >/dev/null 2>&1; then
+      echo 'Service is still loaded. Configuration retained.' >&2
+      exit 1
+    fi
     rm -f "$PLIST"
   else
-    systemctl --user disable --now "$NAME.service" 2>/dev/null || true
+    systemctl --user disable --now "$NAME.service" || {
+      echo 'Cannot disable systemd service. Configuration retained.' >&2
+      exit 1
+    }
     rm -f "$UNIT"
     systemctl --user daemon-reload
   fi

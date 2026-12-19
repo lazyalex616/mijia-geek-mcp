@@ -324,4 +324,4 @@ The Compose default is `legacy`. Without `MCP_LOCAL_IMAGE` the image tag follows
 
 ### Release tags
 
-Every committed `release.yml` in the fork so far, on `main` and at this branch's last commit, is still the upstream workflow that publishes to npm and creates a GitHub Release on every `v*` tag; a tag runs the workflow file of the tagged commit. The manual, read-only rehearsal exists only in this branch's working tree. Do not push or mirror `v*` tags to the fork until the new workflow has landed on the default branch.
+The fork's `main` branch retains the previous tag-triggered publication workflow. The migration branch's committed `release.yml` only builds and tests. On this fork, a dedicated commit with the prefix `[native-check] ` on `refactor/remove-web` requests the five-platform rehearsal while the workflow is absent from the default branch's dispatch list. Ordinary pushes do not start its runners. Do not push or mirror `v*` tags.

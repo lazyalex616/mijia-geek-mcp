@@ -46,7 +46,8 @@ def hosted_arch():
     env = os.environ
     require(env.get("GITHUB_ACTIONS") == "true"
             and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and (env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                 or (env.get("GITHUB_EVENT_NAME") == "push" and env.get("EXPLICIT_REHEARSAL") == "true"))
             and env.get("GITHUB_REPOSITORY") == "lazyalex616/mijia-geek-mcp"
             and env.get("GITHUB_REF") == "refs/heads/refactor/remove-web",
             "Only available in the fork's manual hosted rehearsal")

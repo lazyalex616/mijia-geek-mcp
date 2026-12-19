@@ -24,7 +24,8 @@ systemctl() {
   case "$2" in
     cat) [[ "$MOCK_CASE" == loaded ]] ;;
     is-active) [[ "$MOCK_CASE" != inactive ]] ;;
-    enable|start|restart|disable|daemon-reload) record "systemctl $*" ;;
+    disable) record "systemctl $*"; [[ "$MOCK_CASE" != stop-failed ]] ;;
+    enable|start|restart|daemon-reload) record "systemctl $*" ;;
     *) exit 95 ;;
   esac
 }
@@ -32,10 +33,10 @@ running=0
 launchctl() {
   case "$1" in
     print)
-      if [[ "$MOCK_CASE" == loaded || "$running" == 1 ]]; then
+      if [[ "$MOCK_CASE" == loaded || "$MOCK_CASE" == stop-failed || "$running" == 1 ]]; then
         echo 'state = running'
       else return 1; fi ;;
-    bootout) record "launchctl $*"; running=0 ;;
+    bootout) record "launchctl $*"; [[ "$MOCK_CASE" != stop-failed ]] || return 1; running=0 ;;
     bootstrap) record "launchctl $*"; if [[ "$MOCK_CASE" != inactive ]]; then running=1; fi ;;
     *) exit 96 ;;
   esac

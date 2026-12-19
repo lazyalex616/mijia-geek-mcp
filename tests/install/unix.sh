@@ -99,6 +99,9 @@ for platform in Linux Darwin; do
   run_case altered error --native "$native" --uninstall
   no_changes
   cp "$root/original" "$target"
+  run_case stop-failed error --native "$native" --uninstall
+  contains "$output" 'Configuration retained'
+  cmp "$target" "$root/original"
   run_case uninstall ok --native "$native" --uninstall
   [[ ! -e "$target" ]] || fail 'owned file was not removed'
   if [[ "$platform" == Darwin ]]; then

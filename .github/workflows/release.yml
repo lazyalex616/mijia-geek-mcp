@@ -1,7 +1,10 @@
 name: Native release rehearsal
 
-# Manual, fork-only acceptance. No tag triggers, registry writes or release creation.
+# The fork's default branch does not expose this dispatch yet. Only a dedicated
+# [native-check] commit on the migration branch opts in to the five platforms.
 on:
+  push:
+    branches: [refactor/remove-web]
   workflow_dispatch:
     inputs:
       macos:
@@ -14,7 +17,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, '[native-check] '))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -36,7 +39,7 @@ jobs:
           target: ${{ matrix.target }}
 
   macos:
-    if: inputs.macos && github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web' && (inputs.macos || startsWith(github.event.head_commit.message, '[native-check] '))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -56,7 +59,7 @@ jobs:
           target: ${{ matrix.target }}
 
   container:
-    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, '[native-check] '))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -75,4 +78,5 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          EXPLICIT_REHEARSAL: ${{ startsWith(github.event.head_commit.message, '[native-check] ') }}
         run: python3 -I tests/container/rehearsal.py

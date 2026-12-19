@@ -28,7 +28,7 @@ runs:
         cargo +1.99.1 fmt --all -- --check
         cargo +1.99.1 check --workspace --locked --all-targets
         cargo +1.99.1 clippy --workspace --locked --all-targets -- -D warnings
-        unset GATEWAY_URL MCP_AUTH_TOKEN OH_MY_SAGE_TOKEN OH_MY_SAGE_URL
+        unset GATEWAY_URL MCP_AUTH_TOKEN OH_MY_SAGE_TOKEN OH_MY_SAGE_URL MIJIA_LIVE_GATEWAY MIJIA_TRUSTED_HUB_DID
         export OH_MY_SAGE_STATE_DIR
         OH_MY_SAGE_STATE_DIR=$(mktemp -d)
         cargo +1.99.1 test --workspace --locked
@@ -84,7 +84,7 @@ runs:
           const allowed = {
             "mijia-rules": [],
             "mijia-service": ["mijia-rules"],
-            "mijia-gateway": ["mijia-rules", "mijia-service"],
+            "mijia-gateway": ["mijia-service"],
             "mijia-state": ["mijia-rules", "mijia-service"],
             "mijia-mcp": ["mijia-rules", "mijia-service"],
             "mijia-geek-mcp": ["mijia-gateway", "mijia-mcp", "mijia-service", "mijia-state"],
@@ -125,6 +125,12 @@ runs:
       if: runner.os == 'Windows'
       shell: bash
       run: bash --noprofile --norc tests/install/unix.sh
+    - name: Check a disposable launchd agent on the hosted Mac
+      if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+      shell: bash
+      env:
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: bash tests/install/launchd.sh
     - name: Retain the tested archive and digest for three days
       uses: actions/upload-artifact@v4
       with:
