@@ -1,6 +1,6 @@
 # Local hub property reader
 
-This optional adapter runs inside Home Assistant with Xiaomi Home v0.5.0. The Rust server remains a single NAS process. The adapter obtains readings from the official integration's **local** central-hub session. It does not call the generic cloud-first read API, perform device actions, create rules, or export the account's credentials or private key. The official integration still handles its own login and certificate renewal.
+This optional adapter runs inside Home Assistant with Xiaomi Home v0.5.0. The Rust server remains a single NAS process. The adapter obtains readings from the official integration's **local** central-hub session. It only uses the pinned local MIPS instance. Default pairing is read-only. Optional 0.5.0 controls require an independent request key and explicit grants. No account credentials or private key leave the official integration. The official integration still handles its own login and certificate renewal.
 
 ## Preconditions
 
@@ -46,3 +46,11 @@ The original camera and automatic hub login configuration does not change. Use `
 ## Limits
 
 The queue is in memory and bounded. History represents observed local samples, not a backfill from the HA recorder. Unreadable devices, missing routes, old state, timeouts and registration conflicts remain explicit. No battery usage, power, alert or movement is inferred solely from lack of an event. For the six tool contracts see [the deployment guide](../README.md#状态读取和诊断).
+
+## Optional controls in 0.5.0
+
+Back up the component and both private files first. Add the same two fields to each existing pairing file. Generate a fresh independent 32-byte random `control_key` in hex in a private process and populate `controls` with exact addresses from the verified device inventory. Use a list of 1 to 1024 unique objects such as `{"did":"example","siid":2,"piid":1}` for a property or `{"did":"example","siid":3,"aiid":3}` for an action. No wildcards. Do not grant microphone, camera privacy, reset or account-management functions. Both files must remain private and smaller than 128 KiB. Keep all original bindings and keys.
+
+Activate the HA update before the NAS replacement. Controls wait 61 seconds after component startup to expire old packets. Read APIs stay available. Verify `mijia sources`, `mijia capabilities` and dry runs first. A supported address is a candidate until verified with authorized hardware. Heating may only be turned off. Plug operations require a single target. The local action channel does not guarantee downstream media content is offline. Missing acknowledgement stops the remaining batch. Read back state before deciding how to recover.
+
+To disable controls, restore the previous NAS pairing and image. The new component remains compatible with old read-only clients. Restore its local pairing and component backup during an authorized maintenance window.

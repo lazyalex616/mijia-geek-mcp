@@ -1,17 +1,20 @@
-//! Session-scoped, explicitly read-only observations. The property provider
-//! has no command method, credentials or URL accessible through MCP.
+//! Observations use only the read channel. Optional local controls require
+//! a separate key and a typed command prepared by the control service.
 use crate::{
     Error, Result, directory,
     inventory::Inventory,
     ports::{Clock, HubIdentity, Operation},
-    samples::Samples,
+    samples::{Archive, ArchivedPoint, HistoryQuery, Samples},
     selection, trace,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -19,6 +22,12 @@ use tokio::sync::watch;
 pub trait Reader: Send + Sync {
     fn identity(&self) -> HubIdentity;
     fn fetch(&self, request: Value) -> Operation<'_, Value>;
+    fn allows(&self, _address: &crate::control::Address) -> bool {
+        false
+    }
+    fn control(&self, _command: crate::control::Command) -> Operation<'_, Value> {
+        Box::pin(async { Err(Error::NotSent("control disabled")) })
+    }
 }
 
 type Key = (String, u64, u64);
@@ -68,6 +77,31 @@ fn cached_enum(row: &Value) -> Option<Value> {
         return None;
     }
     Some(first.clone())
+}
+
+// This firmware sometimes reports the boolean false for the single declared
+// no-fault code. A true flag does not identify a numeric fault code.
+fn normalize_fault(model: &str, row: &mut Value) {
+    if model == "xiaomi.pet_waterer.70m2"
+        && row["serviceName"] == "pet-drinking-fountain"
+        && row["siid"] == 2
+        && row["piid"] == 1
+        && row["name"] == "fault"
+        && row["dtype"] == "uint8"
+        && row["value"] == false
+        && matches!(row["source"].as_str(), Some("hub" | "hub_event"))
+        && row["list"].as_array().is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e["value"] == 0
+                    && e["description"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("no faults"))
+            })
+        })
+    {
+        row["value"] = json!(0);
+        row["mappedFromFalse"] = json!(true);
+    }
 }
 
 // A broad home scan should not spend its deadline reading device serial
@@ -153,7 +187,9 @@ fn focus_state(devices: &mut [Value]) -> usize {
 pub struct Telemetry {
     source: Option<Arc<dyn Reader>>,
     clock: Arc<dyn Clock>,
-    samples: Samples,
+    samples: Arc<Samples>,
+    archive: Option<(HubIdentity, Arc<dyn Archive>)>,
+    last_archive_error: AtomicU64,
     flights: Mutex<HashMap<(Key, bool), Receiver>>,
     capacity: tokio::sync::Semaphore,
 }
@@ -167,10 +203,46 @@ impl Telemetry {
         Self {
             clock,
             source: source.filter(|r| Some(r.identity()) == identity),
-            samples: Samples::default(),
+            samples: Arc::default(),
+            archive: None,
+            last_archive_error: AtomicU64::new(0),
             flights: Mutex::default(),
             capacity: tokio::sync::Semaphore::new(3),
         }
+    }
+
+    pub fn with_archive(mut self, archive: Option<Arc<dyn Archive>>) -> Self {
+        self.archive = self.source.as_ref().map(|s| s.identity()).zip(archive);
+        self
+    }
+
+    pub fn invalidate_device(&self, did: &str) {
+        if let Ok(mut pending) = self.flights.lock() {
+            pending.retain(|((id, _, _), _), _| id != did);
+            self.samples.invalidate_device(did, self.clock.millis());
+        }
+    }
+
+    async fn persist(&self, rows: Vec<ArchivedPoint>, now: u64) {
+        if rows.is_empty() {
+            return;
+        }
+        if let Some((hub, db)) = self.archive.clone()
+            && crate::compute(move || db.append(hub, rows, now))
+                .await
+                .is_err()
+        {
+            self.last_archive_error.store(now.max(1), Ordering::Relaxed);
+        }
+    }
+
+    fn archive_status(&self) -> Value {
+        let mut status = json!({"enabled":self.archive.is_some()});
+        let failure = self.last_archive_error.load(Ordering::Relaxed);
+        if failure > 0 {
+            status["lastWriteFailureAt"] = json!(failure);
+        }
+        status
     }
 
     pub async fn sources(&self, inv: &Inventory, prefs: &Value, args: &Value) -> Result<Value> {
@@ -227,6 +299,7 @@ impl Telemetry {
         Ok(
             json!({"count":devices.len(),"devices":devices,"providerConfigured":self.source.is_some(),
             "providerAvailable":available,"subscriptions":subscriptions,"hubConnected":connected,"localReadDevices":readable,"localPushDevices":push,
+            "historyArchive":self.archive_status(),
             "haMappedDevices":mapped,"cloudReads":false,"strictLocalDefault":true,
             "note":"路由表示接口资格，不能证明某个属性一定有值。中枢授权续期可能需要联网。"}),
         )
@@ -340,6 +413,9 @@ impl Telemetry {
                         let mut cached = json!({"value":last["value"],"source":last["source"],"readAt":last["readAt"],"cached":true});
                         if let Some(at) = last.get("observedAt") {
                             cached["observedAt"] = at.clone();
+                        }
+                        if last["mappedFromFalse"] == true {
+                            cached["mappedFromFalse"] = json!(true);
                         }
                         values.insert(k, cached);
                         continue;
@@ -457,12 +533,15 @@ impl Telemetry {
                 row["error"] = json!("redacted");
             }
         }
+        let revision = self.samples.revision();
         let values = self.collect(devices, args).await?;
+        let mut durable = vec![];
         let now = self.clock.millis();
         let mut seen = HashSet::new();
         let mut stats = [0usize; 4];
         for device in devices.iter_mut() {
             let offline = device["online"] == false;
+            let model = device["model"].as_str().unwrap_or_default().to_owned();
             for row in device["properties"].as_array_mut().into_iter().flatten() {
                 stats[0] += 1;
                 if let Some(k) = key(row).filter(|_| row.get("error").is_none())
@@ -487,6 +566,7 @@ impl Telemetry {
                             row["mappedFromLabel"] = json!(true);
                         }
                     }
+                    normalize_fault(&model, row);
                     if let Some(value) = row.get("value") {
                         let compatible = match row["dtype"].as_str() {
                             Some("bool") => value.is_boolean(),
@@ -503,8 +583,13 @@ impl Telemetry {
                             row["stale"] = json!(true);
                         }
                     }
-                    if row["cached"] != true && seen.insert(k) {
-                        self.samples.observe(row);
+                    if row["cached"] != true
+                        && seen.insert(k)
+                        && self.samples.observe_at(row, revision)
+                        && self.archive.is_some()
+                        && let Some(point) = ArchivedPoint::from_reading(row)
+                    {
+                        durable.push(point);
                     }
                     if row["cached"] == true {
                         stats[3] += 1;
@@ -528,7 +613,9 @@ impl Telemetry {
                 }
             }
         }
+        self.persist(durable, now).await;
         let count = devices.len();
+        report["historyArchive"] = self.archive_status();
         report["count"] = json!(count);
         report["scope"] = json!(if focus {
             "key_state"
@@ -575,8 +662,26 @@ impl Telemetry {
     pub fn compare(&self, args: &Value) -> Result<Value> {
         self.samples.compare(args)
     }
-    pub fn history(&self, args: &Value) -> Result<Value> {
-        self.samples.history(args, self.clock.millis())
+    pub async fn history(&self, args: &Value) -> Result<Value> {
+        let query = HistoryQuery::parse(args, self.clock.millis())?;
+        let samples = self.samples.clone();
+        let archive = self.archive.clone();
+        let mut report = crate::compute(move || {
+            let stored = archive.map(|(hub, db)| db.load(hub, &query)).transpose();
+            let failed = stored.is_err();
+            let mut result = samples.with_archive(&query, stored.unwrap_or(None))?;
+            if failed {
+                result["archiveUnavailable"] = json!(true);
+                result["complete"] = json!(false);
+            }
+            Ok(result)
+        })
+        .await?;
+        report["historyArchive"] = self.archive_status();
+        if self.last_archive_error.load(Ordering::Relaxed) > 0 {
+            report["complete"] = json!(false);
+        }
+        Ok(report)
     }
 
     pub async fn events(&self, inventory: &Inventory, cursor: &str) -> Result<String> {
@@ -593,6 +698,7 @@ impl Telemetry {
             }
         }
         let items = reply["items"].as_array().ok_or(Error::Protocol("events"))?;
+        let mut durable = vec![];
         for v in items.iter().take(1024) {
             let Some((did, siid, piid)) = key(v) else {
                 continue;
@@ -618,7 +724,15 @@ impl Telemetry {
                         .find(|r| r["siid"] == siid && r["piid"] == piid)
                 })
             {
-                for name in ["name", "unit", "desc", "dtype", "range"] {
+                for name in [
+                    "name",
+                    "unit",
+                    "desc",
+                    "dtype",
+                    "range",
+                    "serviceName",
+                    "list",
+                ] {
                     if let Some(value) = prop.get(name) {
                         p[name] = value.clone();
                     }
@@ -628,8 +742,25 @@ impl Telemetry {
             if p["value"].is_string() && p.get("name").is_none() {
                 continue;
             }
-            self.samples.observe(&p);
+            let model = raw["model"].as_str().unwrap_or_default();
+            normalize_fault(model, &mut p);
+            // An unsigned integer property must not get cached as a boolean,
+            // even when the model definition has not been accessed yet.
+            if p["value"].is_boolean()
+                && (p["dtype"].as_str().is_some_and(|t| t != "bool")
+                    || (model == "xiaomi.pet_waterer.70m2" && siid == 2 && piid == 1))
+            {
+                p.as_object_mut().unwrap().shift_remove("value");
+                p["error"] = json!("value_type_mismatch");
+            }
+            if self.samples.observe_at(&p, self.samples.revision())
+                && self.archive.is_some()
+                && let Some(point) = ArchivedPoint::from_reading(&p)
+            {
+                durable.push(point);
+            }
         }
+        self.persist(durable, now).await;
         reply["cursor"]
             .as_str()
             .filter(|s| s.len() < 100)
@@ -670,6 +801,34 @@ mod tests {
         row["value"] = json!("Idle");
         row["list"][0]["description"] = json!("Idle");
         assert_eq!(cached_enum(&row), None);
+    }
+
+    #[test]
+    fn single_known_fault_enum_converts_explicit_false_and_nothing_else() {
+        let model = "xiaomi.pet_waterer.70m2";
+        let row = json!({"serviceName":"pet-drinking-fountain","siid":2,"piid":1,"name":"fault",
+            "dtype":"uint8","source":"hub","value":false,
+            "list":[{"value":0,"description":"No Faults"}]});
+        let mut mapped = row.clone();
+        normalize_fault(model, &mut mapped);
+        assert_eq!(mapped["value"], 0);
+        assert_eq!(mapped["mappedFromFalse"], true);
+        for (key, val) in [
+            ("source", json!("ha_cache")),
+            ("piid", json!(2)),
+            ("value", json!(true)),
+            ("list", json!([])),
+            ("dtype", json!("bool")),
+        ] {
+            let mut alternate = row.clone();
+            alternate[key] = val;
+            normalize_fault(model, &mut alternate);
+            assert!(alternate["value"].is_boolean());
+            assert!(alternate.get("mappedFromFalse").is_none());
+        }
+        let mut other = row;
+        normalize_fault("another.drinker", &mut other);
+        assert_eq!(other["value"], false);
     }
 
     #[test]

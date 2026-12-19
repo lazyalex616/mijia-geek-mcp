@@ -16,6 +16,29 @@ spec.loader.exec_module(module)
 
 
 class ChannelTest(unittest.TestCase):
+    def test_control_channel_is_distinct_and_replay_protected(self):
+        a, b, c = (os.urandom(32) for _ in range(3))
+        channel = module.Pairing(a.hex(), b.hex(), c.hex())
+        with self.assertRaises(ValueError):
+            module.Pairing(a.hex(), b.hex(), a.hex())
+
+        def packet(key, op, aad):
+            nonce = os.urandom(12)
+            body = json.dumps({"op": op, "time": int(time.time()*1000)}).encode()
+            return nonce + AESGCM(key).encrypt(nonce, body, aad)
+
+        command = packet(c, "control", b"mijia-control-v1")
+        with self.assertRaises(InvalidTag):
+            channel.open(command)
+        channel.control_ready = 0
+        with self.assertRaises(ValueError):
+            channel.open(packet(a, "control", b"mijia-reader-v1"))
+        with self.assertRaises(ValueError):
+            channel.open(packet(c, "read", b"mijia-control-v1"))
+        self.assertEqual(channel.open(command)[1]["op"], "control")
+        with self.assertRaises(ValueError):
+            channel.open(command)
+
     def test_pairing_checks_age_and_duplicate_requests(self):
         a, b = os.urandom(32), os.urandom(32)
         channel = module.Pairing(a.hex(), b.hex())

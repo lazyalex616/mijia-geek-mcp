@@ -10,9 +10,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 pub(crate) fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    read_bounded(path, 8192)
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     let fail = || Error::Storage("private Xiaomi credentials unavailable");
     let meta = path.symlink_metadata().map_err(|_| fail())?;
-    if !meta.is_file() || meta.len() > 8192 {
+    if !meta.is_file() || meta.len() > limit as u64 {
         return Err(fail());
     }
     let f = std::fs::File::open(path).map_err(|_| fail())?;
@@ -24,9 +28,11 @@ pub(crate) fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             return Err(fail());
         }
     }
-    let mut data = Zeroizing::new(Vec::with_capacity(8193));
-    f.take(8193).read_to_end(&mut data).map_err(|_| fail())?;
-    if data.is_empty() || data.len() > 8192 {
+    let mut data = Zeroizing::new(Vec::with_capacity(limit + 1));
+    f.take((limit + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| fail())?;
+    if data.is_empty() || data.len() > limit {
         return Err(fail());
     }
     Ok(data)

@@ -61,7 +61,7 @@ impl Operations {
                         .await?
                         .remove(0);
                     selected["did"] = json!(did);
-                    telemetry.history(&selected)?
+                    telemetry.history(&selected).await?
                 }
                 "mijia_trace" => {
                     let data = telemetry.snapshot(inventory, &prefs, args, false).await?;

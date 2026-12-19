@@ -19,7 +19,7 @@ DOMAIN = "mijia_geek_reader"
 
 
 def _config(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 4096:
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 131072:
         raise ValueError("Pairing must be a private regular file")
     data = json.loads(path.read_bytes())
     if any(not IPv4Address(data[k]).is_private for k in ("client_ip", "hub_ip")):
@@ -99,8 +99,10 @@ class ReaderView(HomeAssistantView):
 
     def __init__(self, hass, cfg):
         self.address = cfg["client_ip"]
-        self.channel = Pairing(cfg["request_key"], cfg["reply_key"])
+        self.channel = Pairing(cfg["request_key"], cfg["reply_key"], cfg.get("control_key"))
         self.source = Source(hass, cfg["hub_ip"], str(cfg["hub_did"]), Entities(hass))
+        if cfg.get("control_key"):
+            self.source.enable_controls(cfg["controls"])
         self.events = Events(self.source)
         self.slots = asyncio.Semaphore(6)
 
@@ -125,6 +127,8 @@ class ReaderView(HomeAssistantView):
                     result["subscriptions"] = len(self.events.registered)
                 elif op == "read":
                     result = await self.source.read(command["items"], command.get("allowHa") is True)
+                elif op == "control":
+                    result = await self.source.control(command)
                 elif op == "events":
                     cursor = command.get("cursor", "")
                     if not isinstance(cursor, str) or len(cursor) > 100:

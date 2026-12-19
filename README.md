@@ -4,13 +4,13 @@
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![MCP](https://img.shields.io/badge/MCP-44_tools-6366f1)](#mcp-工具列表)
+[![MCP](https://img.shields.io/badge/MCP-46_tools-6366f1)](#mcp-工具列表)
 [![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-本分支使用 Rust 实现全部 44 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
+本分支使用 Rust 实现全部 46 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -51,6 +51,23 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.5.0 本地控制与 0.4.1 查询改进
+
+这两组功能随 0.5.0 一起交付。日常操作优先用 [Skill](.agents/skills/mijia-automation/SKILL.md) 和命令行。将原生可执行文件以 `mijia` 名称放入 PATH，或直接用 `mijia-geek-mcp`。命令复用 NAS 网关会话，具体配置见[部署说明](deploy/README.md#cli-and-mcp-profiles)。
+
+```sh
+mijia status
+mijia version
+mijia lights --on
+mijia devices --room 主卧
+mijia history 温湿度计 温度 --days 7
+mijia capabilities 床头灯
+mijia set 床头灯 light/brightness 35 --dry-run
+mijia doctor --with-readings
+```
+
+`set`、`action`、`batch` 和 `scene` 默认预览。仅在授权明确且范围经过核对时添加 `--execute`。需要单独配置[本地中枢适配器](deploy/home_assistant/README.md)的控制权限，未配置时只读功能仍可用。精简 MCP 地址为 `/mcp/lite`，仅提供 8 项只读操作，完整 HTTP 客户端继续使用 `/mcp`。
+
 ## 0.4.0 本地属性、快照与轨迹
 
 新工具只读，不执行卡片。配置[可选的本地会话适配器](deploy/home_assistant/README.md)之后，NAS 可以通过已经获授权的局域网中枢连接读取设备属性和接收变更。自动化规则、日志、变量和设备清单继续走极客版连接。普通查询默认只接受本地中枢读数和本地推送，不自动调用小米云属性 API。
@@ -65,7 +82,7 @@ cargo build --release --locked -p mijia-geek-mcp
 | 本次连接期间采集的温湿度趋势 | `mijia_get_history {"did":"<设备 ID>","minutes":60}` |
 | 两次采集之间变化了什么 | `mijia_compare_snapshot {"before":"<快照 ID>","after":"<另一快照 ID>"}` |
 
-名称需在当前网关内唯一。`complete=false` 时检查逐项错误、过期标记及数据来源。当前条件不能替代历史执行证据。没有读取权限、没有持久属性或只有事件的设备可能没有当前值。全屋快照默认每台设备优先查看至多 5 个关键属性，指定 `properties` 可改查其他属性。历史与快照在内存中有上限，服务重启或网关会话切换后清空。完整参数和时效规则见[读取说明](deploy/README.md#状态读取和诊断)。
+名称需在当前网关内唯一。`complete=false` 时检查逐项错误、过期标记及数据来源。当前条件不能替代历史执行证据。没有读取权限、没有持久属性或只有事件的设备可能没有当前值。全屋快照默认每台设备优先查看至多 5 个关键属性，指定 `properties` 可改查其他属性。内存记录和快照随网关会话失效。可选 SQLite 归档保留同一已核实中枢的本地数字和布尔观测。完整参数和时效规则见[读取说明](deploy/README.md#状态读取和诊断)。
 
 ## 0.3.0 设备目录和健康检查
 
@@ -103,7 +120,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## MCP 工具列表
 
-共 44 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
+共 46 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
 
 <details>
 <summary><b>展开完整工具列表</b></summary>
@@ -182,11 +199,20 @@ off set 客厅吸顶灯 2/1 = false
     </tr>
     <tr>
       <td><code>mijia_get_history</code></td>
-      <td>查询会话观测记录、变化次数、覆盖时间与分属性统计</td>
+      <td>查询会话及可选归档观测记录、变化次数、覆盖时间与分属性统计</td>
     </tr>
     <tr>
       <td><code>mijia_compare_snapshot</code></td>
       <td>按设备、服务、属性和变量标识比较快照</td>
+    </tr>
+    <tr>
+      <td rowspan="2">本地控制</td>
+      <td><code>mijia_control_capabilities</code></td>
+      <td>按设备、规格、路由和授权查看本地控制资格</td>
+    </tr>
+    <tr>
+      <td><code>mijia_control</code></td>
+      <td>预览或执行单项、批量、临时场景，逐项返回回执和属性读回</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

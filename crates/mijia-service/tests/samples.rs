@@ -98,7 +98,7 @@ fn history_is_chronological_and_limits_rows_without_changing_statistics() {
         json!({"did":"lamp","minutes":0}),
         json!({"did":"lamp","piid":-1}),
         json!({"did":"lamp","limit":501}),
-        json!({"did":"lamp","minutes":10081}),
+        json!({"did":"lamp","minutes":525601}),
     ] {
         assert!(db.history(&bad, 0).is_err());
     }

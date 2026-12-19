@@ -213,7 +213,7 @@ impl Options {
 }
 
 struct Shared {
-    transport: Transport,
+    transports: std::collections::HashMap<&'static str, Transport>,
     options: Options,
     handler: Handler,
     stop: CancellationToken,
@@ -315,8 +315,10 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         }
         body = Body::from(Bytes::from_owner(data));
     }
-    shared
-        .transport
+    let Some(transport) = shared.transports.get(parts.uri.path()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    transport
         .handle(Request::from_parts(parts, body))
         .await
         .map(Body::new)
@@ -327,21 +329,21 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 }
 
 pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Router {
-    let transport = make_transport(
-        handler.clone(),
-        options.hosts.clone(),
-        options.idle,
-        stop.clone(),
-    );
-    Router::new()
+    let transport = |h| make_transport(h, options.hosts.clone(), options.idle, stop.clone());
+    let mut transports = std::collections::HashMap::from([("/mcp", transport(handler.clone()))]);
+    let mut routes = Router::new()
         .route("/healthz", get(health))
-        .route("/mcp", any(dispatch))
-        .with_state(Arc::new(Shared {
-            transport,
-            options,
-            handler,
-            stop,
-        }))
+        .route("/mcp", any(dispatch));
+    for (path, profile) in crate::profiles::Profile::PATHS {
+        transports.insert(path, transport(handler.scoped(profile)));
+        routes = routes.route(path, any(dispatch));
+    }
+    routes.with_state(Arc::new(Shared {
+        transports,
+        options,
+        handler,
+        stop,
+    }))
 }
 
 pub async fn serve(

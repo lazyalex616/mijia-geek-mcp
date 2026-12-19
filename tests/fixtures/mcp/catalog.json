@@ -5580,7 +5580,7 @@
     {
       "name": "mijia_get_history",
       "title": "查询设备的本地观测历史",
-      "description": "读取本次网关会话中已采集的状态和事件，按属性分组统计。覆盖不完整时不能推断空白期间状态。默认回看 24 小时，最多 100 条。",
+      "description": "查询已采集的本地状态和事件。可选同一已验证网关的持久化历史。未采集的时间段没有证据，默认回看 24 小时，最多返回 500 条。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5603,7 +5603,7 @@
           "minutes": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10080
+            "maximum": 525600
           },
           "limit": {
             "type": "integer",
@@ -5734,6 +5734,189 @@
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mijia_control_capabilities",
+      "title": "设备本地控制能力",
+      "description": "按本地路由、设备规格和授权列出候选属性和动作。allowed 不代表实机已验证。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "设备 ID、唯一名称、别名或 房间/名称",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "refresh": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "devices"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mijia_control",
+      "title": "预览或执行本地控制",
+      "description": "仅通过绑定中枢操作授权设备。items 每项给出 device 和 property/value 或 action/in。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scene": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "device": {
+                      "type": "string",
+                      "description": "设备 ID、唯一名称、别名或 房间/名称",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "property": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "value": {
+                      "type": [
+                        "boolean",
+                        "number",
+                        "string"
+                      ],
+                      "maxLength": 512
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "device",
+                    "property",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "device": {
+                      "type": "string",
+                      "description": "设备 ID、唯一名称、别名或 房间/名称",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "action": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "in": {
+                      "type": "array",
+                      "items": {
+                        "type": [
+                          "boolean",
+                          "number",
+                          "string"
+                        ],
+                        "maxLength": 512
+                      },
+                      "maxItems": 8
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "device",
+                    "action"
+                  ]
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 32
+          },
+          "execute": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": true
+            }
+          },
+          "execute": {
+            "type": "boolean"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "items",
+          "execute",
+          "complete"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
         "openWorldHint": true
       },
       "execution": {

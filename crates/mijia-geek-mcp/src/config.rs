@@ -18,6 +18,7 @@ pub enum Command {
     Stdio(Gateway),
     Http(Options, Gateway),
     Files(crate::files::Command),
+    Client(crate::cli::Command),
 }
 
 pub fn parse(
@@ -35,6 +36,9 @@ pub fn parse(
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         return Ok(Command::Help);
+    }
+    if let Some(command) = crate::cli::Command::parse(args)? {
+        return Ok(Command::Client(command));
     }
     if let [verb, args @ ..] = args
         && verb == "rules"
@@ -88,7 +92,8 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
         if connector.is_none() || address.is_none() || !file.is_absolute() {
             return Err("reader requires a live pinned hub and private file");
         }
-        let raw = crate::account::read(file).map_err(|_| "cannot read private reader settings")?;
+        let raw = crate::account::read_bounded(file, 131072)
+            .map_err(|_| "cannot read private reader settings")?;
         let adapter = mijia_gateway::reader::LocalReader::new(&raw, &did)
             .map_err(|_| "invalid private reader settings")?;
         Some(std::sync::Arc::new(adapter) as std::sync::Arc<dyn mijia_service::telemetry::Reader>)

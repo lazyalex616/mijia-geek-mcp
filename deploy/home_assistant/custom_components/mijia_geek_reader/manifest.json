@@ -1,7 +1,7 @@
 {
   "domain": "mijia_geek_reader",
   "name": "Mijia Geek Local Reader",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "documentation": "https://github.com/lazyalex616/mijia-geek-mcp/tree/refactor/remove-web/deploy/home_assistant",
   "after_dependencies": ["xiaomi_home"],
   "dependencies": ["http"],

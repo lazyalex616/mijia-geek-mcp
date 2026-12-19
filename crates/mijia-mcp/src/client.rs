@@ -99,6 +99,33 @@ impl Client {
         Ok(Self { service })
     }
 
+    /// Compare the remote catalog to this build without executing a tool.
+    pub async fn catalog_status(&self) -> Result<Value> {
+        use std::collections::BTreeSet;
+        let remote = tokio::time::timeout(Duration::from_secs(12), self.service.list_all_tools())
+            .await
+            .map_err(|_| Error::Timeout("MCP tools/list"))?
+            .map_err(|_| Error::Unavailable("MCP tools/list"))?;
+        let server = self
+            .service
+            .peer_info()
+            .ok_or(Error::Unavailable("MCP peer"))?;
+        let info = server
+            .server_info
+            .as_ref()
+            .ok_or(Error::Unavailable("MCP server version"))?;
+        let local = crate::catalog::tools().map_err(|_| Error::Invalid("MCP catalog"))?;
+        let expected: BTreeSet<_> = local.iter().map(|t| t.name.as_ref()).collect();
+        let actual: BTreeSet<_> = remote.iter().map(|t| t.name.as_ref()).collect();
+        let version = env!("CARGO_PKG_VERSION");
+        Ok(serde_json::json!({
+            "serverVersion":info.version, "clientVersion":version, "tools":remote.len(),
+            "missing":expected.difference(&actual).collect::<Vec<_>>(),
+            "extra":actual.difference(&expected).collect::<Vec<_>>(),
+            "match":expected == actual && actual.len()==remote.len() && info.version==version
+        }))
+    }
+
     pub async fn close(mut self) {
         let _ = self
             .service

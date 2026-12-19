@@ -1,0 +1,352 @@
+//! A short-lived client of the existing server. Never start a gateway session here.
+mod control;
+mod display;
+#[cfg(test)]
+mod tests;
+
+use mijia_mcp::client::{Client, Tools};
+use mijia_service::{Error, Result};
+use serde_json::{Value, json};
+
+type Parsed<T> = std::result::Result<T, &'static str>;
+
+#[derive(Debug)]
+enum Task {
+    Tool(&'static str),
+    Lights(Option<bool>),
+    History(Option<String>),
+    Trace(String),
+    Control { save: Option<String> },
+    Scenes,
+    Version,
+    Doctor,
+}
+
+#[derive(Debug)]
+pub struct Command {
+    task: Task,
+    args: Value,
+    json: bool,
+    verbose: bool,
+}
+
+fn number(value: &str, max: u64) -> Parsed<u64> {
+    value
+        .parse()
+        .ok()
+        .filter(|v| (1..=max).contains(v))
+        .ok_or("invalid number or out of range")
+}
+
+impl Command {
+    pub fn parse(input: &[String]) -> Parsed<Option<Self>> {
+        let Some((verb, rest)) = input.split_first() else {
+            return Ok(None);
+        };
+        let (verb, rest) = match (verb.as_str(), rest) {
+            ("rules", [cmd, tail @ ..]) if cmd == "trace" => ("trace", tail),
+            ("rules", _) => return Ok(None),
+            (s, _) if s.starts_with('-') => return Ok(None),
+            (s, r) => (s, r),
+        };
+        let mut args = json!({});
+        let mut names = vec![];
+        let mut lights = None;
+        let mut execute = None;
+        let mut json = false;
+        let mut verbose = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let mut next = || {
+                iter.next()
+                    .map(String::as_str)
+                    .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+                    .ok_or("option requires a value")
+            };
+            let (key, value) = match arg.as_str() {
+                "--json" => {
+                    json = true;
+                    continue;
+                }
+                "--verbose" => {
+                    verbose = true;
+                    continue;
+                }
+                "--dry-run" | "--execute"
+                    if matches!(verb, "set" | "action" | "batch" | "scene")
+                        && execute.is_none() =>
+                {
+                    execute = Some(arg == "--execute");
+                    continue;
+                }
+                "--on" | "--off" if verb == "lights" && lights.is_none() => {
+                    lights = Some(arg == "--on");
+                    continue;
+                }
+                "--room" | "--query" | "--group" | "--category" | "--capability"
+                    if matches!(verb, "devices" | "sources" | "snapshot" | "lights")
+                        && !(verb == "lights" && arg == "--category") =>
+                {
+                    (&arg[2..], json!(next()?))
+                }
+                "--online" | "--offline" if matches!(verb, "devices" | "sources" | "snapshot") => {
+                    ("online", json!(arg == "--online"))
+                }
+                "--refresh"
+                    if matches!(
+                        verb,
+                        "devices"
+                            | "doctor"
+                            | "sources"
+                            | "lights"
+                            | "snapshot"
+                            | "capabilities"
+                            | "trace"
+                            | "get"
+                    ) =>
+                {
+                    ("refresh", json!(true))
+                }
+                "--fresh" if matches!(verb, "lights" | "get" | "snapshot" | "trace") => {
+                    ("maxAgeSeconds", json!(0))
+                }
+                "--allow-ha" if matches!(verb, "get" | "snapshot") => ("allowHa", json!(true)),
+                "--minutes" if matches!(verb, "history" | "trace" | "doctor") => (
+                    "minutes",
+                    json!(number(
+                        next()?,
+                        if verb == "history" { 525600 } else { 10080 }
+                    )?),
+                ),
+                "--days" if verb == "history" => ("minutes", json!(number(next()?, 365)? * 1440)),
+                "--limit" if matches!(verb, "history" | "trace") => {
+                    ("limit", json!(number(next()?, 500)?))
+                }
+                "--issues" if verb == "snapshot" => ("onlyIssues", json!(true)),
+                "--with-readings" if verb == "doctor" => ("withReadings", json!(true)),
+                flag if flag.starts_with("--") => {
+                    return Err("unexpected or conflicting option; see --help");
+                }
+                _ if arg.trim().is_empty() => return Err("empty argument"),
+                _ => {
+                    names.push(arg.as_str());
+                    continue;
+                }
+            };
+            if args.get(key).is_some() {
+                return Err("duplicate or conflicting option");
+            }
+            args[key] = value;
+        }
+        let task = match (verb, names.as_slice()) {
+            ("status", []) => {
+                args["verify"] = json!(true);
+                Task::Tool("mijia_status")
+            }
+            ("version" | "tools", []) => Task::Version,
+            ("doctor", []) => Task::Doctor,
+            ("devices", []) => {
+                args["response_format"] = json!("json");
+                Task::Tool("mijia_get_devices")
+            }
+            ("sources", []) => Task::Tool("mijia_get_data_sources"),
+            ("lights", []) => {
+                args["category"] = json!("light");
+                args["properties"] = json!(["light/on"]);
+                Task::Lights(lights)
+            }
+            ("get", [device, props @ ..]) => {
+                args["device"] = json!(device);
+                if !props.is_empty() {
+                    args["properties"] = json!(props);
+                }
+                Task::Tool("mijia_get_properties")
+            }
+            ("snapshot", []) => Task::Tool("mijia_snapshot"),
+            ("compare", [before, after]) => {
+                args = json!({"before":before,"after":after});
+                Task::Tool("mijia_compare_snapshot")
+            }
+            ("capabilities", [] | [_]) => {
+                if let Some(device) = names.first() {
+                    args["device"] = json!(device)
+                }
+                Task::Tool("mijia_control_capabilities")
+            }
+            ("history", [device, props @ ..]) if props.len() <= 1 => {
+                args["did"] = json!(device);
+                Task::History(props.first().map(|v| v.to_string()))
+            }
+            ("trace", [rule]) => Task::Trace(rule.to_string()),
+            ("scene", ["list"]) if execute.is_none() => Task::Scenes,
+            ("set" | "action" | "batch" | "scene", _) => {
+                let (request, save) = control::parse(verb, &names, execute)?;
+                args = request;
+                Task::Control { save }
+            }
+            _ => return Err("unsupported command or wrong arguments; see --help"),
+        };
+        Ok(Some(Self {
+            task,
+            args,
+            json,
+            verbose,
+        }))
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        if matches!(self.task, Task::Scenes) {
+            return self.print(&control::list()?);
+        }
+        let client = crate::profile::connect().await?;
+        let data = match self.task {
+            Task::Version => client.catalog_status().await,
+            Task::Doctor => self.doctor(&client).await,
+            _ => self.call(&client).await,
+        };
+        client.close().await;
+        self.print(&data?)
+    }
+
+    async fn doctor(&self, client: &Client) -> Result<Value> {
+        let catalog = client.catalog_status().await?;
+        let status = client.call("mijia_status", json!({"verify":true})).await?;
+        let mut data = json!({"catalog":catalog,"status":status});
+        if status["connected"] == true && status["responsive"] != false {
+            // A mismatched deployment may lack a whole group of tools. Keep
+            // the version evidence even when the rest of the probe fails.
+            if !catalog["missing"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|t| t == "mijia_get_data_sources"))
+            {
+                data["sources"] = client
+                    .call(
+                        "mijia_get_data_sources",
+                        json!({"refresh":self.args["refresh"]==true}),
+                    )
+                    .await
+                    .unwrap_or_else(|_| json!({"error":"sources_unavailable"}));
+            }
+            data["health"] = client
+                .call("mijia_health_check", self.args.clone())
+                .await
+                .unwrap_or_else(|_| json!({"error":"health_unavailable"}));
+        }
+        Ok(data)
+    }
+
+    async fn call(&self, client: &dyn Tools) -> Result<Value> {
+        let mut args = self.args.clone();
+        let tool = match &self.task {
+            Task::Tool(name) => *name,
+            Task::Lights(_) => "mijia_get_properties",
+            Task::History(prop) => {
+                if let Some(property) = prop {
+                    select_property(client, &mut args, property).await?;
+                }
+                "mijia_get_history"
+            }
+            Task::Trace(name) => {
+                let listing = client
+                    .call("mijia_get_graphs", json!({"response_format":"json"}))
+                    .await?;
+                let graphs = listing["graphs"]
+                    .as_array()
+                    .ok_or(Error::Protocol("missing graph list"))?;
+                if listing["truncated"] == true
+                    || listing["count"].as_u64() != Some(graphs.len() as u64)
+                {
+                    return Err(Error::Protocol("incomplete graph list"));
+                }
+                let mut matches = graphs
+                    .iter()
+                    .filter(|g| g["id"] == *name || g["name"] == *name);
+                let id = matches
+                    .next()
+                    .and_then(|g| g["id"].as_str())
+                    .ok_or(Error::Invalid("rule not found"))?;
+                if matches.next().is_some() {
+                    return Err(Error::Invalid("ambiguous rule; use ID"));
+                }
+                args["id"] = json!(id);
+                "mijia_trace"
+            }
+            Task::Control { .. } => "mijia_control",
+            _ => unreachable!("local or metadata command"),
+        };
+        let mut data = client.call(tool, args).await?;
+        if let Task::Control { save } = &self.task {
+            control::verify(&self.args, &data)?;
+            if let Some(name) = save
+                && data["complete"] == true
+            {
+                control::save(name, &self.args, &data)?;
+                data["saved"] = json!(true);
+            }
+        }
+        Ok(data)
+    }
+
+    fn print(&self, data: &Value) -> Result<()> {
+        let value = if let Task::Lights(filter) = self.task {
+            display::lights(data, filter, self.verbose || self.json)?
+        } else if self.json || self.verbose {
+            data.clone()
+        } else {
+            display::compact(data, &self.task)
+        };
+        if self.verbose && !self.json {
+            println!("{value:#}");
+        } else {
+            println!("{value}");
+        }
+        match self.task {
+            Task::Control { .. } if data["complete"] != true => Err(Error::Conflict(
+                "device control incomplete; inspect each item before retrying",
+            )),
+            Task::Version if data["match"] != true => {
+                Err(Error::Conflict("server version or tools differ"))
+            }
+            Task::Doctor
+                if data["catalog"]["match"] != true
+                    || data["status"]["connected"] != true
+                    || data["status"]["responsive"] == false
+                    || data["sources"]["error"].is_string()
+                    || data["health"]["error"].is_string() =>
+            {
+                Err(Error::Unavailable(
+                    "incomplete diagnostics; inspect catalog and gateway status",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+async fn select_property(client: &dyn Tools, args: &mut Value, property: &str) -> Result<()> {
+    let details = client
+        .call(
+            "mijia_get_device",
+            json!({"dids":[args["did"]],"capability":property,"response_format":"json"}),
+        )
+        .await?;
+    let [device] = details["devices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(Error::Invalid("device unavailable"));
+    };
+    if details["truncated"] == true || device["found"] == false {
+        return Err(Error::Protocol("device detail unavailable"));
+    }
+    let mut entries = device["properties"].as_array().into_iter().flatten();
+    let p = entries.next().ok_or(Error::Invalid("unknown property"))?;
+    if entries.next().is_some() {
+        return Err(Error::Invalid("ambiguous property; use siid/piid"));
+    }
+    args["did"] = device["did"].clone();
+    args["siid"] = p["siid"].clone();
+    args["piid"] = p["piid"].clone();
+    Ok(())
+}

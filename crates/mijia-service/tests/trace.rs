@@ -192,6 +192,10 @@ async fn logged_unmet_route_is_distinct_from_the_present_trigger_state() {
     assert_eq!(run["history"]["events"][1]["fromPort"], "unmet");
     assert_eq!(run["history"]["events"][1]["toNode"], "no");
     assert_eq!(
+        run["history"]["branchEvidence"],
+        json!([{"nodeId":"test.old","fromPort":"unmet","loggedLinks":1,"lastAt":NOW}])
+    );
+    assert_eq!(
         by_id(&run["current"]["conditions"], "test.old")["branchIfTriggered"],
         "met"
     );

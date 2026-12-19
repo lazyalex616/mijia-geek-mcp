@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mijia_mcp::client::{Client, Tools, require_callable};
+use mijia_mcp::client::{Tools, require_callable};
 use mijia_service::{
     Error, Result,
     query::{check_round_trip, valid_file_revision},
@@ -315,9 +315,7 @@ impl Command {
     }
 
     pub async fn run(&self) -> Result<()> {
-        let endpoint = std::env::var("OH_MY_SAGE_URL")
-            .map_err(|_| Error::Invalid("missing OH_MY_SAGE_URL"))?;
-        let client = Client::connect(&endpoint, std::env::var("OH_MY_SAGE_TOKEN").ok()).await?;
+        let client = crate::profile::connect().await?;
         let result = self.execute(&client).await;
         client.close().await;
         result

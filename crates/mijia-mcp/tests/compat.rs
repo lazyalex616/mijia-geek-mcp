@@ -84,7 +84,7 @@ fn check(version: &str, request: &Value, response: &Value) {
         }
         "tools/list" => {
             let tools = result["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 44);
+            assert_eq!(tools.len(), 46);
             let reference: Value =
                 serde_json::from_str(include_str!("../../../tests/fixtures/mcp/catalog.json"))
                     .unwrap();

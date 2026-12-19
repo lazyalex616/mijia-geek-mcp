@@ -210,6 +210,78 @@ fn help_version_and_session_controls_do_not_contact_the_server() {
 }
 
 #[test]
+fn local_scene_pins_addresses_and_does_not_import_execution_from_a_file() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let item = json!({"device":"Desk","property":"brightness","value":25});
+    let preview = json!({"device":"Desk","did":"lamp","property":"brightness","siid":2,"piid":3,"status":"preview","value":25});
+    fs::write(root.join("reading.json"), json!([item]).to_string()).unwrap();
+    let out=fixture.run(&["scene","save","Reading","reading.json"],Some((
+        "mijia_control",json!({"items":[item],"scene":"Reading","execute":false}),
+        structured(json!({"scene":"Reading","localOnly":true,"complete":true,"execute":false,"items":[preview]}))
+    )),true);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["saved"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fixture.run(&["scene", "list"], None, true)).unwrap(),
+        json!({"scenes":["Reading"]})
+    );
+    let address = json!({"device":"did:lamp","property":"2/3","value":25});
+    let local = root.join("state/scenes/scene-Reading.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&local).unwrap()).unwrap(),
+        json!([address])
+    );
+    for execute in [false, true] {
+        let mut args = vec!["scene", "Reading"];
+        if execute {
+            args.push("--execute")
+        }
+        let status = if execute { "verified" } else { "preview" };
+        let result = json!({"scene":"Reading","execute":execute,"localOnly":true,"complete":true,
+            "items":[{"did":"lamp","property":"2/3","status":status,"siid":2,"piid":3}]});
+        let actual = fixture.run(
+            &args,
+            Some((
+                "mijia_control",
+                json!({"items":[address],"scene":"Reading","execute":execute}),
+                structured(result.clone()),
+            )),
+            true,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&actual).unwrap(), result);
+    }
+    fs::write(&local, json!([item]).to_string()).unwrap();
+    fixture.run(&["scene", "Reading", "--execute"], None, false);
+    fs::write(
+        &local,
+        json!({"items":[address],"execute":true}).to_string(),
+    )
+    .unwrap();
+    fixture.run(&["scene", "Reading"], None, false);
+}
+
+#[test]
+fn light_filter_uses_the_selected_service_and_surfaces_unavailable_readings() {
+    let fixture = Fixture::new();
+    let result = json!({"count":2,"complete":false,"summary":{},"diagnostics":{},"readAt":1,
+        "devices":[{"name":"Desk","online":true,"properties":[{"serviceName":"light","name":"on","value":true,"stale":false,"source":"hub"}]},
+            {"name":"Desk2","online":false,"properties":[{"error":"offline"}]}]});
+    let output = fixture.run(
+        &["lights", "--on", "--room", "Studio", "--fresh"],
+        Some((
+            "mijia_get_properties",
+            json!({"category":"light","properties":["light/on"],"room":"Studio","maxAgeSeconds":0}),
+            structured(result),
+        )),
+        true,
+    );
+    let compact: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(compact["on"], json!(["Desk"]));
+    assert_eq!(compact["unknown"][0]["name"], "Desk2");
+    assert_eq!(compact["complete"], false);
+}
+
+#[test]
 fn real_cli_uses_structured_http_replies_and_chains_confirmed_revisions() {
     let fixture = Fixture::new();
     let file = fixture.root.path().join(FILE);

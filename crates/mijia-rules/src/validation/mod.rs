@@ -6,8 +6,7 @@ mod variables;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub(crate) use capability::accepts_literal;
-pub use capability::{capabilities, supported_format};
+pub use capability::{accepts_literal, capabilities, supported_format};
 pub use structure::{edited_fields, structure, structure_for_edit};
 pub use variables::{Reference, Variables, mentions_variable, references, variable_issues};
 

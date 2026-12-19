@@ -75,6 +75,75 @@ class Source:
         self._slots = asyncio.Semaphore(4)
         self._serial: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._batches: set[asyncio.Future] = set()
+        self._allowed = frozenset()
+
+    @staticmethod
+    def _address(item):
+        kind = "aiid" if "aiid" in item else "piid"
+        if set(item) != {"did", "siid", kind}:
+            raise ValueError("Ambiguous control address")
+        did, siid, iid = _key({"did": item["did"], "siid": item["siid"], "piid": item[kind]})
+        return did, siid, kind, iid
+
+    def enable_controls(self, items):
+        if not isinstance(items, list) or not 1 <= len(items) <= 1024:
+            raise ValueError("Invalid control list")
+        addresses = frozenset(self._address(i) for i in items)
+        if len(items) != len(addresses):
+            raise ValueError("Duplicate control address")
+        self._allowed = addresses
+
+    async def control(self, command):
+        """Only invoke the verified local MIPS instance. Never use generic routing."""
+        denied, unknown = {"status": "rejected"}, {"status": "uncertain"}
+        target = {k: v for k, v in command.items() if k not in ("op", "time", "value", "in")}
+        try:
+            address = self._address(target)
+        except (ValueError, KeyError, TypeError):
+            return denied
+        if address not in self._allowed or command.get("op") != "control":
+            return denied
+        did, siid, kind, iid = address
+        if kind == "piid":
+            if "in" in command or not _scalar(command.get("value")):
+                return denied
+        else:
+            params = command.get("in", [])
+            if ("value" in command or type(params) is not list or len(params) > 8
+                    or not all(_scalar(v) for v in params)):
+                return denied
+        sent = False
+        guard = self._serial.setdefault(did, asyncio.Lock())
+        try:
+            async with asyncio.timeout(5), guard, self._slots:
+                pinned = self.binding()
+                info = _device(pinned, did) if pinned else None
+                if (not info or not _flag(info.get("online"))
+                        or not _flag(info.get("specv2_access"))):
+                    return denied
+                mips = pinned[2]
+                sent = True
+                if kind == "piid":
+                    reply = await mips.set_prop_async(did=did, siid=siid, piid=iid,
+                                                      value=command["value"], timeout_ms=4000)
+                else:
+                    reply = await mips.action_async(did=did, siid=siid, aiid=iid,
+                                                    in_list=params, timeout_ms=4000)
+                latest = self.binding()
+                if (not latest or latest[0] is not pinned[0] or latest[1] != pinned[1]
+                        or latest[2] is not mips or not _device(latest, did)
+                        or not isinstance(reply, dict) or type(reply.get("code")) is not int
+                        or any(reply.get(k, v) != v for k, v in target.items())):
+                    return unknown
+                code = reply["code"]
+                if code in (0, 1):
+                    return {"status": "accepted", "code": code}
+                # A transport timeout can also arrive as a Xiaomi error dict.
+                if reply.get("did") == did and reply.get("siid") == siid and reply.get(kind) == iid:
+                    return {"status": "rejected", "code": code}
+                return unknown
+        except Exception:
+            return unknown if sent else denied
 
     def _pinned(self) -> Binding | None:
         """Resolve from current HA state each time, including after reconnects."""

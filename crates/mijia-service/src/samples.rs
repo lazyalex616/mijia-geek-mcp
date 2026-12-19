@@ -1,7 +1,7 @@
 //! Volatile observations scoped to one authenticated hub. No network or disk I/O.
 //! The caller owns the scope and supplies time in Unix milliseconds.
 
-use crate::{Error, Result};
+use crate::{Error, Result, ports::HubIdentity};
 use mijia_rules::same_value;
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +19,112 @@ const MAX_FIELDS: usize = 4096;
 const MAX_DEVICES: usize = 1024;
 const MAX_TRANSITIONS: usize = 128;
 
+/// Only validated local numeric / boolean properties are eligible for durable
+/// storage. No arbitrary text, entities, action arguments or snapshots.
+pub struct ArchivedPoint {
+    pub did: String,
+    pub siid: u32,
+    pub piid: u32,
+    pub read_at: u64,
+    pub observed_at: Option<u64>,
+    pub event: bool,
+    pub name: Option<String>,
+    pub unit: Option<String>,
+    pub value: Value,
+    pub mapped_false: bool,
+}
+
+impl ArchivedPoint {
+    pub fn from_reading(p: &Value) -> Option<Self> {
+        let event = match p["source"].as_str()? {
+            "hub" => false,
+            "hub_event" => true,
+            _ => return None,
+        };
+        let value = scalar(p).ok()?;
+        if p["cached"] == true || !(value.is_boolean() || value.is_number()) {
+            return None;
+        }
+        let did = label(&p["did"])?;
+        let port = Port::parse(did, p)?;
+        let read_at = p["readAt"].as_u64()?;
+        let observed_at = p["observedAt"].as_u64();
+        if event && observed_at.is_none() {
+            return None;
+        }
+        let metadata = |v: &Value| {
+            label(v)
+                .filter(|s| s.len() <= 64 && !s.contains("://") && !sensitive(s))
+                .map(str::to_owned)
+        };
+        Some(Self {
+            did: port.did,
+            siid: port.siid.try_into().ok()?,
+            piid: port.piid.try_into().ok()?,
+            read_at,
+            observed_at,
+            event,
+            name: metadata(&p["name"]),
+            unit: metadata(&p["unit"]),
+            value,
+            mapped_false: p["mappedFromFalse"] == true,
+        })
+    }
+}
+
+pub struct HistoryQuery {
+    pub did: String,
+    pub siid: Option<u32>,
+    pub piid: Option<u32>,
+    pub since: u64,
+    pub now: u64,
+    minutes: u64,
+    limit: usize,
+}
+
+impl HistoryQuery {
+    pub fn parse(args: &Value, now: u64) -> Result<Self> {
+        let did = label(&args["did"]).ok_or(Error::Invalid("did"))?.to_owned();
+        let positive = |key: &'static str| {
+            args.get(key)
+                .map(|n| {
+                    n.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or(Error::Invalid(key))
+                })
+                .transpose()
+        };
+        let minutes = u64::from(positive("minutes")?.unwrap_or(1440));
+        let limit = positive("limit")?.unwrap_or(100) as usize;
+        if minutes > 525_600 || limit > 500 {
+            return Err(Error::Invalid("history window or limit"));
+        }
+        Ok(Self {
+            did,
+            siid: positive("siid")?,
+            piid: positive("piid")?,
+            since: now.saturating_sub(minutes * MINUTE),
+            now,
+            minutes,
+            limit,
+        })
+    }
+}
+
+pub struct ArchivedHistory {
+    pub points: Vec<ArchivedPoint>,
+    pub retention_limited: bool,
+    pub days: u32,
+    pub max_rows: u32,
+}
+
+/// Methods run in bounded blocking workers. Callers never choose the database path.
+pub trait Archive: Send + Sync {
+    fn append(&self, hub: HubIdentity, rows: Vec<ArchivedPoint>, now: u64) -> Result<()>;
+    fn load(&self, hub: HubIdentity, query: &HistoryQuery) -> Result<ArchivedHistory>;
+}
+
 #[derive(Default)]
 pub struct Samples {
     inner: Mutex<Store>,
@@ -29,6 +135,8 @@ struct Store {
     series: BTreeMap<Port, VecDeque<Arc<Sample>>>,
     order: VecDeque<Port>,
     evicted: Option<u64>,
+    invalidated: BTreeMap<Port, u64>,
+    revision: u64,
     online: BTreeMap<String, VecDeque<(u64, bool)>>,
     snapshots: VecDeque<(String, Arc<Snapshot>)>,
 }
@@ -109,10 +217,18 @@ fn scalar(p: &Value) -> std::result::Result<Value, &'static str> {
                 "timeout"
             } else if code.contains("offline") {
                 "offline"
-            } else if code.contains("unsupported") {
-                "unsupported"
             } else {
-                "unavailable"
+                match code.as_str() {
+                    "value_type_mismatch" => "value_type_mismatch",
+                    "not_readable" => "not_readable",
+                    "no_local_route" => "no_local_route",
+                    "not_mapped" => "not_mapped",
+                    "budget_exhausted" => "budget_exhausted",
+                    "no_value" => "no_value",
+                    "redacted" => "redacted",
+                    s if s.contains("unsupported") => "unsupported",
+                    _ => "unavailable",
+                }
             },
         );
     }
@@ -138,6 +254,7 @@ struct Sample {
     at: u64,
     observed: Option<u64>,
     source: String,
+    mapped_false: bool,
     name: Option<String>,
     unit: Option<String>,
     value: std::result::Result<Value, &'static str>,
@@ -148,6 +265,7 @@ impl Sample {
         Self {
             at,
             observed: p["observedAt"].as_u64(),
+            mapped_false: p["mappedFromFalse"] == true,
             source: label(&p["source"])
                 .filter(|s| {
                     s.len() <= 48
@@ -170,6 +288,9 @@ impl Sample {
         let mut r = port.fields();
         r["readAt"] = json!(self.at);
         r["source"] = json!(self.source);
+        if self.mapped_false {
+            r["mappedFromFalse"] = json!(true);
+        }
         if let Some(t) = self.observed {
             r["observedAt"] = json!(t);
         }
@@ -296,22 +417,39 @@ fn append(rows: &mut Vec<Value>, budget: &mut usize, row: Value) -> bool {
 
 impl Samples {
     pub fn observe(&self, reading: &Value) {
+        self.observe_at(reading, self.revision());
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.inner.lock().map(|db| db.revision).unwrap_or_default()
+    }
+
+    pub(crate) fn observe_at(&self, reading: &Value, revision: u64) -> bool {
         let Some(did) = label(&reading["did"]) else {
-            return;
+            return false;
         };
         let Some(port) = Port::parse(did, reading) else {
-            return;
+            return false;
         };
         let Some(at) = reading["readAt"].as_u64() else {
-            return;
+            return false;
         };
         if reading["cached"] == true {
-            return;
+            return false;
         }
         let point = Sample::new(reading, at);
         let Ok(mut db) = self.inner.lock() else {
-            return;
+            return false;
         };
+        if db.revision != revision
+            || (point.observed.is_some()
+                && db
+                    .invalidated
+                    .get(&port)
+                    .is_some_and(|at| point.time() <= *at))
+        {
+            return false;
+        }
         let rows = db.series.entry(port.clone()).or_default();
         if let Some(prior) = rows.back() {
             // Re-delivered events and reads of the same cached sample cannot renew freshness.
@@ -321,10 +459,11 @@ impl Samples {
                     && prior.unit == point.unit
                     && prior.value == point.value)
             {
-                return;
+                return false;
             }
         }
         rows.push_back(Arc::new(point));
+        db.invalidated.remove(&port);
         db.order.push_back(port);
         if db.order.len() > MAX_POINTS
             && let Some(old) = db.order.pop_front()
@@ -333,10 +472,30 @@ impl Samples {
             let popped = series.pop_front();
             if series.is_empty() {
                 db.series.remove(&old);
+                db.invalidated.remove(&old);
             }
             if let Some(p) = popped {
                 db.evicted = Some(db.evicted.unwrap_or_default().max(p.time()));
             }
+        }
+        true
+    }
+
+    /// Controls invalidate cached state without erasing historical observations.
+    pub(crate) fn invalidate_device(&self, did: &str, now: u64) {
+        if let Ok(mut db) = self.inner.lock() {
+            db.revision = db.revision.wrapping_add(1);
+            let Store {
+                series,
+                invalidated,
+                ..
+            } = &mut *db;
+            invalidated.extend(
+                series
+                    .keys()
+                    .filter(|p| p.did == did)
+                    .map(|p| (p.clone(), now)),
+            );
         }
     }
 
@@ -347,7 +506,12 @@ impl Samples {
             siid,
             piid,
         };
-        let sample = self.inner.lock().ok()?.series.get(&port)?.back()?.clone();
+        let db = self.inner.lock().ok()?;
+        if db.invalidated.contains_key(&port) {
+            return None;
+        }
+        let sample = db.series.get(&port)?.back()?.clone();
+        drop(db);
         sample.value.as_ref().ok()?;
         Some(sample.reading(&port))
     }
@@ -481,21 +645,24 @@ impl Samples {
 
     /// Count all retained observations in the window. The limit only affects the recent rows.
     pub fn history(&self, args: &Value, now: u64) -> Result<Value> {
-        let did = label(&args["did"]).ok_or(Error::Invalid("did"))?;
-        let port_filter = |key: &'static str| {
-            args.get(key)
-                .map(|n| n.as_u64().filter(|n| *n > 0).ok_or(Error::Invalid(key)))
-                .transpose()
-        };
-        let siid = port_filter("siid")?;
-        let piid = port_filter("piid")?;
-        let minutes = port_filter("minutes")?.unwrap_or(1440);
-        let limit = port_filter("limit")?.unwrap_or(100);
-        if minutes > 10_080 || limit > 500 {
-            return Err(Error::Invalid("history window or limit"));
-        }
-        let since = now.saturating_sub(minutes * MINUTE);
-        let (series, retention_limited) = {
+        self.with_archive(&HistoryQuery::parse(args, now)?, None)
+    }
+
+    pub(crate) fn with_archive(
+        &self,
+        query: &HistoryQuery,
+        archived: Option<ArchivedHistory>,
+    ) -> Result<Value> {
+        let HistoryQuery {
+            ref did,
+            siid,
+            piid,
+            minutes,
+            limit,
+            since,
+            now,
+        } = *query;
+        let (mut series, mut retention_limited) = {
             let db = self
                 .inner
                 .lock()
@@ -504,9 +671,9 @@ impl Samples {
                 .series
                 .iter()
                 .filter(|(port, _)| {
-                    port.did == did
-                        && siid.is_none_or(|id| port.siid == id)
-                        && piid.is_none_or(|id| port.piid == id)
+                    &port.did == did
+                        && siid.is_none_or(|id| port.siid == u64::from(id))
+                        && piid.is_none_or(|id| port.piid == u64::from(id))
                 })
                 .map(|(port, rows)| {
                     (
@@ -518,9 +685,65 @@ impl Samples {
                     )
                 })
                 .filter(|(_, rows)| !rows.is_empty())
-                .collect::<Vec<_>>();
+                .collect::<BTreeMap<_, _>>();
             (series, db.evicted.is_some_and(|at| at >= since))
         };
+        let source = if archived.is_some() {
+            "sqlite_and_session"
+        } else {
+            "session_observations"
+        };
+        let mut retention = Value::Null;
+        if let Some(archived) = archived {
+            retention_limited |= archived.retention_limited;
+            retention = json!({"days":archived.days,"maxRows":archived.max_rows,
+                "archived":"local_numeric_boolean_changes_and_checkpoints",
+                "archivePoints":archived.points.len()});
+            // Never restore old observations into the live state cache. Prefer
+            // the current sample if a row was both observed and persisted.
+            let mut older = BTreeMap::<Port, Vec<Arc<Sample>>>::new();
+            for p in archived.points {
+                let at = p.observed_at.unwrap_or(p.read_at);
+                if &p.did != did
+                    || !(since..=now).contains(&at)
+                    || siid.is_some_and(|s| s != p.siid)
+                    || piid.is_some_and(|i| i != p.piid)
+                    || !(p.value.is_boolean() || p.value.is_number())
+                {
+                    return Err(Error::Storage("invalid history point"));
+                }
+                let port = Port {
+                    did: p.did,
+                    siid: p.siid.into(),
+                    piid: p.piid.into(),
+                };
+                let sample = Sample {
+                    at: p.read_at,
+                    observed: p.observed_at,
+                    source: if p.event { "hub_event" } else { "hub" }.into(),
+                    name: p.name,
+                    unit: p.unit,
+                    value: Ok(p.value),
+                    mapped_false: p.mapped_false,
+                };
+                if let Some(live) = series.get(&port) {
+                    let first = live.partition_point(|s| s.time() < at);
+                    if live[first..]
+                        .iter()
+                        .take_while(|s| s.time() == at)
+                        .any(|s| s.source == sample.source && s.value == sample.value)
+                    {
+                        continue;
+                    }
+                }
+                older.entry(port).or_default().push(Arc::new(sample));
+            }
+            for (port, mut rows) in older {
+                let live = series.entry(port).or_default();
+                live.append(&mut rows);
+                live.sort_by_key(|s| s.time());
+            }
+        }
         let mut properties = vec![];
         let mut points = vec![];
         let mut property_budget = 320_000;
@@ -540,7 +763,7 @@ impl Samples {
         }
         points.sort_by_key(|(_, s)| s.time());
         let mut readings = vec![];
-        for (port, sample) in points.iter().rev().take(limit as usize) {
+        for (port, sample) in points.iter().rev().take(limit) {
             if !append(&mut readings, &mut reading_budget, sample.reading(port)) {
                 break;
             }
@@ -551,7 +774,7 @@ impl Samples {
             "did":did,"minutes":minutes,"count":readings.len(),"total":points.len(),
             "from":since,"to":now,"sampledFrom":points.first().map(|(_,p)|p.time()),
             "sampledTo":points.last().map(|(_,p)|p.time()),"errors":failures,
-            "historySource":"session_observations","retentionLimited":retention_limited,
+            "historySource":source,"retention":retention,"retentionLimited":retention_limited,
             "windowMs":now-since,"observationsOnly":true,
             "complete":!points.is_empty() && !truncated && !retention_limited && failures==0,
             "truncated":truncated,"readings":readings,"properties":properties
@@ -898,4 +1121,62 @@ fn statistics(port: &Port, points: &[Arc<Sample>], window_ms: u64) -> Value {
         stat["maxGapMs"] = json!(MAX_GAP);
     }
     stat
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn reading(at: u64) -> Value {
+        json!({"source":"hub","did":"lamp","siid":2,"piid":1,"value":false,"readAt":at,"name":"on"})
+    }
+
+    #[test]
+    fn only_native_local_scalars_can_leave_the_session() {
+        for (key, val) in [
+            ("name", json!("access-code-password")),
+            ("value", json!("arbitrary text")),
+            ("desc", json!("bind-key")),
+            ("source", json!("ha_cache")),
+            ("source", json!("hub_event")),
+            ("source", json!("cloud")),
+            ("cached", json!(true)),
+            ("stale", json!(true)),
+            ("error", json!("no_value")),
+            ("readAt", json!(null)),
+            ("piid", json!(0)),
+        ] {
+            let mut row = reading(10);
+            row[key] = val;
+            assert!(ArchivedPoint::from_reading(&row).is_none());
+        }
+    }
+
+    #[test]
+    fn reconnect_history_does_not_enter_current_cache_or_duplicate_live_evidence() {
+        let db = Samples::default();
+        let q = HistoryQuery::parse(&json!({"did":"lamp"}), 42).unwrap();
+        let archived = ArchivedHistory {
+            points: vec![
+                ArchivedPoint::from_reading(&reading(10)).unwrap(),
+                ArchivedPoint::from_reading(&reading(20)).unwrap(),
+            ],
+            retention_limited: false,
+            days: 30,
+            max_rows: 12_000,
+        };
+        db.observe(&reading(20));
+        let old_revision = db.revision();
+        assert!(db.latest("lamp", 2, 1).is_some());
+        db.invalidate_device("lamp", 25);
+        assert!(!db.observe_at(&reading(26), old_revision));
+        assert!(db.latest("lamp", 2, 1).is_none());
+        let report = db.with_archive(&q, Some(archived)).unwrap();
+        assert_eq!(report["total"], 2);
+        assert_eq!(report["readings"][0]["readAt"], 10);
+        assert_eq!(report["readings"][1]["readAt"], 20);
+        assert!(db.latest("lamp", 2, 1).is_none());
+        db.observe(&reading(35));
+        assert_eq!(db.latest("lamp", 2, 1).unwrap()["readAt"], 35);
+    }
 }

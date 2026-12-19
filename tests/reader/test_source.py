@@ -93,6 +93,34 @@ class Client:
     get_prop_async = set_prop_async = action_async = sub_prop = unsub_prop = unsafe
 
 
+class ControlTest(unittest.IsolatedAsyncioTestCase):
+    async def test_offline_allowlist_and_pinned_transport(self):
+        from unittest.mock import AsyncMock
+        client = Client()
+        hass = SimpleNamespace(data={"xiaomi_home": {"miot_clients": {"one": client}}})
+        source = Source(hass, HOST, HUB, lambda *_: None)
+        send = client.hub.set_prop_async = AsyncMock(return_value={"code": 1, **key()})
+        act = client.hub.action_async = AsyncMock(return_value={"code": 0})
+        command = {"op": "control", **key(), "value": True}
+        action = {"did": "lamp", "siid": 2, "aiid": 4}
+        self.assertEqual(await source.control(command), {"status": "rejected"})
+        source.enable_controls([key(), action, key("foreign"), key("offline")])
+        for update in [{"did": "sensor"}, {"did": "offline"}, {"did": "foreign"},
+                       {"piid": True}, {"value": None}, {"in": []}, {"value": {"bad": 1}}]:
+            self.assertEqual((await source.control({**command, **update}))["status"], "rejected")
+        send.assert_not_called()
+        self.assertEqual((await source.control(command))["status"], "accepted")
+        self.assertEqual((await source.control({"op": "control", **action, "in": []}))["status"],
+                         "accepted")
+        act.assert_awaited_once()
+        send.return_value = {"code": 0, **key("different")}
+        self.assertEqual((await source.control(command))["status"], "uncertain")
+        send.side_effect = TimeoutError()
+        self.assertEqual((await source.control(command))["status"], "uncertain")
+        self.assertEqual(send.await_count, 3)
+        self.assertEqual(client.forbidden, [])
+
+
 class SourceTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.client = Client()

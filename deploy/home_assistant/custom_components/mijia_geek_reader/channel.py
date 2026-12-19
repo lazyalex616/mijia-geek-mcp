@@ -5,14 +5,23 @@ import os
 import time
 from collections import deque
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 class Pairing:
-    def __init__(self, request_key, reply_key):
+    def __init__(self, request_key, reply_key, control_key=None):
         a, b = bytes.fromhex(request_key), bytes.fromhex(reply_key)
         if any(len(k) != 32 or not any(k) for k in (a, b)) or a == b:
             raise ValueError("Invalid pairing")
+        self.control = None
+        if control_key is not None:
+            key = bytes.fromhex(control_key)
+            if len(key) != 32 or not any(key) or key in (a, b):
+                raise ValueError("Invalid control pairing")
+            self.control = AESGCM(key)
+        # Wait out the packet lifetime on a cold start with an empty replay set.
+        self.control_ready = time.monotonic() + 61
         self.request = AESGCM(a)
         self.reply = AESGCM(b)
         self.recent = {}
@@ -21,7 +30,17 @@ class Pairing:
         if not 28 <= len(packet) <= 32796:
             raise ValueError("Size")
         nonce = packet[:12]
-        data = json.loads(self.request.decrypt(nonce, packet[12:], b"mijia-reader-v1"))
+        control = False
+        try:
+            raw = self.request.decrypt(nonce, packet[12:], b"mijia-reader-v1")
+        except InvalidTag:
+            if self.control is None or time.monotonic() < self.control_ready:
+                raise
+            raw = self.control.decrypt(nonce, packet[12:], b"mijia-control-v1")
+            control = True
+        data = json.loads(raw)
+        if not isinstance(data, dict) or (data.get("op") == "control") != control:
+            raise ValueError("Invalid operation for this key")
         now = int(time.time() * 1000)
         if type(data) is not dict or type(data.get("time")) is not int or abs(data["time"] - now) > 30000:
             raise ValueError("Expired")

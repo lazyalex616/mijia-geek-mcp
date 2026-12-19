@@ -619,7 +619,7 @@ fn history<'a>(
 ) -> History<'a> {
     let Some(log) = raw else {
         return History {
-            result: json!({"available":false,"minutes":minutes,"total":0,"truncated":false,"events":[]}),
+            result: json!({"available":false,"minutes":minutes,"total":0,"truncated":false,"events":[],"branchEvidence":[]}),
             receipts: HashMap::new(),
             complete: false,
         };
@@ -627,6 +627,7 @@ fn history<'a>(
     let since = now.saturating_sub(minutes * 60_000);
     let mut ids = HashSet::new();
     let mut edges = HashMap::new();
+    let mut branches = HashSet::new();
     let index = WireIndex::new(graph.nodes());
     for node in graph.nodes() {
         let from = node["id"].as_str().unwrap();
@@ -635,10 +636,18 @@ fn history<'a>(
             if let Some((to, input)) = wire.rsplit_once('.')
                 && index.destination(wire) == Some(to)
             {
+                if matches!(
+                    (node["type"].as_str(), port),
+                    (Some("condition"), "met" | "unmet")
+                        | (Some("deviceGet" | "varGet"), "output" | "output2")
+                ) {
+                    branches.insert((from, port));
+                }
                 edges.insert((format!("{from}.{port}"), wire), (from, port, to, input));
             }
         }
     }
+    let mut branch_hits = BTreeMap::new();
     let mut records = BTreeMap::new();
     let mut receipts = HashMap::new();
     let mut total = 0;
@@ -677,6 +686,13 @@ fn history<'a>(
                 dropped += 1;
                 continue;
             }
+            if branches.contains(&(from, port)) {
+                // A card with several destinations may emit several link records.
+                // This is evidence of a logged route, not a count of executions.
+                let (links, last) = branch_hits.entry((from, port)).or_insert((0usize, at));
+                *links += 1;
+                *last = (*last).max(at);
+            }
             json!({"at":at,"kind":"link","fromNode":from,"fromPort":port,"toNode":to,"toPort":input})
         } else {
             let Some(&node_id) = ids.get(source) else {
@@ -699,9 +715,16 @@ fn history<'a>(
         }
     }
     let events = records.into_values().collect::<Vec<_>>();
+    let mut hits = branch_hits.into_iter().collect::<Vec<_>>();
+    hits.sort_by_key(|(_, (_, last))| std::cmp::Reverse(*last));
+    let branch_truncated = hits.len() > 128;
+    let evidence=hits.into_iter().take(128)
+        .map(|((id,port),(count,last))|json!({"nodeId":id,"fromPort":port,"loggedLinks":count,"lastAt":last}))
+        .collect::<Vec<_>>();
     History {
         result: json!({"available":true,"minutes":minutes,"total":total,"truncated":total>limit,
-        "skipped":dropped,"events":events}),
+        "skipped":dropped,"events":events,"branchEvidence":evidence,
+        "branchEvidenceTruncated":branch_truncated}),
         receipts,
         complete: dropped == 0,
     }
@@ -768,6 +791,15 @@ pub async fn trace(
     }
     if history.result["truncated"] == true {
         warnings.push("仅保留最新的日志条目。");
+    }
+    if history.result["branchEvidence"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        warnings.push("分支证据统计所选时段内与当前连线匹配的日志条数。一张卡片可连接多个目标，条数不能直接换算为运行次数。");
+    }
+    if history.result["branchEvidenceTruncated"] == true {
+        warnings.push("分支证据仅列最近活跃的 128 个输出端口。");
     }
     if !graph.enabled() {
         warnings.push("规则当前未启用。");

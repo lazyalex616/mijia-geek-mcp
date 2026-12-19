@@ -179,6 +179,10 @@ impl FileState {
 }
 
 impl State for FileState {
+    fn archive(&self) -> Option<Arc<dyn mijia_service::samples::Archive>> {
+        crate::archive::configured(self.root.clone())
+    }
+
     fn claim_writer(&self) -> Operation<'_, Box<dyn Owner>> {
         let root = self.root.clone();
         blocking(move || {

@@ -242,8 +242,26 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 ### 历史、差异和轨迹
 
-`mijia_get_history` 接受 `did`（支持唯一别名）、可选 `siid`、`piid`、`minutes` 和 `limit`。当前会话最多保留 16384 个观测点和 12 份快照。历史默认回看 24 小时，可选 1 至 10080 分钟，明细默认 100 条，最多 500 条。没有接入 HA Recorder，也不回填启动前的数据。只在相同来源、单位和有效相邻样本之间估算状态时长，间隔超过 5 分钟时保留缺口。用量统计只针对设备提供的量值，不能从亮度推算实际电费。
+`OH_MY_SAGE_HISTORY_DAYS` 默认 0，设置为 1 至 365 启用本地 SQLite。`OH_MY_SAGE_HISTORY_MAX_ROWS` 默认 200000，支持 1000 至 1000000。数据库位于私有状态目录的 `history.sqlite3`，随卷备份并按网关身份隔离。仅归档中枢数值和布尔值，变化立即记录，相同值在实际收到新观测且间隔达到五分钟时可保留。不轮询补点、不保存文本和 HA 缓存。停用后旧库仍留在私有卷内。归档裁剪、写入失败和缺口以响应中的诊断为准。快照不落盘。`history.branchEvidence` 仅汇总日志中实际出现的分支。
+
+`mijia_get_history` 接受 `did`（支持唯一别名）、可选 `siid`、`piid`、`minutes` 和 `limit`。当前会话最多保留 16384 个观测点和 12 份快照。历史默认回看 24 小时，可选 1 至 525600 分钟，明细默认 100 条，最多 500 条。没有接入 HA Recorder，也不回填从未采集的数据。只在相同来源、单位和有效相邻样本之间估算状态时长，间隔超过 5 分钟时保留缺口。用量统计只针对设备提供的量值，不能从亮度推算实际电费。
 
 `mijia_compare_snapshot` 按 `before` 与 `after` 两个快照 ID 比较。默认仅展示确认变化项，不能比较的字段另列。`onlyChanges=false` 还列出未变字段。不同网关会话不能混用快照 ID。
 
 `mijia_trace` 接收 `id`，默认查看最近 60 分钟、最多 100 条日志。`history.events` 按已记录的输入、连线和回执展示。`current.conditions`、`blockingCards`、`unknownCards` 和 `comparisons` 只解释当前状态。规则版本在读取中变更会中止拼接。不能仅凭当前条件还原完整历史、判断设备执行失败或触发补偿动作。
+
+## CLI and MCP profiles
+
+Place the executable on PATH as `mijia` or use its full name. Client commands use `OH_MY_SAGE_URL` (the full `/mcp` URL) and `OH_MY_SAGE_TOKEN` from a private process environment. Do not pass credentials on the command line. `mijia version` compares the remote catalog with the client build. A deliberately limited endpoint will report missing tools. Use `--json` for structured results or `--verbose` for expanded formatting.
+
+The short alias also supports an opt-in local profile when both environment variables are absent. Set `~/.config/mijia/profile.json` to `{"endpoint":"https://host.invalid/mcp","opencode_server":"mijia-geek"}`. The existing `~/.config/opencode/opencode.jsonc` must be valid JSON with a matching `mcp.servers` entry at exactly that URL plus `/lite` and a Bearer Authorization header. The CLI reads it in process without writing another token store. Use the environment method for commented configurations or other clients.
+
+| HTTP path | Tools |
+|---|---|
+| `/mcp/lite` | Status, devices, properties, snapshot, health, rule list, rule read and rule query |
+| `/mcp/control` | Lite plus local capabilities and control |
+| `/mcp/automation` | Lite plus rule and variable management and diagnostics |
+| `/mcp/camera` | Lite plus three camera tools |
+| `/mcp` | Full catalog, CLI and compatibility |
+
+Each endpoint enforces its tool list on calls and keeps separate protocol sessions. The underlying hub session is shared. Profiles share the HTTP bearer, so they are not separate user accounts. Restrict access to the full endpoint independently if serving untrusted clients. Device control additionally requires explicit pairing and server-side grants. Check the status of each item before continuing a scene. Never replay a lost response. Keep local scene files private.

@@ -1,4 +1,4 @@
-//! Optional read-only connection to the authorized local hub session.
+//! Optional paired connection to the authorized local hub session.
 //! Only this adapter knows the paired endpoint. No token, certificate, endpoint
 //! or IPC command can be supplied through the public property tools.
 use aes_gcm::{
@@ -7,6 +7,7 @@ use aes_gcm::{
 };
 use mijia_service::{
     Error, Result,
+    control::{Address, Command},
     ports::{HubIdentity, Operation},
     telemetry::Reader,
 };
@@ -16,12 +17,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     net::Ipv4Addr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
 const REQUEST: &[u8] = b"mijia-reader-v1";
+const CONTROL: &[u8] = b"mijia-control-v1";
 const LIMIT: usize = 2 * 1024 * 1024;
 const INVALID: Error = Error::Invalid("private reader configuration");
 const FAILURE: Error = Error::Unavailable("local property reader");
@@ -34,6 +37,9 @@ struct Config<'a> {
     request_key: &'a str,
     reply_key: &'a str,
     hub_did: &'a str,
+    control_key: Option<&'a str>,
+    #[serde(default)]
+    controls: Vec<Address>,
 }
 pub struct LocalReader {
     host: String,
@@ -41,6 +47,8 @@ pub struct LocalReader {
     identity: HubIdentity,
     request: Zeroizing<[u8; 32]>,
     reply: Zeroizing<[u8; 32]>,
+    control: Option<Zeroizing<[u8; 32]>>,
+    controls: HashSet<Address>,
 }
 
 fn cipher(key: &[u8; 32]) -> Aes256Gcm {
@@ -71,6 +79,21 @@ impl LocalReader {
         if *request == *reply {
             return Err(INVALID);
         }
+        let control = options.control_key.map(decode).transpose()?;
+        if control
+            .as_ref()
+            .is_some_and(|k| **k == *request || **k == *reply)
+            || (control.is_none() != options.controls.is_empty())
+            || options.controls.len() > 1024
+        {
+            return Err(INVALID);
+        }
+        let mut controls = HashSet::new();
+        for address in options.controls {
+            if !address.valid() || !controls.insert(address) {
+                return Err(INVALID);
+            }
+        }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(14))
@@ -93,12 +116,17 @@ impl LocalReader {
             identity: HubIdentity(hash.finalize().into()),
             request,
             reply,
+            control,
+            controls,
         })
     }
-    async fn call(&self, mut query: Value) -> Result<Value> {
+    async fn call(&self, query: Value) -> Result<Value> {
         if !matches!(query["op"].as_str(), Some("routes" | "read" | "events")) {
             return Err(INVALID);
         }
+        self.exchange(query, &self.request, REQUEST).await
+    }
+    async fn exchange(&self, mut query: Value, key: &[u8; 32], aad: &[u8]) -> Result<Value> {
         query["time"] = serde_json::json!(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -113,14 +141,8 @@ impl LocalReader {
         }
         let mut body = nonce.to_vec();
         body.extend(
-            cipher(&self.request)
-                .encrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &data,
-                        aad: REQUEST,
-                    },
-                )
+            cipher(key)
+                .encrypt(Nonce::from_slice(&nonce), Payload { msg: &data, aad })
                 .map_err(|_| FAILURE)?,
         );
         let mut response = self
@@ -173,6 +195,19 @@ impl Reader for LocalReader {
     fn fetch(&self, request: Value) -> Operation<'_, Value> {
         Box::pin(self.call(request))
     }
+    fn allows(&self, address: &Address) -> bool {
+        self.control.is_some() && self.controls.contains(address)
+    }
+    fn control(&self, command: Command) -> Operation<'_, Value> {
+        Box::pin(async move {
+            let key = self
+                .control
+                .as_ref()
+                .filter(|_| self.allows(command.address()))
+                .ok_or(Error::NotSent("control disabled"))?;
+            self.exchange(command.wire(), key, CONTROL).await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -205,5 +240,120 @@ mod tests {
         assert!(decode_reply(&body, &request, &key).is_ok());
         assert!(decode_reply(&body, &[88; 12], &key).is_err());
         assert!(decode_reply(&body[..12], &request, &key).is_err());
+    }
+
+    #[tokio::test]
+    async fn control_requires_separate_key_and_exact_allowlist() {
+        let mut cfg = serde_json::json!({"host":"10.0.0.42","port":8123,"request_key":"11".repeat(32),"reply_key":"22".repeat(32),"hub_did":"12345"});
+        let load = |c: &Value| LocalReader::new(c.to_string().as_bytes(), "12345");
+        let prop = serde_json::json!({"did":"fixture","siid":2,"piid":1});
+        let action = serde_json::json!({"did":"fixture","siid":2,"aiid":1});
+        let port: Address = serde_json::from_value(prop.clone()).unwrap();
+        assert!(!load(&cfg).unwrap().allows(&port));
+        cfg["controls"] = serde_json::json!([prop]);
+        assert!(load(&cfg).is_err());
+        cfg["control_key"] = cfg["reply_key"].clone();
+        assert!(load(&cfg).is_err());
+        cfg["control_key"] = cfg["request_key"].clone();
+        assert!(load(&cfg).is_err());
+        cfg["control_key"] = Value::String("33".repeat(32));
+        let client = load(&cfg).unwrap();
+        assert!(client.allows(&port));
+        assert!(!client.allows(&serde_json::from_value(action).unwrap()));
+        assert!(
+            client
+                .fetch(serde_json::json!({"op":"control"}))
+                .await
+                .is_err()
+        );
+        cfg["controls"] = serde_json::json!([prop, prop]);
+        assert!(load(&cfg).is_err());
+        cfg["controls"] = serde_json::json!([{"did":"fixture","siid":2,"piid":1,"aiid":1}]);
+        assert!(load(&cfg).is_err());
+        cfg["controls"] = serde_json::json!([]);
+        assert!(load(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn paired_control_loopback_uses_independent_channel_and_bound_receipt() {
+        use serde_json::json;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = json!({"host":"10.0.0.42","port":8123,"request_key":"11".repeat(32),
+            "reply_key":"22".repeat(32),"hub_did":"12345","control_key":"33".repeat(32),
+            "controls":[{"did":"fixture","siid":2,"piid":1}]});
+        let mut client = LocalReader::new(cfg.to_string().as_bytes(), "12345").unwrap();
+        client.host = format!(
+            "http://{}/api/mijia_geek_reader/v1",
+            listener.local_addr().unwrap()
+        );
+        let msg = json!({"op":"control","did":"fixture","siid":2,"piid":1,"value":false});
+        let peer = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /api/mijia_geek_reader/v1 HTTP/1.1\r\n");
+            let mut size = 0;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert!((28..=32768).contains(&size));
+            let mut bytes = vec![0; size];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let (nonce, body) = bytes.split_at(12);
+            let plain = cipher(&[0x33; 32])
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: body,
+                        aad: b"mijia-control-v1",
+                    },
+                )
+                .unwrap();
+            let mut decoded: Value = serde_json::from_slice(&plain).unwrap();
+            assert!(
+                decoded
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("time")
+                    .unwrap()
+                    .is_u64()
+            );
+            let mut packet = vec![77; 12];
+            packet.extend(
+                cipher(&[0x22; 32])
+                    .encrypt(
+                        Nonce::from_slice(&[77; 12]),
+                        Payload {
+                            msg: br#"{"status":"accepted","code":1}"#,
+                            aad: nonce,
+                        },
+                    )
+                    .unwrap(),
+            );
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                packet.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&packet).await.unwrap();
+            decoded
+        });
+        let answer = client
+            .exchange(msg.clone(), client.control.as_ref().unwrap(), CONTROL)
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({"status":"accepted","code":1}));
+        assert_eq!(peer.await.unwrap(), msg);
     }
 }

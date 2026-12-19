@@ -51,3 +51,5 @@ vision-private.json
 **/local-reader.json
 __pycache__/
 *.pyc
+**/history.sqlite3*
+**/scenes/scene-*.json

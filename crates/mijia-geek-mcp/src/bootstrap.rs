@@ -43,6 +43,7 @@ async fn shutdown() {
 pub async fn run(command: Command) -> std::io::Result<()> {
     let (gateway, options) = match command {
         Command::Files(files) => return files.run().await.map_err(std::io::Error::other),
+        Command::Client(cli) => return cli.run().await.map_err(std::io::Error::other),
         Command::Stdio(gateway) => (gateway, None),
         Command::Http(options, gateway) => (gateway, Some(options)),
         Command::Help | Command::Version => unreachable!("handled before server initialization"),

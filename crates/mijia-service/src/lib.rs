@@ -1,6 +1,7 @@
 //! Application operations with injected hub, state and time interfaces.
 
 pub mod commit;
+pub mod control;
 pub mod directory;
 pub mod drafts;
 mod errors;

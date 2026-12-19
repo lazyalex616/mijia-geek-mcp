@@ -3,6 +3,7 @@
 mod catalog;
 pub mod client;
 pub mod http;
+mod profiles;
 pub mod result;
 pub mod stdio;
 pub mod tools;
@@ -45,7 +46,7 @@ impl ServerHandler for Handler {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("mijia-geek", env!("CARGO_PKG_VERSION")))
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
-            .with_instructions("先用 mijia_status 检查连接。已连接时直接复用，优先读取结构化结果。")
+            .with_instructions("本机已装 mijia 时优先使用 mijia-automation 技能与 CLI。MCP 先用 mijia_status 检查连接，复用现有会话。")
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -55,7 +56,7 @@ impl ServerHandler for Handler {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        catalog::contract(name).ok().map(|c| c.definition.clone())
+        self.tools.iter().find(|tool| tool.name == name).cloned()
     }
 
     async fn list_tools(
@@ -71,7 +72,12 @@ impl ServerHandler for Handler {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        catalog::contract(&request.name)?;
+        if !self.tools.iter().any(|tool| tool.name == request.name) {
+            return Err(ErrorData::invalid_params(
+                "Tool unavailable in this profile",
+                None,
+            ));
+        }
         let args = Value::Object(request.arguments.unwrap_or_default());
         Ok(self.operations.invoke(&request.name, args).await.into())
     }

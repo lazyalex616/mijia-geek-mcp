@@ -189,7 +189,8 @@ impl Operations {
                 self.clock.clone(),
                 self.reader.clone(),
                 inventory.lease().hub.identity(),
-            ),
+            )
+            .with_archive(self.state.archive()),
             inventory,
             writer,
             state: self.state.clone(),
@@ -272,6 +273,9 @@ impl Operations {
                 .disconnect()
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
+            "mijia_control_capabilities" | "mijia_control" => {
+                self.device_control(name, &args).await
+            }
             "mijia_device_preferences" => self.preferences(&args).await,
             "mijia_calibrate_camera" => self.calibrate_camera(&args).await,
             "mijia_camera_ptz" | "mijia_camera_presets" => self.camera_control(&args).await,
@@ -313,6 +317,40 @@ impl Operations {
             .map(|warnings| format!("{warnings}\n{value}"))
             .or_else(|| markdown.then(|| display::markdown(name, &value)).flatten());
         result::reply(value, mutating, display.as_deref(), limit)
+    }
+
+    async fn device_control(&self, name: &str, args: &Value) -> Result<Value> {
+        use mijia_service::control;
+        let session = self.connected()?;
+        let reader = self.reader.as_deref();
+        if name == "mijia_control_capabilities" {
+            return control::capabilities(
+                &session.inventory,
+                &session.preferences().await?,
+                reader,
+                args,
+            )
+            .await;
+        }
+        let _guard = self.connections.writer().lock().await;
+        if !Arc::ptr_eq(&session, &self.connected()?) {
+            return Err(Error::Conflict("gateway session changed"));
+        }
+        let result = control::control(
+            &session.inventory,
+            &session.preferences().await?,
+            reader,
+            args,
+        )
+        .await?;
+        if args["execute"] == true {
+            for item in result["items"].as_array().into_iter().flatten() {
+                if let Some(did) = item["did"].as_str() {
+                    session.telemetry.invalidate_device(did);
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn camera_control(&self, args: &Value) -> Result<Value> {
