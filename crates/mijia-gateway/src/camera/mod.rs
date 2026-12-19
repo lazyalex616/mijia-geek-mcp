@@ -2,6 +2,7 @@
 //! Protocol interoperability based on go2rtc v1.9.14 (MIT, Alexey Khit).
 //! See licenses/go2rtc.txt. No arbitrary network destination or command input.
 use crate::cloud;
+pub mod frame;
 mod session;
 
 use mijia_service::commit::camera::MODEL;

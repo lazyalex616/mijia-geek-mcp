@@ -4243,7 +4243,7 @@
     {
       "name": "mijia_camera_ptz",
       "title": "读取云台坐标或点动一次",
-      "description": "仅限绑定的 3 Pro。position 读取相机报告的水平和俯仰坐标，数值是设备内部刻度。nudge 指定 left、right、up 或 down，默认预览，execute=true 时仅发一次短按并尝试读回坐标。sent 不保证物理到位，unknown 时勿自动重发。不会编辑常看位。",
+      "description": "仅限绑定的 3 Pro。position 读取相机报告的水平和俯仰坐标，数值是设备内部刻度。nudge 指定 left、right、up 或 down，默认预览，execute=true 时仅发一次短按并尝试读回坐标。sent 不保证物理到位，unknown 时勿自动重发。不会编辑常看位。 alignment 只读检查当前关门位视觉偏差，输出 2960×1666 标尺下的 dx、dy，正值代表画面标记向右或向下。此操作不触发校准。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4258,7 +4258,8 @@
             "type": "string",
             "enum": [
               "position",
-              "nudge"
+              "nudge",
+              "alignment"
             ]
           },
           "direction": {
@@ -4304,6 +4305,20 @@
             "required": [
               "op",
               "direction"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "alignment"
+              },
+              "direction": false,
+              "execute": {
+                "const": false
+              }
+            },
+            "required": [
+              "op"
             ]
           }
         ],
@@ -4358,6 +4373,24 @@
               "up",
               "down"
             ]
+          },
+          "dx": {
+            "type": "integer"
+          },
+          "dy": {
+            "type": "integer"
+          },
+          "threshold": {
+            "type": "integer"
+          },
+          "referenceWidth": {
+            "type": "integer"
+          },
+          "referenceHeight": {
+            "type": "integer"
+          },
+          "automatic": {
+            "type": "boolean"
           }
         },
         "required": [

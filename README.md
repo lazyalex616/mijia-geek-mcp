@@ -141,7 +141,7 @@ off set 客厅吸顶灯 2/1 = false
     </tr>
     <tr>
       <td><code>mijia_camera_ptz</code></td>
-      <td>读取云台设备坐标，或按上、下、左、右单次点动并尝试回读。</td>
+      <td>读取云台坐标，按方向点动，或用 <code>op=alignment</code> 只读检查画面偏移。可配置<a href="deploy/camera.md#归位后的视觉复核">归位后的视觉复核</a>。</td>
     </tr>
     <tr>
       <td><code>mijia_camera_presets</code></td>

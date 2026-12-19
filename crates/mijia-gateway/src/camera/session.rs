@@ -428,6 +428,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn position_then_calibration_share_one_session_and_advance_sequence() {
+        let (mut session, mut peer) = synthetic_session();
+        let position = motor_reply(br#"{"angle":50,"elevation":50,"ret":0}"#, true);
+        peer.write_all(&fragment(&position)).await.unwrap();
+        assert_eq!(session.position().await.unwrap(), (50, 50));
+        session.calibrate().await.unwrap();
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        check_operation(&sent[..51], 1, 6);
+        check_operation(&sent[51..], 2, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn query_takes_latest_valid_position_in_burst() {
         let (mut session, mut peer) = synthetic_session();
         let stale = motor_reply(br#"{"angle":1,"elevation":1}"#, false);

@@ -3,6 +3,7 @@ mod bootstrap;
 mod camera;
 mod config;
 mod files;
+mod vision;
 
 use config::Command;
 use std::process::ExitCode;

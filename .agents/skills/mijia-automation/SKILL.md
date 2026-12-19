@@ -279,3 +279,5 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 
 - 使用 `mijia_camera_ptz` 的 `position` 读坐标，`nudge` 单次点动。使用 `mijia_camera_presets` 的 `list` 读常看位，`goto` 按编号定位，`add` 仅追加。实际写入显式指定 `execute=true`。先记录激活位、坐标及取景参照物。返回设备坐标或激活编号相同也要用画面确认回位。
 - 启用规则定时校准时，核对服务端 `MIJIA_CAMERA_CALIBRATION` 的规则编号和时间，网关定时卡片写本规则数字变量 `cameraCalAt=now()`。时间戳并非校准完成证据。按实际耗时设置延迟，再读门磁并调用常看位，不要补发错过的动作。
+
+- 视觉复核模式只使用指定归位规则写的全局 `cameraHomeAt`。关门确认后写 `now()`，开门清零。不要手动改写这个时间戳来模拟事件。查询 `mijia_camera_ptz` 的 `alignment` 仅读取当前画面偏差。以标记辨识、门磁、规则状态和校准后复测共同确认，失配时不自动补发校准。

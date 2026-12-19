@@ -54,6 +54,10 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let maintain = sessions.clone();
     let auto = gateway.automatic.zip(gateway.address.clone());
     let mut camera = gateway.camera;
+    let vision = camera.as_ref().and_then(|cfg| cfg.vision.clone());
+    if let Some(watch) = &vision {
+        camera = camera.map(|cfg| cfg.with_visual_target(watch.angle, watch.elevation));
+    }
     let schedule = camera
         .as_mut()
         .and_then(|settings| settings.schedule.take());
@@ -76,6 +80,14 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let startup = move || {
         if let Some((source, address)) = auto {
             tokio::spawn(maintain.maintain(address, Arc::new(source)));
+        }
+        if let Some(watch) = vision {
+            let automatic = watch.automatic;
+            tokio::spawn(
+                worker
+                    .clone()
+                    .run_alignment(watch.graph.clone(), watch, automatic),
+            );
         }
         if let Some(entry) = schedule {
             tokio::spawn(worker.run_camera_schedule(entry.graph, entry.hour, entry.minute));

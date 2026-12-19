@@ -1,5 +1,9 @@
 # Native offline verification
 
+## 0.3.4 visual alignment
+
+The Windows suite passed 254 tests and Linux passed 255. Windows, Linux and the packaged container executable passed all four protocol combinations. The test source uses local synthetic frames and controlled timestamps. Never supply household images or live device bindings to CI. See [camera configuration](../deploy/camera.md) for the opt-in runtime.
+
 ## 0.3.3 camera positioning
 
 The native Windows run passed 237 tests and Linux passed 238. Windows, Linux and the staged Linux container executable passed both transports with both protocol versions and 38 tools. Synthetic cases cover missing and stale timestamps, disabled rules, session changes, dropped replies, preset conflicts, malformed coordinates and single-tap command handling. A synthetic clock cannot certify that a physical overnight trigger ran.
@@ -120,7 +124,7 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.3
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.4
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 

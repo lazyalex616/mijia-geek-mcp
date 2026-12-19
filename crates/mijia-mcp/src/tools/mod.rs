@@ -1,4 +1,5 @@
 //! Tool implementations shared by stdio and HTTP with injected adapters.
+pub mod alignment;
 mod display;
 mod read;
 mod schedule;

@@ -4,8 +4,10 @@ mod support;
 
 use mijia_mcp::tools::Operations;
 use mijia_service::{
+    commit::Coordinator,
     commit::camera::{CalibrationPort, Camera, MODEL, Status},
-    ports::{Connections, Operation},
+    inventory::Inventory,
+    ports::{Connections, Operation, WallClock},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,7 @@ const DID: &str = "101";
 #[derive(Default, Clone)]
 struct Probe {
     calls: Arc<Mutex<Vec<bool>>>,
+    events: Arc<Mutex<Vec<u64>>>,
     reply: Arc<Mutex<Option<Status>>>,
 }
 
@@ -36,6 +39,18 @@ impl CalibrationPort for Probe {
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status> {
         assert_eq!(did, DID);
         self.calls.lock().unwrap().push(execute);
+        self.response()
+    }
+
+    fn visual_request<'a>(&'a self, did: &'a str, event_ms: u64) -> Operation<'a, Status> {
+        assert_eq!(did, DID);
+        self.events.lock().unwrap().push(event_ms);
+        self.response()
+    }
+}
+
+impl Probe {
+    fn response(&self) -> Operation<'_, Status> {
         let reply = *self.reply.lock().unwrap();
         Box::pin(async move {
             match reply {
@@ -71,6 +86,49 @@ async fn denied(ops: &Operations, args: Value) {
     assert_eq!(reply.is_error, Some(true));
     let message = &reply.content[0].as_text().unwrap().text;
     assert!(!message.contains(DID) && !message.contains("private"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_visual_path_requires_trust_lock_and_fresh_inventory_without_manual_fallback() {
+    for trusted in [false, true] {
+        let (ops, hub, probe) = fixture(trusted);
+        login(&ops).await;
+        let inventory = Arc::new(Inventory::new(
+            hub.active().unwrap(),
+            Arc::new(WallClock),
+            hub.clone(),
+        ));
+        let writer = Coordinator::new(hub.clone(), inventory, hub.clone(), Arc::new(WallClock));
+        let camera = Camera::new(DID.into(), Box::new(probe.clone())).unwrap();
+        let event = 1234;
+        if !trusted {
+            assert!(writer.visual_calibration(&camera, event).await.is_err());
+            assert!(probe.events.lock().unwrap().is_empty());
+            continue;
+        }
+        let guard = hub.writer().lock().await;
+        assert!(writer.visual_calibration(&camera, event).await.is_err());
+        drop(guard);
+        hub.replace_devices(devices(false));
+        assert!(writer.visual_calibration(&camera, event).await.is_err());
+        hub.replace_devices(json!({"devList":{(DID):{"model":"other","online":true}}}));
+        assert!(writer.visual_calibration(&camera, event).await.is_err());
+        assert!(probe.events.lock().unwrap().is_empty());
+        hub.replace_devices(devices(true));
+        *probe.reply.lock().unwrap() = Some(Status::Sent);
+        assert_eq!(
+            writer.visual_calibration(&camera, event).await.unwrap()["status"],
+            "sent"
+        );
+        *probe.reply.lock().unwrap() = None;
+        assert_eq!(
+            writer.visual_calibration(&camera, event + 1).await.unwrap()["status"],
+            "unknown"
+        );
+        assert_eq!(*probe.events.lock().unwrap(), [event, event + 1]);
+        assert!(probe.calls.lock().unwrap().is_empty());
+        assert!(hub.writes().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -114,6 +172,7 @@ async fn dispatch_requires_exact_fresh_inventory_and_closed_schema() {
         json!({"did":DID,"execute":1}),
         json!({"did":DID,"execute":"true"}),
         json!({"did":DID,"execute":true,"op":"private"}),
+        json!({"did":DID,"execute":true,"event_ms":1234}),
         json!({"did":DID,"execute":true,"socket":"/private"}),
     ] {
         denied(&ops, invalid).await;

@@ -1,6 +1,7 @@
 //! Camera credentials are private deployment inputs. Read only on demand,
 //! never from a tool argument, and keep out of command lines and responses.
-use crate::account::read;
+use crate::{account::read, vision::Vision};
+use mijia_mcp::tools::alignment::AlignmentPort;
 use mijia_service::{
     Error, Result,
     commit::camera::{CalibrationPort, Camera, Status},
@@ -9,6 +10,27 @@ use mijia_service::{
 use mijia_state::FileState;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const VISUAL_COOLDOWN_MS: u64 = 21_600_000;
+
+#[derive(Clone, Copy)]
+struct VisualTarget {
+    angle: i32,
+    elevation: i32,
+}
+
+impl VisualTarget {
+    fn accepts(self, (angle, elevation): (i32, i32)) -> bool {
+        self.angle.abs_diff(angle) <= 6 && self.elevation.abs_diff(elevation) <= 9
+    }
+}
+
+enum Calibration {
+    Preview,
+    Standard,
+    Visual { target: VisualTarget, event_ms: u64 },
+}
 
 pub struct Schedule {
     pub graph: mijia_mcp::tools::GraphId,
@@ -43,21 +65,34 @@ fn schedule(
 }
 
 pub struct Settings {
+    pub vision: Option<Arc<Vision>>,
     pub schedule: Option<Schedule>,
     path: PathBuf,
     did: String,
+    visual_target: Option<VisualTarget>,
 }
 struct DirectCamera {
+    vision: Option<Arc<Vision>>,
     path: PathBuf,
     state: FileState,
+    visual_target: Option<VisualTarget>,
 }
 impl Settings {
+    /// A trusted, deployment-local reference for preset 1 in camera units.
+    pub fn with_visual_target(mut self, angle: i32, elevation: i32) -> Self {
+        self.visual_target = ((1..=101).contains(&angle) && (1..=101).contains(&elevation))
+            .then_some(VisualTarget { angle, elevation });
+        self
+    }
+
     pub fn bind(self, state: FileState) -> Result<Camera> {
         Camera::new(
             self.did,
             Box::new(DirectCamera {
+                vision: self.vision,
                 path: self.path,
                 state,
+                visual_target: self.visual_target,
             }),
         )
     }
@@ -68,6 +103,7 @@ pub fn configured(
 ) -> std::result::Result<Option<Settings>, &'static str> {
     let path = env("MIJIA_CAMERA_CREDENTIALS").unwrap_or_default();
     let did = env("MIJIA_CAMERA_DID").unwrap_or_default();
+    let vision = Vision::configured(&env, &did)?;
     let schedule = schedule(&env)?;
     if path.is_empty() && did.is_empty() && schedule.is_none() {
         return Ok(None);
@@ -83,9 +119,11 @@ pub fn configured(
         );
     }
     Ok(Some(Settings {
+        vision,
         schedule,
         path: PathBuf::from(path),
         did,
+        visual_target: None,
     }))
 }
 
@@ -95,6 +133,38 @@ impl DirectCamera {
         tokio::task::spawn_blocking(move || read(&path))
             .await
             .map_err(|_| Error::Storage("camera credential reader stopped"))?
+    }
+
+    async fn calibrate(&self, did: &str, trigger: Calibration) -> Result<Status> {
+        let data = self.credentials().await?;
+        let result = mijia_gateway::camera::connect(&data, did).await;
+        drop(data);
+        let mut session = result.map_err(Error::Unavailable)?;
+        let reserved = match trigger {
+            Calibration::Preview => return Ok(Status::Ready),
+            Calibration::Standard => self.state.reserve_calibration().await?,
+            Calibration::Visual { target, event_ms } => {
+                // Confirm the camera did not move to the door view while the
+                // optical observation was being evaluated. Never reconnect
+                // between this check and the single calibration dispatch.
+                let Ok(position) = session.position().await else {
+                    return Ok(Status::Rejected);
+                };
+                if !target.accepts(position) {
+                    return Ok(Status::Rejected);
+                }
+                self.state
+                    .reserve_visual_calibration(event_ms, VISUAL_COOLDOWN_MS)
+                    .await?
+            }
+        };
+        if !reserved {
+            return Ok(Status::Cooldown);
+        }
+        Ok(match session.calibrate().await {
+            Ok(()) => Status::Sent,
+            Err(_) => Status::Unknown,
+        })
     }
 }
 
@@ -108,6 +178,21 @@ impl CalibrationPort for DirectCamera {
             let op = args["op"]
                 .as_str()
                 .ok_or(Error::Invalid("camera operation"))?;
+            if op == "alignment" {
+                let watch = self
+                    .vision
+                    .as_ref()
+                    .ok_or(Error::Unavailable("visual alignment is disabled"))?;
+                let reading = watch.sample().await?;
+                return Ok(match reading {
+                    Some(m) => {
+                        json!({"status":"ok","dx":m.dx,"dy":m.dy,"automatic":watch.automatic,"referenceWidth":2960,"referenceHeight":1666,"threshold":90})
+                    }
+                    None => {
+                        json!({"status":"unknown","message":"未可靠匹配关门位标记，不能据此判断偏差。"})
+                    }
+                });
+            }
             let data = self.credentials().await?;
             if matches!(op, "list" | "goto" | "add") {
                 return mijia_gateway::cloud::presets::access(&data, did, op, args)
@@ -148,28 +233,64 @@ impl CalibrationPort for DirectCamera {
     }
 
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status> {
-        Box::pin(async move {
-            let data = self.credentials().await?;
-            let result = mijia_gateway::camera::connect(&data, did).await;
-            drop(data);
-            let session = result.map_err(Error::Unavailable)?;
-            if !execute {
-                return Ok(Status::Ready);
-            }
-            if !self.state.reserve_calibration().await? {
-                return Ok(Status::Cooldown);
-            }
-            Ok(match session.calibrate().await {
-                Ok(()) => Status::Sent,
-                Err(_) => Status::Unknown,
-            })
-        })
+        let trigger = if execute {
+            Calibration::Standard
+        } else {
+            Calibration::Preview
+        };
+        Box::pin(self.calibrate(did, trigger))
+    }
+
+    fn visual_request<'a>(&'a self, did: &'a str, event_ms: u64) -> Operation<'a, Status> {
+        let Some(target) = self.visual_target else {
+            return Box::pin(async { Ok(Status::Rejected) });
+        };
+        Box::pin(self.calibrate(did, Calibration::Visual { target, event_ms }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_position_guard_uses_both_axes_and_inclusive_limits() {
+        let settings = Settings {
+            vision: None,
+            schedule: None,
+            path: PathBuf::new(),
+            did: "101".into(),
+            visual_target: None,
+        }
+        .with_visual_target(50, 50);
+        let target = settings.visual_target.unwrap();
+        for position in [(44, 41), (56, 59), (50, 50)] {
+            assert!(target.accepts(position));
+        }
+        for position in [(43, 50), (57, 50), (50, 40), (50, 60), (i32::MIN, i32::MAX)] {
+            assert!(!target.accepts(position));
+        }
+        assert!(settings.with_visual_target(102, 50).visual_target.is_none());
+        assert_eq!(VISUAL_COOLDOWN_MS, 6 * 60 * 60 * 1000);
+    }
+
+    #[tokio::test]
+    async fn visual_write_without_reference_does_not_open_credentials_or_reserve() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let port = DirectCamera {
+            vision: None,
+            path: root.path().join("missing"),
+            visual_target: None,
+            state: FileState::new(state.clone()),
+        };
+        assert_eq!(
+            port.visual_request("101", 1).await.unwrap(),
+            Status::Rejected
+        );
+        assert!(!state.exists());
+    }
+
     #[test]
     fn strict_schedule() {
         assert!(schedule(&|_| None).unwrap().is_none());
@@ -198,7 +319,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         for did in ["0", "1", "123", "001", "x", ""] {
             let result = configured(|k| {
-                if k == "MIJIA_CAMERA_CALIBRATION" {
+                if matches!(
+                    k,
+                    "MIJIA_CAMERA_CALIBRATION"
+                        | "MIJIA_CAMERA_VISION_FILE"
+                        | "MIJIA_CAMERA_AUTO_ALIGN"
+                ) {
                     return None;
                 }
                 Some(if k == "MIJIA_CAMERA_DID" {
@@ -211,6 +337,9 @@ mod tests {
                 })
             });
             assert_eq!(result.is_ok(), matches!(did, "1" | "123"));
+            if let Ok(Some(settings)) = result {
+                assert!(settings.visual_target.is_none());
+            }
         }
     }
     #[test]

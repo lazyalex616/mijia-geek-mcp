@@ -25,6 +25,16 @@ pub trait CalibrationPort: Send + Sync {
         Box::pin(async { Err(Error::Unavailable("camera controls disabled")) })
     }
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status>;
+    /// Only the local visual worker can supply an observation timestamp.
+    /// Ports without a position guard must never fall back to a manual write.
+    fn visual_request<'a>(&'a self, _did: &'a str, _event_ms: u64) -> Operation<'a, Status> {
+        Box::pin(async { Ok(Status::Rejected) })
+    }
+}
+
+enum Trigger {
+    Standard { execute: bool },
+    Visual { event_ms: u64 },
 }
 
 pub struct Camera {
@@ -103,7 +113,7 @@ impl Coordinator {
     pub async fn camera_control(&self, camera: &Camera, did: &str, args: &Value) -> Result<Value> {
         let execute = args["execute"] == true;
         match args["op"].as_str() {
-            Some("list" | "position") if !execute => (),
+            Some("list" | "position" | "alignment") if !execute => (),
             Some("nudge" | "add" | "goto") => (),
             _ => return Err(Error::Invalid("camera operation")),
         }
@@ -123,8 +133,30 @@ impl Coordinator {
         did: &str,
         execute: bool,
     ) -> Result<Value> {
+        self.dispatch_calibration(camera, did, Trigger::Standard { execute })
+            .await
+    }
+
+    /// A local observation cannot select a different device or bypass the
+    /// verified writer lease. Never expose this as an MCP request parameter.
+    pub async fn visual_calibration(&self, camera: &Camera, event_ms: u64) -> Result<Value> {
+        self.dispatch_calibration(camera, camera.did(), Trigger::Visual { event_ms })
+            .await
+    }
+
+    async fn dispatch_calibration(
+        &self,
+        camera: &Camera,
+        did: &str,
+        trigger: Trigger,
+    ) -> Result<Value> {
+        let execute = !matches!(trigger, Trigger::Standard { execute: false });
         let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
-        let status = match timeout_at(deadline, camera.port.request(did, execute)).await {
+        let request = match trigger {
+            Trigger::Standard { execute } => camera.port.request(did, execute),
+            Trigger::Visual { event_ms } => camera.port.visual_request(did, event_ms),
+        };
+        let status = match timeout_at(deadline, request).await {
             Ok(reply) => reply?,
             Err(_) if execute => Status::Unknown,
             Err(_) => return Err(Error::Timeout("摄像机预检")),
