@@ -11,6 +11,10 @@ pub mod plan;
 pub mod ports;
 pub mod preferences;
 pub mod query;
+pub mod samples;
+pub mod selection;
+pub mod telemetry;
+pub mod trace;
 pub use errors::{Error, Result};
 
 /// Leave the async workers free for unrelated reads and RPC deadlines. The

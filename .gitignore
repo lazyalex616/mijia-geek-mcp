@@ -45,3 +45,9 @@ mijia-camera.json
 mijia-account.json
 camera-calibration.json*
 vision-private.json
+
+# Private local reader pairing and generated Python bytecode
+**/.mijia_geek_reader.json
+**/local-reader.json
+__pycache__/
+*.pyc

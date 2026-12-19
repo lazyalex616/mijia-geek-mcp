@@ -62,6 +62,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let schedule = camera
         .as_mut()
         .and_then(|settings| settings.schedule.take());
+    let watch_properties = gateway.reader.is_some();
     let operations = Operations::new(
         sessions,
         Arc::new(models),
@@ -70,6 +71,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         Arc::new(RandomIds),
         gateway.address,
     )
+    .with_reader(gateway.reader)
     .with_camera(
         camera
             .map(|settings| settings.bind(state))
@@ -79,6 +81,9 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let operations = Arc::new(operations);
     let worker = operations.clone();
     let startup = move || {
+        if watch_properties {
+            tokio::spawn(worker.clone().watch_properties());
+        }
         if let Some((source, address)) = auto {
             tokio::spawn(maintain.maintain(address, Arc::new(source)));
         }

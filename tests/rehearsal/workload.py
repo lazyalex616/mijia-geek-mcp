@@ -90,7 +90,7 @@ def run(label, command, root):
                         "clientInfo": {"name": "offline-workload", "version": "1"}})
         assert info["protocolVersion"] == "2025-06-18"
         proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        assert len(request("tools/list", {})["tools"]) == 38
+        assert len(request("tools/list", {})["tools"]) == 44
         ready_ms = (time.perf_counter_ns() - started) / 1e6
         text = "a0 onLoad -> a1\n" + "\n".join(
             f"a{i} delay 1s" + (f" -> a{i+1}" if i < 12 else "") for i in range(1, 13))

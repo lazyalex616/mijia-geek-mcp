@@ -179,6 +179,10 @@ impl Inventory {
         Ok(Arc::new(items))
     }
 
+    pub(crate) async fn cached_definition(&self, urn: &str) -> Option<Arc<Value>> {
+        self.models.lock().await.get(urn)?.get().cloned()
+    }
+
     pub async fn definition(&self, urn: &str) -> Result<Arc<Value>> {
         let slot = {
             let mut cache = self.models.lock().await;

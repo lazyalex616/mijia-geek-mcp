@@ -10,7 +10,7 @@ use mijia_service::{
     query,
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use super::{Connected, Operations, array, decode, string};
 
@@ -35,6 +35,49 @@ impl Operations {
         let active = self.connected()?;
         let inventory = &active.inventory;
         let hub = inventory.lease().hub.as_ref();
+        if matches!(
+            name,
+            "mijia_get_properties"
+                | "mijia_snapshot"
+                | "mijia_get_data_sources"
+                | "mijia_trace"
+                | "mijia_get_history"
+                | "mijia_compare_snapshot"
+        ) {
+            let prefs = active.preferences().await?;
+            let telemetry = &active.telemetry;
+            let result = match name {
+                "mijia_get_data_sources" => {
+                    if args["refresh"] == true {
+                        inventory.refresh_devices().await?;
+                    }
+                    telemetry.sources(inventory, &prefs, args).await?
+                }
+                "mijia_compare_snapshot" => telemetry.compare(args)?,
+                "mijia_get_history" => {
+                    let mut selected = args.clone();
+                    let target = string(args, "did")?.to_owned();
+                    let did = directory::resolve_many(inventory, &prefs, &[target])
+                        .await?
+                        .remove(0);
+                    selected["did"] = json!(did);
+                    telemetry.history(&selected)?
+                }
+                "mijia_trace" => {
+                    let data = telemetry.snapshot(inventory, &prefs, args, false).await?;
+                    mijia_service::trace::trace(inventory, args, self.clock.millis(), &data).await?
+                }
+                _ => {
+                    telemetry
+                        .snapshot(inventory, &prefs, args, name == "mijia_snapshot")
+                        .await?
+                }
+            };
+            if !Arc::ptr_eq(&active, &self.connected()?) {
+                return Err(Error::Replaced);
+            }
+            return Ok(result);
+        }
         if name != "mijia_health_check" && args["refresh"] == true {
             inventory.refresh_devices().await?;
         }
@@ -56,13 +99,38 @@ impl Operations {
                     .await?;
                 query::inspect(graph, args.clone(), ctx).await
             }
-            "mijia_health_check" => health::check(inventory, args, self.clock.millis()).await,
+            "mijia_health_check" => {
+                let mut report = health::check(inventory, args, self.clock.millis()).await?;
+                if args["withReadings"] == true {
+                    let mut options = args.clone();
+                    options["refresh"] = json!(false);
+                    let data = active
+                        .telemetry
+                        .snapshot(inventory, &active.preferences().await?, &options, false)
+                        .await?;
+                    report["readings"] = json!({"complete":data["complete"],"diagnostics":data["diagnostics"],"summary":data["summary"]});
+                    if data["complete"] != true {
+                        report["complete"] = json!(false);
+                    }
+                }
+                Ok(report)
+            }
             "mijia_get_rooms" => Ok(directory::rooms(inventory.devices(&[]).await?.as_ref())),
             "mijia_query_rules" => {
                 query::search_scoped(inventory, args, &active.preferences().await?).await
             }
             "mijia_get_devices" => {
-                directory::list(inventory, &active.preferences().await?, args).await
+                let prefs = active.preferences().await?;
+                let mut list = directory::list(inventory, &prefs, args).await?;
+                if args["withReadings"] == true {
+                    let mut options = args.clone();
+                    options["refresh"] = json!(false);
+                    list["readings"] = active
+                        .telemetry
+                        .snapshot(inventory, &prefs, &options, false)
+                        .await?;
+                }
+                Ok(list)
             }
             "mijia_get_device" => {
                 let prefs = active.preferences().await?;
@@ -86,11 +154,25 @@ impl Operations {
                     }
                 }
                 let services: Vec<u64> = decode(Value::Array(array(args, "siids")), "siids")?;
-                Ok(query::device_detail(
-                    details,
-                    &services,
-                    args["detail"] == "full",
-                ))
+                let mut result = query::device_detail(details, &services, args["detail"] == "full");
+                if args["withReadings"] == true {
+                    let mut options = args.clone();
+                    options["refresh"] = json!(false);
+                    options["devices"] = json!(
+                        ids.iter()
+                            .map(|id| json!({"device":id}))
+                            .collect::<Vec<_>>()
+                    );
+                    options.as_object_mut().unwrap().shift_remove("capability");
+                    if let Some(cap) = args["capability"].as_str() {
+                        options["properties"] = json!([cap]);
+                    }
+                    result["readings"] = active
+                        .telemetry
+                        .snapshot(inventory, &prefs, &options, false)
+                        .await?;
+                }
+                Ok(result)
             }
             "mijia_find_device_usage" => {
                 let prefs = active.preferences().await?;

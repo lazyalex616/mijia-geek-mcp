@@ -8,6 +8,7 @@ pub struct Gateway {
     pub address: Option<String>,
     pub connector: Option<WebSocketConnector>,
     pub camera: Option<Camera>,
+    pub reader: Option<std::sync::Arc<dyn mijia_service::telemetry::Reader>>,
     pub automatic: Option<crate::account::Automatic>,
 }
 
@@ -81,7 +82,21 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
     } else {
         None
     };
+    let reader = if let Some(path) = env("MIJIA_LOCAL_READER_FILE").filter(|p| !p.is_empty()) {
+        let did = env("MIJIA_TRUSTED_HUB_DID").ok_or("reader requires verified hub")?;
+        let file = std::path::Path::new(&path);
+        if connector.is_none() || address.is_none() || !file.is_absolute() {
+            return Err("reader requires a live pinned hub and private file");
+        }
+        let raw = crate::account::read(file).map_err(|_| "cannot read private reader settings")?;
+        let adapter = mijia_gateway::reader::LocalReader::new(&raw, &did)
+            .map_err(|_| "invalid private reader settings")?;
+        Some(std::sync::Arc::new(adapter) as std::sync::Arc<dyn mijia_service::telemetry::Reader>)
+    } else {
+        None
+    };
     let gateway = Gateway {
+        reader,
         automatic: crate::account::configured(&env, address.as_deref(), connector.is_some())?,
         address,
         connector,
@@ -112,6 +127,7 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_AUTH_TOKEN"
                 | "MIJIA_AUTO_LOGIN"
                 | "MIJIA_ACCOUNT_FILE"
+                | "MIJIA_LOCAL_READER_FILE"
                 | "MIJIA_LIVE_GATEWAY"
                 | "MIJIA_TRUSTED_HUB_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
@@ -146,6 +162,7 @@ mod tests {
                 address: None,
                 connector: None,
                 camera: None,
+                reader: None,
                 automatic: None
             }))
         ));
@@ -157,6 +174,7 @@ mod tests {
                     address: None,
                     connector: None,
                     camera: None,
+                    reader: None,
                     automatic: None
                 }
             ))
@@ -169,6 +187,7 @@ mod tests {
                     address: None,
                     connector: None,
                     camera: None,
+                    reader: None,
                     automatic: None
                 }
             ))
@@ -184,10 +203,10 @@ mod tests {
         assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| "invalid".into())).is_err());
         let bare = |key: &str| (key == "GATEWAY_URL").then(|| "127.0.0.1:4321/".into());
         assert!(
-            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None, automatic:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None})) if s=="http://127.0.0.1:4321")
         );
         assert!(
-            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None, automatic:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None})) if s=="http://127.0.0.1:4321")
         );
         for bad in [
             "http:///missing",
@@ -214,6 +233,7 @@ mod tests {
                 | "MIJIA_CAMERA_CREDENTIALS"
                 | "MIJIA_CAMERA_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
+                | "MIJIA_LOCAL_READER_FILE"
                 | "MIJIA_AUTO_LOGIN" => None,
                 other if other.starts_with("MCP_") => None,
                 _ => panic!("unexpected gateway setting"),

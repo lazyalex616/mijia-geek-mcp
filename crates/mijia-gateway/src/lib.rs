@@ -4,6 +4,7 @@ pub mod camera;
 pub mod cloud;
 pub mod miot;
 pub mod protocol;
+pub mod reader;
 mod rpc;
 pub mod session;
 pub mod transport;

@@ -16,6 +16,7 @@ use mijia_service::{
     inventory::Inventory,
     ports::{Clock, Connections, IdSource, LoginCode, Models, ReadMethod, State},
     preferences,
+    telemetry::{Reader, Telemetry},
 };
 use rmcp::model::CallToolResult;
 use serde::de::DeserializeOwned;
@@ -32,6 +33,7 @@ struct Connected {
     inventory: Arc<Inventory>,
     writer: Coordinator,
     state: Arc<dyn State>,
+    telemetry: Telemetry,
 }
 
 pub struct Operations {
@@ -42,6 +44,7 @@ pub struct Operations {
     state: Arc<dyn State>,
     drafts: Drafts,
     address: Option<String>,
+    reader: Option<Arc<dyn Reader>>,
     camera: Option<Camera>,
     camera_window: AtomicU64,
     cache: Mutex<Option<Arc<Connected>>>,
@@ -112,10 +115,44 @@ impl Operations {
             clock,
             ids,
             address,
+            reader: None,
             camera: None,
             camera_window: AtomicU64::new(0),
             drafts,
             cache: Mutex::new(None),
+        }
+    }
+
+    pub fn with_reader(mut self, reader: Option<Arc<dyn Reader>>) -> Self {
+        self.reader = reader;
+        self
+    }
+
+    /// Poll the adapter's *local event queue*, never the Xiaomi cloud. A connection
+    /// change retires pending work and snapshots along with the old inventory.
+    pub async fn watch_properties(self: Arc<Self>) {
+        let mut cursor = String::new();
+        let mut generation = None;
+        let mut delay = 1;
+        loop {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let Ok(session) = self.connected() else {
+                delay = 5;
+                continue;
+            };
+            if generation != Some(session.inventory.generation()) {
+                cursor.clear();
+                generation = Some(session.inventory.generation());
+            }
+            match session.telemetry.events(&session.inventory, &cursor).await {
+                Ok(next) => {
+                    cursor = next;
+                    delay = 2;
+                }
+                Err(_) => {
+                    delay = (delay * 2).min(60);
+                }
+            }
         }
     }
 
@@ -148,6 +185,11 @@ impl Operations {
             self.clock.clone(),
         );
         let active = Arc::new(Connected {
+            telemetry: Telemetry::new(
+                self.clock.clone(),
+                self.reader.clone(),
+                inventory.lease().hub.identity(),
+            ),
             inventory,
             writer,
             state: self.state.clone(),

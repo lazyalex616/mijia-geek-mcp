@@ -20,3 +20,5 @@
 **/mijia-account.json
 **/camera-calibration.json*
 **/vision-private.json
+**/.mijia_geek_reader.json
+**/local-reader.json

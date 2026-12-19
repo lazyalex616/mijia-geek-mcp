@@ -308,7 +308,7 @@ pub(crate) fn valid_capability(filter: &str) -> bool {
         })
 }
 
-fn capability(detail: &Value, filter: &str) -> bool {
+pub(crate) fn capability(detail: &Value, filter: &str) -> bool {
     let (mode, word) = filter.split_once(':').unwrap_or(("", filter));
     let has = |field: &str| {
         detail[field].as_array().into_iter().flatten().any(|p| {
@@ -333,7 +333,7 @@ fn capability(detail: &Value, filter: &str) -> bool {
     }
 }
 
-fn basic_filter(raw: &Value, id: &str, pref: &Value, f: &Value) -> bool {
+pub(crate) fn basic_filter(raw: &Value, id: &str, pref: &Value, f: &Value) -> bool {
     if f.get("online")
         .is_some_and(|online| raw["online"] != *online)
     {
@@ -365,7 +365,7 @@ fn basic_filter(raw: &Value, id: &str, pref: &Value, f: &Value) -> bool {
     .any(|v| v.to_lowercase().contains(&q))
 }
 
-fn category_matches(field: &Value, key: &str) -> bool {
+pub(crate) fn category_matches(field: &Value, key: &str) -> bool {
     let key = key.trim();
     let normalized = canonical(key).map_or(key, |(code, _, _)| code);
     let label = field["categoryName"].as_str().unwrap_or("");
