@@ -51,6 +51,10 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.5.2 摄像机归位保护与电视预热
+
+在保留空调与 CLI 功能的基础上，可用[签名的外网上行流量样本](deploy/camera_traffic/README.md)为摄像机自动归位增加保护。上行安静不能证明局域网中无人观看。可选预热已有的电视转码流，避免重复建立会话，代价是持续占用部分资源。具体参数见[摄像机部署说明](deploy/camera.md)。
+
 ## 0.5.1 多联机与命令发现
 
 `mijia ac` 通过 [HA 适配器](deploy/home_assistant/README.md#local-vrf) 已有的二级网关连接读取已绑定内机。每台显示电源、模式、设定温度、风速、室温与故障值。内机单独列出，极客版的原始设备清单和规则卡片保持原样。
