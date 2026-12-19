@@ -1,9 +1,8 @@
-"""Compare two local stdio servers using only a synthetic gateway and disposable state."""
+"""Exercise the native stdio server using only a synthetic gateway and disposable state."""
 import json
 import os
 from pathlib import Path
 import queue
-import shutil
 import statistics
 import subprocess
 import sys
@@ -11,7 +10,6 @@ import tempfile
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 N = 12
 PHASES = ["create", "read", "patch", "reread", "scan", "delete"]
@@ -45,10 +43,10 @@ def graph(i, size):
 def run(label, command, root):
     local = root / label
     local.mkdir(mode=0o700)
-    env = {k: os.environ[k] for k in ["SystemRoot", "WINDIR", "COMSPEC", "NODE_OPTIONS"] if k in os.environ}
+    env = {k: os.environ[k] for k in ["SystemRoot", "WINDIR", "COMSPEC"] if k in os.environ}
     env.update(TEMP=str(local), TMP=str(local), TMPDIR=str(local), HOME=str(local),
                USERPROFILE=str(local), LOCALAPPDATA=str(local), OH_MY_SAGE_STATE_DIR=str(local / "state"),
-               NODE_PATH=str(ROOT / "node_modules"), NO_PROXY="*")
+               NO_PROXY="*")
     started = time.perf_counter_ns()
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             creationflags=FLAGS, cwd=local, env=env)
@@ -137,14 +135,11 @@ def run(label, command, root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or not __debug__:
-        sys.exit("usage: python workload.py <compiled TS root> <Rust offline_workload executable> (enable assertions)")
+    if len(sys.argv) != 2 or not __debug__:
+        sys.exit("usage: python workload.py <Rust offline_workload executable> (enable assertions)")
     with tempfile.TemporaryDirectory(prefix="mijia-workload-") as tmp:
         root = Path(tmp)
         source = root / "graphs.json"
         source.write_bytes(frame([graph(i, 20 if i < 39 else 15) for i in range(1, 40)]))
-        ts = [shutil.which("node"), str(Path(__file__).with_name("ts-workload.mjs").resolve()),
-              str(Path(sys.argv[1]).resolve()), str(source)]
-        rust = [str(Path(sys.argv[2]).resolve()), str(source)]
-        for name, command in [("TS", ts), ("Rust", rust)]:
-            print(json.dumps(run(name, command, root)), flush=True)
+        rust = [str(Path(sys.argv[1]).resolve()), str(source)]
+        print(json.dumps(run("Rust", rust, root)), flush=True)

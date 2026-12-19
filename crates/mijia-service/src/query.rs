@@ -2,7 +2,7 @@ use jiff::{Timestamp, tz::Offset};
 use mijia_rules::{
     GraphId,
     model::Graph,
-    nodes::links,
+    nodes::{WireIndex, links},
     notes,
     text::{self, Context},
     validation::mentions_variable,
@@ -87,6 +87,7 @@ pub fn strings(value: &Value) -> Result<Vec<String>> {
 }
 
 fn focus_ids<'a>(nodes: &'a [Value], focus: &[String], depth: u64) -> HashSet<&'a str> {
+    let wires = WireIndex::new(nodes);
     let mut neighbors: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in nodes {
         let id = n["id"].as_str().unwrap();
@@ -95,7 +96,7 @@ fn focus_ids<'a>(nodes: &'a [Value], focus: &[String], depth: u64) -> HashSet<&'
     for n in nodes {
         let id = n["id"].as_str().unwrap();
         for (_, target) in links(n) {
-            if let Some((to, _)) = target.rsplit_once('.')
+            if let Some(to) = wires.destination(target)
                 && neighbors.contains_key(to)
             {
                 neighbors.entry(id).or_default().push(to);
@@ -136,17 +137,25 @@ pub async fn devices(inventory: &Inventory) -> Result<Value> {
     let list = inventory.devices(&[]).await?;
     let rows = list
         .iter()
-        .map(|(did, device)| {
-            let mut row = pick(device, &["name", "modelName", "online", "roomName"]);
-            row.insert("did".into(), json!(did));
-            Value::Object(row)
-        })
+        .map(|(did, device)| crate::inventory::device_header(did, device))
         .collect::<Vec<_>>();
     Ok(json!({"count":rows.len(),"devices":rows}))
 }
 
 fn summarize_property(p: &Value) -> Value {
-    let mut item = pick(p, &["siid", "piid", "desc", "dtype", "unit", "range"]);
+    let mut item = pick(
+        p,
+        &[
+            "siid",
+            "piid",
+            "desc",
+            "dtype",
+            "unit",
+            "range",
+            "typeError",
+            "propertyUrn",
+        ],
+    );
     let access = [("read", 'r'), ("write", 'w'), ("notify", 'n')]
         .into_iter()
         .filter_map(|(key, letter)| {
@@ -236,6 +245,17 @@ pub fn device_detail(mut devices: Vec<Value>, services: &[u64], full: bool) -> V
                 .filter(|v| v[key].is_number())
                 .map(|v| {
                     let mut item = pick(v, &["siid", key, "desc"]);
+                    // 摘要通常只有参数编号。没有属性定义时保留参数问题，避免被当成可用输入。
+                    let unresolved: Vec<_> = v[inputs]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p.get("typeError").is_some())
+                        .map(summarize_property)
+                        .collect();
+                    if !unresolved.is_empty() {
+                        item.insert("unresolvedInputs".into(), Value::Array(unresolved));
+                    }
                     item.insert(
                         target.into(),
                         Value::Array(

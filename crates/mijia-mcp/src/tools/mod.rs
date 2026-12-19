@@ -19,7 +19,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -58,33 +57,8 @@ fn array(value: &Value, field: &'static str) -> Vec<Value> {
 }
 
 /// Validate both sources before handing a single-use code to the connector.
-/// The URL parser alone would repair a missing HTTP authority (e.g. `http:///path`).
 pub fn gateway_url(input: &str) -> Result<String> {
-    let value = input.trim();
-    let bare = value.strip_suffix('/').unwrap_or(value);
-    let normalized = if bare.parse::<Ipv4Addr>().is_ok() || bare.parse::<SocketAddrV4>().is_ok() {
-        format!("http://{bare}")
-    } else if let Some((_, rest)) = value.split_once("://")
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && !value.contains(['\\', '\r', '\n', '\t'])
-    {
-        value.to_owned()
-    } else {
-        return Err(Error::Invalid("gateway_url"));
-    };
-    let endpoint = reqwest::Url::parse(&normalized).map_err(|_| Error::Invalid("gateway_url"))?;
-    if !matches!(endpoint.scheme(), "http" | "https")
-        || endpoint.host().is_none()
-        || endpoint.port() == Some(0)
-        || endpoint.password().is_some()
-        || !endpoint.username().is_empty()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-    {
-        return Err(Error::Invalid("gateway_url"));
-    }
-    Ok(normalized)
+    mijia_service::gateway_url::parse(input).map(|(address, _)| address)
 }
 
 async fn status(connections: &dyn Connections, verify: bool) -> Value {
@@ -299,7 +273,7 @@ impl Operations {
                 "操作结果未知，相关写入已暂停：{prior}。请只读核对原网关，不要重复提交或清理"
             ),
             Error::Partial(detail) => {
-                format!("操作部分完成：{detail}。请先核对保留的规则和变量，不要重复提交")
+                format!("操作部分完成：{detail}。先通过只读查询核对当前状态，不要重复提交")
             }
             other => format!("Error: {other} ({tool})"),
         };

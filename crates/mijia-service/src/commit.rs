@@ -189,8 +189,48 @@ impl Coordinator {
             return Err(Error::Unknown(record.description()));
         }
         if !record.terminal {
+            // 规则已删除但清理作用域中断。若原网关回读证明两个目标都已完成，
+            // 只解除对应记录，不重复删除。补偿、建图和草稿使用各自的恢复流程。
+            if let Expected::AbsentGraph(id) = &record.expected
+                && record.draft.is_none()
+                && record.acknowledged.is_empty()
+                && record.resources.contains(&Resource::Scope(id.scope()))
+                && !record
+                    .resources
+                    .iter()
+                    .any(|r| matches!(r, Resource::Creation(_)))
+            {
+                let scope = id.scope();
+                let hub = self.hub()?;
+                let remaining = if scope_list(hub).await?.contains(scope.as_str()) {
+                    query::variable_list(hub, scope.as_str()).await?
+                } else {
+                    vec![]
+                };
+                if !self.confirm(record).await {
+                    return Err(Error::Unknown(record.description()));
+                }
+                if remaining.is_empty() {
+                    return self.clear_confirmed(record).await;
+                }
+                return Err(Error::Partial(format!(
+                    "规则 {id} 已删除，{scope} 仍有 {} 个变量。可用 mijia_get_variables 查看该作用域，未重发删除请求",
+                    remaining.len()
+                )));
+            }
+            let hint = match &record.expected {
+                Expected::Graph { id, .. } => format!(
+                    "请用 mijia_get_graph 读取规则 {id} 的卡片和连线，核对启用状态。不要重复创建"
+                ),
+                Expected::Variable { scope, id, .. } | Expected::AbsentVariable(scope, id) => {
+                    format!(
+                        "请用 mijia_get_variables 核对 {scope} 下的变量 {id}，并检查引用它的卡片"
+                    )
+                }
+                _ => "请检查保留的卡片和变量".into(),
+            };
             return Err(Error::Partial(format!(
-                "{} confirmed; inspect subsequent steps before clearing",
+                "已回读确认 {}，后续步骤尚未确认。{hint}",
                 record.description()
             )));
         }

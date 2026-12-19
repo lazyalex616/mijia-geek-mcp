@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-use crate::{model::ModelError, nodes::links};
+use crate::{
+    model::ModelError,
+    nodes::{WireIndex, links},
+};
 
 pub use placement::arrange;
 
@@ -109,6 +112,7 @@ fn name(node: &Value) -> &str {
 }
 
 fn edges(nodes: &[Value]) -> Vec<Edge> {
+    let wires = WireIndex::new(nodes);
     let ids: HashMap<_, _> = nodes
         .iter()
         .enumerate()
@@ -121,7 +125,13 @@ fn edges(nodes: &[Value]) -> Vec<Edge> {
             continue;
         }
         for (port, link) in links(node) {
-            let (target, dst) = link.rsplit_once('.').unwrap_or((link, ""));
+            let Some(target) = wires.destination(link) else {
+                continue;
+            };
+            let dst = link
+                .strip_prefix(target)
+                .and_then(|suffix| suffix.strip_prefix('.'))
+                .unwrap_or_default();
             let Some(&to) = ids.get(target) else {
                 continue;
             };

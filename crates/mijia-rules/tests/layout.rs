@@ -128,6 +128,57 @@ fn mixed_patches_keep_original_indices_after_removals_and_reject_duplicate_edits
 }
 
 #[test]
+fn legacy_id_removal_matches_the_whole_target_and_rejects_ambiguity() {
+    use mijia_rules::validation::{structure, structure_for_edit};
+    let mut list = vec![
+        node("src", "onLoad"),
+        node("x", "delay"),
+        node("x.y", "delay"),
+        node("x.y.z", "delay"),
+    ];
+    list[0]["outputs"]["output"] = json!(["x.input", "x.y.input", "x.y.z.input"]);
+    assert!(
+        structure(&list)
+            .iter()
+            .any(|issue| issue.kind == "invalid_id")
+    );
+    assert!(structure_for_edit(&list, &list).is_empty());
+    assert!(patch(&list, vec![node("x.new", "delay")], &[], &[]).is_err());
+    assert!(
+        mijia_rules::diff::note(&mut list, Some("new.note"), &[json!({"set":"text"})]).is_err()
+    );
+    let result = patch(&list, vec![], &[], &["x.y".into()]).unwrap();
+    assert_eq!(
+        result[0]["outputs"]["output"],
+        json!(["x.input", "x.y.z.input"])
+    );
+    assert!(structure_for_edit(&list, &result).is_empty());
+    list[1]["inputs"]["y.z.input"] = Value::Null;
+    assert!(
+        structure_for_edit(&list, &list)
+            .iter()
+            .any(|issue| issue.kind == "ambiguous_target")
+    );
+    assert!(patch(&list, vec![], &[], &["x.y.z".into()]).is_err());
+    list[1]["inputs"] = json!({"input":null});
+    list.push(node("x.input", "delay"));
+    for remove in ["x", "x.input"] {
+        assert!(patch(&list, vec![], &[], &[remove.into()]).is_err());
+    }
+    assert!(
+        structure_for_edit(&list, &list[..4])
+            .iter()
+            .any(|issue| issue.kind == "ambiguous_target")
+    );
+    let mut bare = vec![node("src", "onLoad"), node("a.b", "delay")];
+    bare[0]["outputs"]["output"] = json!(["a.b"]);
+    assert_eq!(
+        patch(&bare, vec![], &[], &["a.b".into()]).unwrap()[0]["outputs"]["output"],
+        json!([])
+    );
+}
+
+#[test]
 fn dotted_and_bare_targets_split_at_the_last_dot() {
     let mut list = vec![
         node("a", "onLoad"),

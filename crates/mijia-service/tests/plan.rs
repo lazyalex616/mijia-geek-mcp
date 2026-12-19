@@ -18,6 +18,19 @@ fn sample() -> Graph {
     data["graphs"]["demo"].clone().try_into().unwrap()
 }
 
+fn legacy_graph(target: &str) -> Graph {
+    let mut raw = sample().into_raw();
+    raw["nodes"][0]["outputs"]["output"] = json!([format!("{target}.input")]);
+    let mut wait = mijia_rules::nodes::lookup("delay")
+        .unwrap()
+        .template(target);
+    wait["props"]["timeout"] = json!(1000);
+    wait["cfg"]["pos"] = json!({"x":1200,"y":5,"width":740,"height":180,"extra":true});
+    wait["cfg"]["simplified"] = json!(true);
+    raw["nodes"].as_array_mut().unwrap().push(wait);
+    Graph::try_from(raw).unwrap()
+}
+
 fn edit(graph: &Graph, edit: Edit) -> Intent {
     Intent::Existing {
         id: graph.id().parse().unwrap(),
@@ -296,6 +309,148 @@ fn card_moves_require_a_layout_revision_and_retain_measurements() {
             updated.nodes()[0]["cfg"]["pos"],
             json!({"x":42,"y":12,"width":710,"height":100,"user":null})
         );
+    }
+}
+
+#[test]
+fn saved_legacy_ids_round_trip_and_support_targeted_edits() {
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    for name in [
+        "a.old.1",
+        "旧 卡片",
+        "a_b",
+        "id-1",
+        "a,b|c",
+        "a\"b",
+        "#tag",
+        "a:b",
+    ] {
+        let graph = legacy_graph(name);
+        let export = mijia_rules::text::render(graph.nodes(), &ctx).unwrap();
+        let unchanged = edit(
+            &graph,
+            Edit::Text {
+                text: export.clone(),
+                layout: Default::default(),
+            },
+        );
+        let noop = plan::candidate(&unchanged, Some(graph.clone()), &ctx, 123).unwrap();
+        assert_eq!(noop.mode, Action::None, "{name}");
+        assert_eq!(noop.graph.unwrap().raw(), graph.raw());
+        let mut changed = graph.nodes()[1].clone();
+        changed["props"]["timeout"] = json!(2000);
+        for change in [
+            Edit::Patch(Box::new(Patch {
+                merge: vec![json!({"id":name,"props":{"timeout":2000}})],
+                ..Default::default()
+            })),
+            Edit::Patch(Box::new(Patch {
+                upsert: vec![changed.clone()],
+                ..Default::default()
+            })),
+            Edit::Patch(Box::new(Patch {
+                replace: format!("{} delay 2000ms", json!(name)),
+                ..Default::default()
+            })),
+            Edit::Text {
+                text: export.replace("\"timeout\":1000", "\"timeout\":2000"),
+                layout: Default::default(),
+            },
+        ] {
+            let intent = edit(&graph, change);
+            let candidate = plan::candidate(&intent, Some(graph.clone()), &ctx, 123).unwrap();
+            let result = plan::validate(candidate, &ctx, Variables::new()).unwrap();
+            assert_eq!(result.action(), Action::Save, "{name}");
+            assert_eq!(result.preview()["changed"], json!([name]));
+            assert_eq!(result.graph().unwrap().nodes()[0], graph.nodes()[0]);
+            assert_eq!(result.graph().unwrap().nodes()[1], changed);
+        }
+    }
+}
+
+#[test]
+fn legacy_id_movement_keeps_revision_checks_and_saved_dimensions() {
+    let graph = legacy_graph("a.old");
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    let mut intent = edit(
+        &graph,
+        Edit::Patch(Box::new(Patch {
+            positions: Some(json!({"a.old":{"x":2000,"y":15}})),
+            ..Default::default()
+        })),
+    );
+    assert!(matches!(
+        plan::candidate(&intent, Some(graph.clone()), &ctx, 123),
+        Err(Error::Revision(RevisionError::Layout))
+    ));
+    if let Intent::Existing { base, .. } = &mut intent {
+        base.base_layout_hash = Some(graph.revisions().unwrap().layout_hash);
+    }
+    let candidate = plan::candidate(&intent, Some(graph.clone()), &ctx, 123).unwrap();
+    let result = plan::validate(candidate, &ctx, Variables::new()).unwrap();
+    let saved = result.graph().unwrap();
+    assert_eq!(
+        saved.revisions().unwrap().hash,
+        graph.revisions().unwrap().hash
+    );
+    assert_ne!(
+        saved.revisions().unwrap().layout_hash,
+        graph.revisions().unwrap().layout_hash
+    );
+    assert_eq!(
+        saved.nodes()[1]["cfg"]["pos"],
+        json!({"x":2000,"y":15,"width":740,"height":180,"extra":true})
+    );
+}
+
+#[test]
+fn newly_introduced_ids_are_strict_even_in_raw_or_whole_graph_replacements() {
+    let ctx = Context::empty("Rdemo".parse().unwrap());
+    let graph = legacy_graph("a.old");
+    for name in ["a.old.2", "n_2", "中文", "n-2", "has space", " ", "b\n"] {
+        let incoming = mijia_rules::nodes::lookup("onLoad").unwrap().template(name);
+        let mut with_new = graph.nodes().to_vec();
+        with_new.push(incoming.clone());
+        let raw = format!("{} raw {incoming}", json!(name));
+        for change in [
+            Edit::Patch(Box::new(Patch {
+                upsert: vec![incoming.clone()],
+                ..Default::default()
+            })),
+            Edit::Patch(Box::new(Patch {
+                add: raw.clone(),
+                ..Default::default()
+            })),
+            Edit::Replace {
+                nodes: Some(with_new.clone()),
+                name: None,
+                enable: None,
+            },
+            Edit::Text {
+                text: raw,
+                layout: Default::default(),
+            },
+            Edit::Patch(Box::new(Patch {
+                note_id: Some(name.to_owned()),
+                note: vec![json!({"set":"x"})],
+                ..Default::default()
+            })),
+        ] {
+            let intent = edit(&graph, change);
+            assert!(
+                plan::candidate(&intent, Some(graph.clone()), &ctx, 123).is_err(),
+                "{name}"
+            );
+        }
+        let new_ctx = Context::empty("R1000000000001".parse().unwrap());
+        let new = Intent::Create {
+            id: "1000000000001".parse().unwrap(),
+            name: "New".into(),
+            enable: false,
+            nodes: vec![incoming],
+            variables: vec![],
+        };
+        assert!(plan::candidate(&new, None, &new_ctx, 123).is_err());
     }
 }
 

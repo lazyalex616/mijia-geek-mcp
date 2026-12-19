@@ -37,9 +37,10 @@ impl HubReader for Fake {
                 ReadMethod::GetDevList => {
                     self.lists.fetch_add(1, Ordering::Relaxed);
                     Ok(json!({"devList":{
-                        "a":{"name":"Lamp","online":false,"urn":MODEL},
+                        "a":{"name":"Lamp","online":false,"urn":MODEL,"modelName":"  ","model":"example.light.v1"},
                         "b":{"name":"Other","online":true,"urn":MODEL},
-                        "c":{"name":"Unknown model","online":true,"urn":MISSING}
+                        "c":{"name":"Unknown model","online":true,"urn":MISSING,"modelName":"Custom model"},
+                        "d":{"name":"No URN","online":null,"urn":"","model":"example.other.v1"}
                     }}))
                 }
                 ReadMethod::GetGraphList => {
@@ -130,6 +131,40 @@ async fn missing_offline_and_failed_definitions_are_distinct() {
 }
 
 #[tokio::test]
+async fn fallback_labels_never_substitute_for_a_missing_device_spec() {
+    use mijia_service::query::{device_detail, devices};
+    let fake = Arc::new(Fake::default());
+    let cache = inventory(&fake, 1);
+    let all = devices(&cache).await.unwrap();
+    let label = |id| {
+        all["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["did"] == id)
+            .unwrap()["modelName"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(label("a"), "light（型号 example.light.v1）");
+    assert_eq!(label("b"), "设备类别 light");
+    assert_eq!(label("c"), "Custom model");
+    assert_eq!(label("d"), "型号 example.other.v1");
+    assert!(fake.looked_up.lock().unwrap().is_empty());
+    let details = cache.detail(&["c".into(), "d".into()]).await.unwrap();
+    assert_eq!(*fake.looked_up.lock().unwrap(), [MISSING]);
+    for full in [true, false] {
+        let result = device_detail(details.clone(), &[], full);
+        let rows = &result["devices"];
+        assert_ne!(rows[0]["specError"], rows[1]["specError"]);
+        assert_eq!(rows[1]["found"], true);
+        assert_eq!(rows[1]["model"], "example.other.v1");
+        assert!(rows[1].get("online").is_none());
+        assert!(rows[1]["specError"].as_str().unwrap().contains("未提供"));
+    }
+}
+
+#[tokio::test]
 async fn missing_nodes_are_unreadable_and_scans_respect_expiry_and_generation() {
     let fake = Arc::new(Fake::default());
     let cache = inventory(&fake, 1);
@@ -217,6 +252,39 @@ fn writes_require_input_definitions_on_the_same_service() {
         capabilities["events"][0]["arguments"][0]["dtype"],
         "unknown"
     );
+}
+
+#[test]
+fn missing_formats_are_local_and_urn_names_are_descriptions_only() {
+    use mijia_service::{inventory::normalize, query::device_detail};
+    let urn = "urn:miot-spec-v2:property:brightness:0000000D";
+    let model = json!({"services":[
+        {"iid":2,"type":"urn:miot-spec-v2:service:light:00007802","properties":[
+            {"iid":1,"type":urn,"access":["read","write"],"value-range":[0,100,1]},
+            {"iid":2,"format":"vendor-opaque","access":["write"]},
+            {"iid":3,"description":"Power","format":"bool","access":["write"]}
+        ],"events":[{"iid":1,"arguments":[4]}]},
+        {"iid":3,"properties":[{"iid":4,"format":"uint8"}]}
+    ]});
+    let normalized = normalize(&model).unwrap();
+    let mut row = json!({"did":"lamp","urn":MODEL,"found":true});
+    row.as_object_mut().unwrap().extend(normalized);
+    let properties = &row["properties"];
+    assert_eq!(properties[0]["desc"], "light-brightness");
+    assert_eq!(properties[0]["propertyUrn"], urn);
+    assert_eq!(properties[0]["dtype"], "unknown");
+    assert_eq!(properties[1]["dtype"], "vendor-opaque");
+    assert!(properties[2].get("typeError").is_none());
+    assert_eq!(row["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(row["actions"][0]["piid"], 3);
+    let summary = device_detail(vec![row], &[2], false);
+    let brief = &summary["devices"][0];
+    assert_eq!(brief["properties"][0]["propertyUrn"], urn);
+    assert!(brief["properties"][1]["typeError"].is_string());
+    let unresolved = &brief["events"][0]["unresolvedInputs"][0];
+    assert_eq!(unresolved["siid"], 2);
+    assert_eq!(unresolved["piid"], 4);
+    assert_eq!(unresolved["dtype"], "unknown");
 }
 
 #[test]

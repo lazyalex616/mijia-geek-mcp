@@ -125,7 +125,9 @@ impl Operations {
                         .to_vec()
                 };
                 if name == "mijia_validate_graph" {
-                    Ok(validation::report(&validation::structure(&nodes)))
+                    Ok(validation::report(&validation::structure_for_edit(
+                        &nodes, &nodes,
+                    )))
                 } else {
                     active.capabilities(&nodes, args).await
                 }

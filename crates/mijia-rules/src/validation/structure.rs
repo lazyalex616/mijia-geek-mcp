@@ -3,11 +3,15 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use super::{Issue, error, id, warn};
-use crate::{nodes::links, notes, same_value};
+use crate::{
+    NodeId,
+    nodes::{WireIndex, links},
+    notes, same_value,
+};
 
 fn split(wire: &str) -> Option<(&str, &str)> {
-    let (id, port) = wire.split_once('.')?;
-    (!id.is_empty() && !port.is_empty() && !port.contains('.')).then_some((id, port))
+    let (id, port) = wire.rsplit_once('.')?;
+    (!id.is_empty() && !port.is_empty()).then_some((id, port))
 }
 
 fn reaches_condition<'a>(wire: &'a str, map: &HashMap<String, &'a Value>) -> bool {
@@ -95,6 +99,13 @@ pub fn edited_fields(before: &[Value], nodes: &[Value]) -> Vec<Issue> {
             .and_then(|id| known.get(id))
             .copied()
             .unwrap_or(&Value::Null);
+        if old.is_null() && !node["id"].as_str().is_some_and(NodeId::valid_new) {
+            issues.push(error(
+                node,
+                "invalid_id",
+                "新增节点 ID 只能包含英文字母和数字",
+            ));
+        }
         if let Some(pos) = node["cfg"].get("pos")
             && Some(pos) != old["cfg"].get("pos")
         {
@@ -185,7 +196,14 @@ pub fn edited_fields(before: &[Value], nodes: &[Value]) -> Vec<Issue> {
 }
 
 pub fn structure(nodes: &[Value]) -> Vec<Issue> {
+    structure_for_edit(&[], nodes)
+}
+
+/// 仅网关已经保存的 ID 可以沿用旧格式。新建或改名节点仍使用当前格式。
+pub fn structure_for_edit(before: &[Value], nodes: &[Value]) -> Vec<Issue> {
     let mut issues = vec![];
+    let saved = WireIndex::new(before);
+    let wires = WireIndex::new(nodes);
     let mut map = HashMap::new();
     for node in nodes {
         if map.insert(id(node), node).is_some() {
@@ -206,6 +224,15 @@ pub fn structure(nodes: &[Value]) -> Vec<Issue> {
                     ));
                     continue;
                 };
+                // 整图替换也要参考旧图，防止删除其中一个同名候选后悄悄改变目标。
+                if wires.ambiguous(target) || saved.destination(target) != Some(to) {
+                    issues.push(error(
+                        node,
+                        "ambiguous_target",
+                        format!("连线 {target} 无法唯一确定目标节点和端口"),
+                    ));
+                    continue;
+                }
                 if !map.contains_key(to) {
                     issues.push(error(node, "target_not_found", format!("节点 {to} 不存在")));
                     continue;
@@ -223,15 +250,12 @@ pub fn structure(nodes: &[Value]) -> Vec<Issue> {
     }
     for node in nodes {
         let name = node["id"].as_str().unwrap_or_default();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            let mut issue = error(
+        if !(NodeId::valid_new(name) || saved.contains(name) && name.parse::<NodeId>().is_ok()) {
+            issues.push(error(
                 node,
                 "invalid_id",
-                "节点 ID 必须是字母数字字符串，请避免使用下划线",
-            );
-            issue.warning =
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            issues.push(issue);
+                "新增节点 ID 只能包含英文字母和数字",
+            ));
         }
         let Some(kind) = node["type"].as_str().filter(|s| !s.is_empty()) else {
             issues.push(error(node, "missing_type", "缺少 type"));

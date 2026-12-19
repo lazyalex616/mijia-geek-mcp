@@ -126,16 +126,16 @@ class Rehearsal:
         # Render the checked-in Compose file without loading deploy/.env or starting its services.
         env_file = self.scratch / "empty.env"
         env_file.touch(exist_ok=False)
-        for target, tag in [("", "local"), ("native", "native")]:
+        for image, expected in [("", "mijia-geek-mcp:native"), ("test:local", "test:local")]:
             config = json.loads(self.docker(
                 "compose", "--env-file", str(env_file), "-f", "deploy/docker-compose.yml",
                 "config", "--format", "json",
-                env={"MCP_BUILD_TARGET": target, "MCP_AUTH_TOKEN": self.token,
+                env={"MCP_LOCAL_IMAGE": image, "MCP_AUTH_TOKEN": self.token,
                      "MCP_ALLOWED_HOSTS": "127.0.0.1"},
             ))
             service = config["services"]["oh-my-sage-mcp"]
-            require(service["build"]["target"] == (target or "legacy")
-                    and service["image"] == f"oh-my-sage-mcp:{tag}"
+            require(service["build"]["target"] == "native"
+                    and service["image"] == expected
                     and service["environment"]["OH_MY_SAGE_STATE_DIR"] == STATE
                     and any(v["type"] == "volume" and v["source"] == "mijia-state"
                             and v["target"] == STATE for v in service["volumes"]),

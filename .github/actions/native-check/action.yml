@@ -11,11 +11,9 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Prepare the migration-only reference client
-      uses: actions/setup-node@v7
+    - uses: actions/setup-python@v6
       with:
-        node-version: 22
-        cache: npm
+        python-version: '3.12'
     - name: Verify the native toolchain and build the offline service
       shell: bash
       env:
@@ -45,10 +43,7 @@ runs:
           x86_64-apple-darwin|aarch64-apple-darwin|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) exe=mijia-geek-mcp ;;
           *) echo "Unrecognized target: $target" >&2; exit 1 ;;
         esac
-        version=$(cargo +1.99.1 metadata --locked --no-deps --format-version 1 | node -e '
-          const ws = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-          process.stdout.write(ws.packages.find(p => p.name === "mijia-geek-mcp").version);
-        ')
+        version=$(cargo +1.99.1 metadata --locked --no-deps --format-version 1 | python -I tests/fixtures/workspace.py)
         [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
         test "$("target/release/$exe" --version | tr -d '\r')" = "$version"
         name="mijia-geek-mcp-$version-$target"
@@ -73,42 +68,12 @@ runs:
         "${sha[@]}" -c SHA256SUMS
         test "$("./$exe" --version | tr -d '\r')" = "$version"
         "./$exe" --help >/dev/null
-    - name: Check private workspace members and dependency boundaries
-      shell: bash
-      run: |
-        set -euo pipefail
-        cargo +1.99.1 metadata --locked --no-deps --format-version 1 | node --input-type=module -e '
-          import { readFileSync } from "node:fs";
-          import assert from "node:assert/strict";
-          const { packages, workspace_members: members } = JSON.parse(readFileSync(0, "utf8"));
-          const allowed = {
-            "mijia-rules": [],
-            "mijia-service": ["mijia-rules"],
-            "mijia-gateway": ["mijia-service"],
-            "mijia-state": ["mijia-rules", "mijia-service"],
-            "mijia-mcp": ["mijia-rules", "mijia-service"],
-            "mijia-geek-mcp": ["mijia-gateway", "mijia-mcp", "mijia-service", "mijia-state"],
-          };
-          assert.equal(members.length, 6);
-          assert.deepEqual(packages.map(p => p.name).sort(), Object.keys(allowed).sort());
-          for (const p of packages) {
-            assert.deepEqual(p.publish, []);
-            const deps = p.dependencies.map(d => d.name);
-            for (const dep of deps.filter(name => Object.hasOwn(allowed, name))) assert.ok(allowed[p.name].includes(dep), p.name + " -> " + dep);
-            if (p.name === "mijia-rules") assert.deepEqual(deps.sort(), ["ryu-js", "serde", "serde_json", "sha2", "thiserror"]);
-          }
-        '
-    - name: Verify both transports against the previous MCP SDK
+    - name: Exercise both transports and protocol versions on the unpacked binary
       shell: bash
       env:
         EXE: ${{ steps.stage.outputs.exe }}
         VERSION: ${{ steps.stage.outputs.version }}
-      run: |
-        set -euo pipefail
-        npm ci --ignore-scripts --no-fund --no-audit
-        node tests/fixtures/mcp/generate.mjs
-        node tests/fixtures/hub/verify-wire.mjs
-        node tests/fixtures/mcp/legacy-client.mjs "target/unpacked/$EXE" "$VERSION"
+      run: python -I tests/fixtures/mcp/package.py "target/unpacked/$EXE" "$VERSION"
     - name: Exercise Windows state isolation and mocked installer paths
       if: runner.os == 'Windows'
       shell: pwsh

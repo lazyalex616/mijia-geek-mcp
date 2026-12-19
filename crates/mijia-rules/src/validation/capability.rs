@@ -3,12 +3,28 @@ use crate::same_value;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
+fn integer_range(dtype: &str) -> Option<std::ops::Range<f64>> {
+    // 开区间上界避免 i64::MAX 转浮点后进位。
+    Some(match dtype {
+        "uint8" => 0.0..256.0,
+        "uint16" => 0.0..65_536.0,
+        "uint32" => 0.0..4_294_967_296.0,
+        "int8" => -128.0..128.0,
+        "int16" => -32_768.0..32_768.0,
+        "int32" => -2_147_483_648.0..2_147_483_648.0,
+        "int64" => i64::MIN as f64..-(i64::MIN as f64),
+        _ => return None,
+    })
+}
+
 fn integer(dtype: &str) -> bool {
-    dtype
-        .strip_prefix('u')
-        .unwrap_or(dtype)
-        .strip_prefix("int")
-        .is_some_and(|bits| bits.bytes().all(|b| b.is_ascii_digit()))
+    integer_range(dtype).is_some()
+}
+
+/// MIoT Spec 的属性 format，与设备类别 URN、规则节点 dtype 分开处理。
+/// https://iot.mi.com/v2/new/doc/introduction/knowledge/spec
+pub fn supported_format(dtype: &str) -> bool {
+    integer(dtype) || matches!(dtype, "bool" | "float" | "string" | "hex")
 }
 
 fn compatible(property: &Value, field: &Value, variable: bool) -> bool {
@@ -21,18 +37,26 @@ fn compatible(property: &Value, field: &Value, variable: bool) -> bool {
     match dtype {
         "bool" => field == "boolean",
         t if integer(t) => field == "int",
-        _ => field == dtype,
+        "hex" => !variable && matches!(field.as_str(), Some("hex" | "string")),
+        "string" | "float" => field == dtype,
+        _ => false,
     }
 }
 
-/// Unknown dtypes accept any finite number, like the reference validator.
 fn valid(value: &Value, dtype: &str) -> bool {
     match dtype {
         "bool" => value.is_boolean(),
         "string" => value.is_string(),
-        t => value
-            .as_f64()
-            .is_some_and(|n| n.is_finite() && (!integer(t) || n.fract() == 0.)),
+        "hex" => value
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "float" => value.as_f64().is_some_and(f64::is_finite),
+        "int64" if value.is_i64() => true,
+        t => integer_range(t).is_some_and(|range| {
+            value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0. && range.contains(&n))
+        }),
     }
 }
 
@@ -61,6 +85,31 @@ fn member(value: &Value, prop: &Value) -> bool {
             .iter()
             .any(|entry| same_value(&entry["value"], value))
     })
+}
+
+fn known_property(node: &Value, property: &Value, issues: &mut Vec<Issue>) -> bool {
+    let dtype = property["dtype"].as_str().unwrap_or_default();
+    if supported_format(dtype) {
+        return true;
+    }
+    let reason = property["typeError"].as_str().unwrap_or_else(|| {
+        if dtype.is_empty() || dtype == "unknown" {
+            "规格未声明数据格式"
+        } else {
+            "暂不支持此数据格式"
+        }
+    });
+    issues.push(error(
+        node,
+        "unknown_property_type",
+        format!(
+            "服务 {} 的属性 {}（{}）{reason}，无法确认取值或绑定变量",
+            node["props"]["siid"],
+            property["piid"],
+            if dtype.is_empty() { "未提供" } else { dtype }
+        ),
+    ));
+    false
 }
 
 fn check_scalar(node: &Value, property: &Value, value: &Value, issues: &mut Vec<Issue>) {
@@ -203,6 +252,9 @@ fn arguments(node: &Value, definition: &Value, event: bool, issues: &mut Vec<Iss
             ));
             continue;
         }
+        if !known_property(node, property, issues) {
+            continue;
+        }
         let reference = entry["id"].is_string() && entry["scope"].is_string();
         if event && !reference {
             issues.push(error(
@@ -287,6 +339,9 @@ fn check_device(node: &Value, device: &Value, kind: &str, issues: &mut Vec<Issue
         issues.push(error(node, "unknown_property", "找不到该属性"));
         return;
     };
+    if !known_property(node, property, issues) {
+        return;
+    }
     let access = match kind {
         "deviceInput" | "deviceInputSetVar" => "notify",
         "deviceGet" | "deviceGetSetVar" => "read",
@@ -307,6 +362,14 @@ fn check_device(node: &Value, device: &Value, kind: &str, issues: &mut Vec<Issue
         && ["id", "scope", "dtype"]
             .iter()
             .any(|key| p.get(key).is_some());
+    if property["dtype"] == "hex" && (capture || dynamic) {
+        issues.push(error(
+            node,
+            "dtype_mismatch",
+            "hex 属性需要明确的十六进制字符串，无法验证动态变量",
+        ));
+        return;
+    }
     if let Some(dtype) = p.get("dtype")
         && !compatible(property, dtype, capture || dynamic)
     {
@@ -341,19 +404,25 @@ pub fn capabilities(nodes: &[Value], devices: &Map<String, Value>) -> Vec<Issue>
     let mut unavailable = HashSet::new();
     for did in nodes.iter().filter_map(|n| n["props"]["did"].as_str()) {
         let device = devices.get(did);
-        let missing = device
-            .is_none_or(|d| d["found"] == false || d["urn"].as_str().is_none_or(str::is_empty));
-        if (missing || device.is_some_and(|d| d.get("specError").is_some()))
+        let reason = match device {
+            None => Some(("unknown_device", "网关设备列表中没有该设备")),
+            Some(d) if d["found"] == false => Some(("unknown_device", "网关设备列表中没有该设备")),
+            Some(d) if d["urn"].as_str().is_none_or(|s| s.trim().is_empty()) => {
+                Some(("spec_unavailable", "网关未提供设备规格 URN"))
+            }
+            Some(d) if d.get("specError").is_some() => Some((
+                "spec_unavailable",
+                d["specError"].as_str().unwrap_or("设备规格不可用"),
+            )),
+            _ => None,
+        };
+        if let Some((kind, reason)) = reason
             && unavailable.insert(did)
         {
             issues.push(Issue {
                 node_id: "(graph)".into(),
-                kind: if missing {
-                    "unknown_device"
-                } else {
-                    "spec_unavailable"
-                },
-                message: format!("设备 {did} 或其能力说明不可用"),
+                kind,
+                message: format!("设备 {did}：{reason}"),
                 warning: false,
             });
         }
@@ -381,4 +450,78 @@ pub fn capabilities(nodes: &[Value], devices: &Map<String, Value>) -> Vec<Issue>
         }
     }
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scalar_limits_follow_declared_widths_even_without_ranges() {
+        assert!(valid(&json!(255.0), "uint8"));
+        assert!(!valid(&json!(256), "uint8"));
+        assert!(!valid(&json!(-1), "uint32"));
+        assert!(valid(&json!(-128), "int8"));
+        assert!(!valid(&json!(-129), "int8"));
+        assert!(valid(&json!(i64::MAX), "int64"));
+        assert!(!valid(&json!(i64::MAX as u64 + 1), "int64"));
+        for dtype in ["", "unknown", "opaque", "uint127", "int0"] {
+            assert!(!supported_format(dtype));
+            assert!(!valid(&json!(1), dtype));
+        }
+    }
+
+    #[test]
+    fn unknown_types_block_only_references_that_use_them() {
+        let devices = json!({"lamp":{"urn":"model","properties":[
+            {"siid":2,"piid":1,"dtype":"opaque","access":["write","read"]},
+            {"siid":2,"piid":2,"dtype":"bool","access":["write"]}
+        ],"actions":[{"siid":2,"aiid":1,"in":[{"piid":1,"dtype":"opaque"}]}],
+        "events":[{"siid":2,"eiid":1,"arguments":[{"piid":1,"dtype":"unknown"}]}]}});
+        let check = |kind: &str, props: Value| {
+            capabilities(
+                &[json!({"id":"n","type":kind,"cfg":{"urn":"model"},"props":props})],
+                devices.as_object().unwrap(),
+            )
+        };
+        assert!(
+            check(
+                "deviceOutput",
+                json!({"did":"lamp","siid":2,"piid":2,"value":true})
+            )
+            .is_empty()
+        );
+        for (kind, props) in [
+            (
+                "deviceOutput",
+                json!({"did":"lamp","siid":2,"piid":1,"value":5}),
+            ),
+            (
+                "deviceOutput",
+                json!({"did":"lamp","siid":2,"piid":1,"scope":"global","id":"x","dtype":"opaque"}),
+            ),
+            (
+                "deviceGet",
+                json!({"did":"lamp","siid":2,"piid":1,"operator":"=","v1":5}),
+            ),
+            (
+                "deviceGetSetVar",
+                json!({"did":"lamp","siid":2,"piid":1,"scope":"global","id":"x"}),
+            ),
+            (
+                "deviceOutput",
+                json!({"did":"lamp","siid":2,"aiid":1,"ins":[{"piid":1,"value":5}]}),
+            ),
+            (
+                "deviceInputSetVar",
+                json!({"did":"lamp","siid":2,"eiid":1,"arguments":[{"piid":1,"scope":"global","id":"x","dtype":"unknown"}]}),
+            ),
+        ] {
+            let issues = check(kind, props);
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].kind, "unknown_property_type");
+            assert!(issues[0].message.contains("服务 2 的属性 1"));
+        }
+    }
 }

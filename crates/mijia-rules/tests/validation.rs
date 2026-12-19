@@ -168,7 +168,7 @@ fn unknown_alarm_types_pass_and_mixed_day_filters_fail() {
 }
 
 #[test]
-fn numeric_identity_ignores_literal_form_and_unknown_dtypes_accept_numbers() {
+fn numeric_identity_ignores_literal_form_and_hex_requires_hexadecimal_text() {
     let devices: Value = serde_json::from_str(
         r#"{"lamp":{"urn":"model","properties":[
         {"siid":2.0,"piid":1.0,"access":["read"],"dtype":"uint8","list":[{"value":5.0}]},
@@ -193,16 +193,25 @@ fn numeric_identity_ignores_literal_form_and_unknown_dtypes_accept_numbers() {
     assert!(
         check(
             "deviceOutput",
-            json!({"did":"lamp","siid":2,"piid":2,"value":3})
+            json!({"did":"lamp","siid":2,"piid":2,"value":"Ff0033"})
         )
         .is_empty()
     );
+    for value in [json!(3), json!(""), json!("0x03"), json!("GG")] {
+        assert_eq!(
+            check(
+                "deviceOutput",
+                json!({"did":"lamp","siid":2,"piid":2,"value":value})
+            ),
+            ["action_input_type"]
+        );
+    }
     assert_eq!(
         check(
             "deviceOutput",
-            json!({"did":"lamp","siid":2,"piid":2,"value":"3"})
+            json!({"did":"lamp","siid":2,"piid":2,"id":"var","scope":"global","dtype":"hex"})
         ),
-        ["action_input_type"]
+        ["dtype_mismatch"]
     );
     let dynamic = serde_json::from_str(
         r#"{"did":"lamp","siid":2,"piid":3,"id":"v","scope":"global","dtype":"number","min":0.0,"max":10,"step":1.0}"#,

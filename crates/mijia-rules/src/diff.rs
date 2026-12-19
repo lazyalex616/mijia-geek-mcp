@@ -3,8 +3,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
+    NodeId,
     model::ModelError,
-    nodes::lookup,
+    nodes::{WireIndex, lookup},
     notes,
     revision::{canonical, position_key},
 };
@@ -123,15 +124,24 @@ pub fn patch(
         }
     }
     if !remove.is_empty() {
+        let wires = WireIndex::new(before);
         for node in &mut next {
             if let Some(ports) = node.get_mut("outputs").and_then(Value::as_object_mut) {
                 for targets in ports.values_mut().filter_map(Value::as_array_mut) {
+                    let mut ambiguous = false;
                     targets.retain(|value| {
                         value.as_str().is_none_or(|wire| {
-                            let dest = wire.rsplit_once('.').map_or(wire, |(dest, _)| dest);
-                            !removed.contains(dest)
+                            if let Some(dest) = wires.destination(wire) {
+                                !removed.contains(dest)
+                            } else {
+                                ambiguous = true;
+                                true
+                            }
                         })
                     });
+                    if ambiguous {
+                        return Err(ModelError::Conflict("ambiguous wire target"));
+                    }
                 }
             }
         }
@@ -151,6 +161,7 @@ pub fn patch(
             }
             *old = node;
         } else {
+            NodeId::for_edit(key.to_owned())?;
             next.push(node);
         }
     }
@@ -210,6 +221,7 @@ pub fn note(
         index
     } else {
         let id = note_id.unwrap_or("note1");
+        NodeId::for_edit(id.to_owned())?;
         if nodes.iter().any(|node| node["id"] == id) {
             return Err(ModelError::Conflict("note ID is in use"));
         }

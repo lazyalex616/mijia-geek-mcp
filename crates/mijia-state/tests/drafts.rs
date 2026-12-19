@@ -385,6 +385,79 @@ async fn legacy_drafts_and_limits() {
 }
 
 #[tokio::test]
+async fn discarded_owner_lock_survives_until_release_across_processes() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("private");
+    let drafts = store(&root, &Arc::new(Time::default()));
+    let id = drafts
+        .begin("Synthetic".into(), true, vec![])
+        .await
+        .unwrap();
+    let file = FileState::new(root.clone());
+    let owner = file.claim(id).await.unwrap();
+    let path = root.join(format!("draft-{id}.lock"));
+    run_competitor(&root, id, "discard");
+    assert!(
+        file.read(Document::Drafts)
+            .await
+            .unwrap()
+            .get(id.to_string())
+            .is_none()
+    );
+    assert!(path.is_file());
+    drop(owner);
+    file.clone().read(Document::Drafts).await.unwrap();
+    assert!(!path.exists());
+    assert!(root.join("graph-drafts.json.lock").is_file());
+}
+
+#[tokio::test]
+async fn startup_sweeps_only_canonical_empty_orphans_after_a_valid_read() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("private");
+    let drafts = store(&root, &Arc::new(Time::default()));
+    let id = drafts
+        .begin("Synthetic".into(), true, vec![])
+        .await
+        .unwrap();
+    let active = drafts.begin("Retain".into(), true, vec![]).await.unwrap();
+    run_competitor(&root, id, "orphan");
+    let path = root.join(format!("draft-{id}.lock"));
+    assert!(path.is_file());
+    let live = root.join(format!("draft-{active}.lock"));
+    let nonempty = root.join(format!("draft-{}.lock", Uuid::new_v4()));
+    let unknown = root.join("draft-other.lock");
+    for preserve in [&live, &nonempty, &unknown] {
+        fs::copy(&path, preserve).unwrap();
+    }
+    fs::write(&nonempty, b"unknown content").unwrap();
+    #[cfg(unix)]
+    let link = root.join(format!("draft-{}.lock", Uuid::new_v4()));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&unknown, &link).unwrap();
+    let doc = root.join("graph-drafts.json");
+    let before = fs::read(&doc).unwrap();
+    fs::write(&doc, b"{").unwrap();
+    let state = FileState::new(root.clone());
+    assert!(state.read(Document::Drafts).await.is_err());
+    assert!(path.is_file());
+    fs::write(&doc, &before).unwrap();
+    state.read(Document::Drafts).await.unwrap();
+    assert!(!path.exists());
+    assert!(live.is_file() && unknown.is_file());
+    assert_eq!(fs::read(&nonempty).unwrap(), b"unknown content");
+    #[cfg(unix)]
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(&doc).unwrap(), before);
+    // 同一实例只扫描一次，重启时再处理后来出现的遗留文件。
+    fs::copy(&live, &path).unwrap();
+    state.clone().read(Document::Drafts).await.unwrap();
+    assert!(path.is_file());
+    FileState::new(root).read(Document::Drafts).await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn another_process_cannot_own_the_same_commit() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("private");
@@ -448,6 +521,23 @@ async fn competing_owner() {
     let root = Path::new(&root);
     let file = FileState::new(root.to_owned());
     match std::env::var("MIJIA_TEST_PHASE").unwrap().as_str() {
+        phase @ ("discard" | "orphan") => {
+            let owner = if phase == "orphan" {
+                Some(file.claim(id).await.unwrap())
+            } else {
+                None
+            };
+            let drafts = store(root, &Arc::new(Time::default()));
+            assert!(drafts.discard(id).await.unwrap());
+            FileState::new(root.to_owned())
+                .read(Document::Drafts)
+                .await
+                .unwrap();
+            assert!(root.join(format!("draft-{id}.lock")).is_file());
+            if let Some(owner) = owner {
+                std::mem::forget(owner);
+            }
+        }
         "busy" => {
             assert!(matches!(file.claim(id).await, Err(Error::Busy(_))));
             assert!(matches!(file.claim_writer().await, Err(Error::Busy(_))));

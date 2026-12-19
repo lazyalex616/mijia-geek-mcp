@@ -73,17 +73,24 @@ pub(super) fn markdown(name: &str, output: &Value) -> Option<String> {
                 lines.push(format!(
                     "- {label} ({}) | {} | {} | {}",
                     value(&row["did"]),
-                    row["roomName"].as_str().unwrap_or("未分组"),
-                    row["modelName"].as_str().unwrap_or("未知"),
-                    if row["online"] == true {
-                        "[在线]"
-                    } else {
-                        "[离线]"
-                    }
+                    row["roomName"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("未分组"),
+                    row["modelName"]
+                        .as_str()
+                        .unwrap_or("网关未提供型号或设备类别"),
+                    match row["online"].as_bool() {
+                        Some(true) => "[在线]",
+                        Some(false) => "[离线]",
+                        None => "[未提供在线状态]",
+                    },
                 ));
+                if let Some(reason) = row["specError"].as_str() {
+                    lines.push(format!("  - 规格说明：{reason}"));
+                }
                 for field in [
                     "urn",
-                    "specError",
                     "properties",
                     "actions",
                     "events",
@@ -106,4 +113,24 @@ pub(super) fn markdown(name: &str, output: &Value) -> Option<String> {
         }
     }
     Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown;
+    use serde_json::json;
+
+    #[test]
+    fn missing_labels_or_specs_do_not_imply_offline_or_missing_devices() {
+        let output = json!({"devices":[
+            {"did":"a","found":true,"specError":"规格库中找不到该设备 URN"},
+            {"did":"b","found":true,"modelName":"型号 example.test","online":false},
+            {"did":"c","found":false}
+        ]});
+        let text = markdown("mijia_get_device", &output).unwrap();
+        assert!(text.contains("网关未提供型号或设备类别 | [未提供在线状态]"));
+        assert!(text.contains("规格说明：规格库中找不到该设备 URN"));
+        assert!(text.contains("型号 example.test | [离线]"));
+        assert!(text.contains("c [未找到]"));
+    }
 }

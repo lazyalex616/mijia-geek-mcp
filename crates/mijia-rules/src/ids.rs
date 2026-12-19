@@ -80,8 +80,12 @@ impl GraphId {
 }
 
 impl NodeId {
+    pub(crate) fn valid_new(value: &str) -> bool {
+        alphanumeric(value)
+    }
+
     pub fn for_edit(value: String) -> Result<Self, InvalidId> {
-        if !alphanumeric(&value) {
+        if !Self::valid_new(&value) {
             return Err(InvalidId("node ID for editing"));
         }
         Ok(Self(value))

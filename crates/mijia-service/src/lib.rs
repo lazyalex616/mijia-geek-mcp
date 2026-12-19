@@ -3,6 +3,7 @@
 pub mod commit;
 pub mod drafts;
 mod errors;
+pub mod gateway_url;
 pub mod inventory;
 pub mod plan;
 pub mod ports;

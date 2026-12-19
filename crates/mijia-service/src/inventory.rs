@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream};
-use mijia_rules::GraphId;
+use mijia_rules::{GraphId, validation::supported_format};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
@@ -197,7 +197,9 @@ impl Inventory {
         let devices = self.devices(ids).await?;
         let urns: HashSet<String> = ids
             .iter()
-            .filter_map(|id| devices.get(id)?.get("urn")?.as_str().map(str::to_owned))
+            .filter_map(|id| devices.get(id)?.get("urn")?.as_str())
+            .filter(|urn| !urn.trim().is_empty())
+            .map(str::to_owned)
             .collect();
         let specs: HashMap<_, _> = stream::iter(urns)
             .map(|urn| async move {
@@ -213,10 +215,11 @@ impl Inventory {
                 let Some(device) = devices.get(id) else {
                     return json!({"did":id,"found":false});
                 };
-                let mut result = json!({"did":id,"found":true});
-                for key in ["name", "model", "modelName", "roomName", "online", "urn"] {
-                    if let Some(field) = device.get(key) {
-                        result[key] = field.clone();
+                let mut result = device_header(id, device);
+                result["found"] = json!(true);
+                for key in ["model", "urn"] {
+                    if device[key].is_string() {
+                        result[key] = device[key].clone();
                     }
                 }
                 match device["urn"].as_str().and_then(|urn| specs.get(urn)) {
@@ -224,7 +227,8 @@ impl Inventory {
                         .as_object_mut()
                         .unwrap()
                         .extend(spec.as_object().expect("normalized model").clone()),
-                    _ => result["specError"] = json!("设备规格不可用"),
+                    Some(Err(error)) => result["specError"] = json!(spec_error(error)),
+                    None => result["specError"] = json!("网关未提供设备规格 URN，无法校验属性"),
                 }
                 result
             })
@@ -324,6 +328,71 @@ impl Inventory {
     }
 }
 
+fn spec_error(error: &Error) -> &'static str {
+    match error {
+        Error::Invalid(_) => "设备规格 URN 无效或不受支持",
+        Error::Timeout(_) => "查询设备规格超时，请稍后重试",
+        Error::Protocol("MIOT model mismatch") => "返回的规格与设备 URN 不匹配",
+        Error::Protocol(_) => "设备规格不完整或格式错误，无法校验属性",
+        Error::Unavailable("MIOT definition not found") => "规格库中找不到该设备 URN",
+        _ => "暂时无法获取设备规格，请稍后重试",
+    }
+}
+
+fn label(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && *s != "未知")
+}
+
+/// URN 中的名称只供展示，不能作为属性值格式、权限或设备型号的证据。
+fn urn_name<'a>(value: &'a Value, kind: &str) -> Option<&'a str> {
+    let mut parts = value.as_str()?.split(':');
+    if parts.next()? != "urn" || parts.next()?.is_empty() || parts.next()? != kind {
+        return None;
+    }
+    let name = parts.next()?;
+    (!name.is_empty() && !parts.next()?.is_empty()).then_some(name)
+}
+
+fn model_label(device: &Value) -> Option<String> {
+    if let Some(name) = label(&device["modelName"]) {
+        return Some(name.to_owned());
+    }
+    let category = urn_name(&device["urn"], "device");
+    match (category, label(&device["model"])) {
+        (Some(kind), Some(model)) => Some(format!("{kind}（型号 {model}）")),
+        (Some(kind), None) => Some(format!("设备类别 {kind}")),
+        (None, Some(model)) => Some(format!("型号 {model}")),
+        (None, None) => None,
+    }
+}
+
+/// 列表和详情共用同一份基础信息。缺失的在线状态不能当成离线。
+pub(crate) fn device_header(id: &str, device: &Value) -> Value {
+    let mut row = json!({"did":id});
+    for key in ["name", "roomName"] {
+        if device[key].is_string() {
+            row[key] = device[key].clone();
+        }
+    }
+    if device["online"].is_boolean() {
+        row["online"] = device["online"].clone();
+    }
+    if let Some(name) = model_label(device) {
+        row["modelName"] = json!(name);
+    }
+    row
+}
+
+fn item_label(item: &Value, kind: &str, fallback: &str) -> String {
+    label(&item["description"])
+        .or_else(|| urn_name(&item["type"], kind))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{fallback} {}", item["iid"]))
+}
+
 fn array<'a>(item: &'a Value, key: &str) -> Result<&'a [Value]> {
     match item.get(key) {
         None => Ok(&[]),
@@ -350,23 +419,32 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
         if !service_ids.insert(siid) {
             return Err(Error::Protocol("duplicate service"));
         }
-        let description = |item: &Value| {
-            format!(
-                "{}-{}",
-                service["description"].as_str().unwrap_or_default(),
-                item["description"].as_str().unwrap_or_default()
-            )
-        };
+        let service_name = item_label(service, "service", "服务");
         let mut by_id = HashMap::new();
         for property in array(service, "properties")? {
             let piid = property["iid"]
                 .as_u64()
                 .ok_or(Error::Protocol("property ID"))?;
             let access = array(property, "access")?;
-            let dtype = property["format"]
-                .as_str()
-                .ok_or(Error::Protocol("property format"))?;
-            let mut p = json!({"siid":siid,"piid":piid,"desc":description(property),"dtype":dtype});
+            let desc = format!(
+                "{service_name}-{}",
+                item_label(property, "property", "属性")
+            );
+            let format = property["format"].as_str().filter(|s| !s.trim().is_empty());
+            let dtype = format.unwrap_or("unknown");
+            let mut p = json!({"siid":siid,"piid":piid,"desc":desc,"dtype":dtype});
+            // 同一设备的其他属性仍可用。仅保留未识别属性的定义，不生成可执行动作。
+            let supported = supported_format(dtype);
+            if !supported {
+                p["typeError"] = json!(if format.is_none() {
+                    "规格未声明有效的属性数据格式"
+                } else {
+                    "暂不支持该属性数据格式"
+                });
+                if property["type"].is_string() {
+                    p["propertyUrn"] = property["type"].clone();
+                }
+            }
             if let Some(range) = property.get("value-range") {
                 let Some([min, max, step]) = range.as_array().map(Vec::as_slice) else {
                     return Err(Error::Protocol("invalid property range"));
@@ -396,7 +474,7 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
                 p["list"] = json!(list);
             }
             for (permission, target) in [("notify", &mut triggers), ("write", &mut actions)] {
-                if access.iter().any(|a| a == permission) {
+                if supported && access.iter().any(|a| a == permission) {
                     let mut entry = p.clone();
                     entry["type"] = json!("prop");
                     target.push(entry);
@@ -405,7 +483,7 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
             if property["unit"].is_string() {
                 p["unit"] = property["unit"].clone();
             }
-            if access.iter().any(|a| a == "read") {
+            if supported && access.iter().any(|a| a == "read") {
                 readable.push(p.clone());
             }
             p["access"] = json!(access);
@@ -433,11 +511,15 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
                         // 输入属性缺失时无法验证参数类型和范围，不能将占位符用于写入。
                         continue 'capability;
                     } else {
-                        args.push(json!({"siid":siid,"piid":piid,"desc":format!("Property {piid}"),"dtype":"unknown","access":[]}));
+                        args.push(json!({"siid":siid,"piid":piid,"desc":format!("{service_name}-属性 {piid}"),"dtype":"unknown","access":[],"typeError":"同一服务中缺少该事件参数的属性定义"}));
                     }
                 }
-                let mut entry =
-                    json!({"siid":siid, (id_key):id,"desc":description(item),(args_key):args});
+                let name = if key == "events" {
+                    item_label(item, "event", "事件")
+                } else {
+                    item_label(item, "action", "动作")
+                };
+                let mut entry = json!({"siid":siid, (id_key):id,"desc":format!("{service_name}-{name}"),(args_key):args});
                 if key == "events" {
                     events.push(entry.clone());
                     if args.is_empty() {

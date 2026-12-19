@@ -225,6 +225,68 @@ fn legacy_node_ids_render_as_raw_lines() {
 }
 
 #[test]
+fn shorthand_edits_use_only_previously_saved_legacy_ids() {
+    use mijia_rules::text::replacement;
+    let ctx = context();
+    let before = [
+        lookup("onLoad").unwrap().template("src"),
+        lookup("delay").unwrap().template("a.b"),
+        lookup("nop").unwrap().template("旧 备注"),
+    ];
+    let text = "src onLoad -> a.b.input\n\"a.b\" delay 3s\n<<< \"旧 备注\"\n新版\n>>>";
+    let edited = replacement(text, &ctx, &before).unwrap();
+    assert_eq!(edited.nodes[0]["outputs"]["output"], json!(["a.b.input"]));
+    assert_eq!(edited.nodes[1]["id"], "a.b");
+    assert_eq!(edited.nodes[2]["id"], "旧 备注");
+    assert!(replacement(text, &ctx, &[]).is_err());
+    assert!(replacement("src onLoad -> a.b.input", &ctx, &before).is_err());
+    assert!(combined("x.y raw {\"type\":\"onLoad\"}", "", &ctx, &before).is_err());
+    let patch = combined("", "src onLoad -> a.b.input", &ctx, &before).unwrap();
+    assert_eq!(patch.nodes[0], edited.nodes[0]);
+}
+
+#[test]
+fn ambiguous_links_only_round_trip_as_raw_data() {
+    let ctx = context();
+    let mut nodes = [
+        lookup("onLoad").unwrap().template("src"),
+        lookup("delay").unwrap().template("x"),
+        lookup("delay").unwrap().template("x.input"),
+    ];
+    nodes[0]["outputs"]["output"] = json!(["x.input"]);
+    for line in ["src onLoad -> x", "src onLoad -> x.input"] {
+        assert!(
+            combined("", line, &ctx, &nodes)
+                .unwrap_err()
+                .message
+                .contains("ambiguous")
+        );
+    }
+    let text = render(&nodes, &ctx).unwrap();
+    assert!(text.starts_with("src raw "));
+    assert_eq!(parse(&text, &ctx, &[]).unwrap().nodes, nodes);
+}
+
+#[test]
+fn separators_in_an_old_target_never_export_as_two_different_targets() {
+    let ctx = context();
+    for id in ["a, b", "a|b", "a:b", "a  b"] {
+        let mut nodes = [
+            lookup("onLoad").unwrap().template("src"),
+            lookup("delay").unwrap().template(id),
+            lookup("delay").unwrap().template("a"),
+            lookup("delay").unwrap().template("b"),
+            lookup("delay").unwrap().template("a b"),
+        ];
+        nodes[0]["outputs"]["output"] = json!([format!("{id}.input")]);
+        let text = render(&nodes, &ctx).unwrap();
+        assert!(text.starts_with("src raw "), "{id}");
+        let reparsed = mijia_rules::text::replacement(&text, &ctx, &nodes).unwrap();
+        assert_eq!(reparsed.nodes, nodes);
+    }
+}
+
+#[test]
 fn malformed_variable_markers_are_literal_text() {
     let ctx = context();
     let elements = |text: &str| {

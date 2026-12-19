@@ -1175,7 +1175,8 @@
               "properties": {
                 "id": {
                   "type": "string",
-                  "pattern": "^[0-9a-zA-Z]+$"
+                  "minLength": 1,
+                  "description": "已有节点沿用原 ID，新节点只允许英文字母和数字"
                 },
                 "type": {
                   "type": "string",
@@ -1433,7 +1434,7 @@
     {
       "name": "mijia_put_graph_text",
       "title": "用紧凑文本替换规则",
-      "description": "用一份完整的紧凑文本（mijia_get_graph format=text 的格式）替换规则内容，是「规则文件」工作流的服务端：本地 .rule 文件改完后由 scripts/rules.mjs push 调用。\n\n服务端解析文本、按差异计算新增/修改/删除、创建 var 声明的变量、执行结构与能力校验、保留卡片坐标并给新卡片找空位后写入，返回改动明细、布局检查和写入后的规范文本。必须传 baseHash，网关上的规则在此期间被改过时拒绝写入。dryRun=true 只预览不写网关（不建变量），但结构、设备能力与变量校验和正式写入相同，本次 var 声明的变量视为已存在。",
+      "description": "用一份完整的紧凑文本（mijia_get_graph format=text 的格式）替换规则内容，是「规则文件」工作流的服务端：本地 .rule 文件改完后由 mijia-geek-mcp rules push 调用。\n\n服务端解析文本、按差异计算新增/修改/删除、创建 var 声明的变量、执行结构与能力校验、保留卡片坐标并给新卡片找空位后写入，返回改动明细、布局检查和写入后的规范文本。必须传 baseHash，网关上的规则在此期间被改过时拒绝写入。dryRun=true 只预览不写网关（不建变量），但结构、设备能力与变量校验和正式写入相同，本次 var 声明的变量视为已存在。",
       "inputSchema": {
         "type": "object",
         "properties": {

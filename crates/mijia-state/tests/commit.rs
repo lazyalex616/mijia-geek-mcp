@@ -983,6 +983,43 @@ async fn uncertain_delete_cleanup_is_not_a_definite_partial() {
 }
 
 #[tokio::test]
+async fn a_completed_delete_settles_after_readback_without_replaying_cleanup() {
+    let temp = tempdir().unwrap();
+    let fake = sample();
+    let manager = manager(&fake);
+    let root = temp.path().join("state");
+    let writer = service(&root, &fake, &manager);
+    {
+        let mut data = fake.data.lock().unwrap();
+        data.vars
+            .push(json!({"id":"x","scope":"Rdemo","type":"number","value":0}));
+        data.fault = Some((2, Reply::Reject));
+    }
+    let delete = edit(&fake, Edit::Delete);
+    assert!(matches!(
+        writer.execute(&delete, &ctx(), false).await,
+        Err(Error::Partial(_))
+    ));
+    let record = writer.pending().await.unwrap().pop().unwrap();
+    let restarted = service(&root, &fake, &manager);
+    let unresolved = restarted.reconcile(record.operation).await.unwrap_err();
+    assert!(
+        matches!(unresolved, Error::Partial(ref s) if s.contains("Rdemo") && s.contains("1 个变量"))
+    );
+    fake.data.lock().unwrap().vars.clear();
+    // The first overlapping request only reconciles the previous transaction.
+    assert!(matches!(
+        restarted.execute(&delete, &ctx(), false).await,
+        Err(Error::Reconciled(_))
+    ));
+    assert!(restarted.pending().await.unwrap().is_empty());
+    assert_eq!(
+        fake.data.lock().unwrap().writes,
+        [WriteMethod::DeleteGraph, WriteMethod::DeleteVariable]
+    );
+}
+
+#[tokio::test]
 async fn delete_cleanup_follows_confirmation_and_reports_partial_success() {
     let temp = tempdir().unwrap();
     let fake = sample();

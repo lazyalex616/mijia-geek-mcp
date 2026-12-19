@@ -205,7 +205,7 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    // Public toy scalars. tests/fixtures/hub/verify-wire.mjs independently
+    // Public toy scalars. the archived reference client independently
     // reproduces all five known answers using the TypeScript reference.
     #[test]
     fn public_conformance_digests() {

@@ -1,5 +1,6 @@
 //! A card's native name and port order are observable in compact syntax.
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inputs {
@@ -107,4 +108,54 @@ pub fn links(node: &Value) -> impl Iterator<Item = (&str, &str)> {
                 .filter_map(Value::as_str)
                 .map(move |target| (port.as_str(), target))
         })
+}
+
+/// 旧 ID 可包含点号。精确 ID、带端口目标和扩展端口若写成同一串字符，
+/// 不能靠前缀猜测。读取保留原串，自动删线和结构校验都要报错。
+pub struct WireIndex<'a> {
+    ids: HashSet<&'a str>,
+    dotted_ports: HashSet<String>,
+}
+
+impl<'a> WireIndex<'a> {
+    pub fn new(nodes: &'a [Value]) -> Self {
+        let mut ids = HashSet::with_capacity(nodes.len());
+        let mut dotted_ports = HashSet::new();
+        for node in nodes {
+            let Some(id) = node["id"].as_str() else {
+                continue;
+            };
+            ids.insert(id);
+            if let Some(inputs) = node["inputs"].as_object() {
+                for port in inputs.keys().filter(|port| port.contains('.')) {
+                    dotted_ports.insert(format!("{id}.{port}"));
+                }
+            }
+        }
+        Self { ids, dotted_ports }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(crate) fn ambiguous(&self, wire: &str) -> bool {
+        self.dotted_ports.contains(wire)
+            || (self.ids.contains(wire)
+                && wire
+                    .rsplit_once('.')
+                    .is_some_and(|(id, _)| self.ids.contains(id)))
+    }
+
+    /// 旧数据可能用裸 ID 表示目标。优先匹配完整的 ID，排除歧义后才拆端口。
+    pub fn destination<'w>(&self, wire: &'w str) -> Option<&'w str> {
+        if self.ambiguous(wire) {
+            return None;
+        }
+        Some(if self.ids.contains(wire) {
+            wire
+        } else {
+            wire.rsplit_once('.').map_or(wire, |(id, _)| id)
+        })
+    }
 }

@@ -332,7 +332,7 @@ pub fn candidate(
                     (after, patch.name.as_deref(), patch.enable)
                 }
                 Edit::Text { text, layout } => {
-                    let parsed = text::parse(text, ctx, &[])?;
+                    let parsed = text::replacement(text, ctx, before)?;
                     vars = declarations(parsed.variables)?;
                     options = layout.clone();
                     return_text = true;
@@ -488,12 +488,13 @@ pub fn validate(mut candidate: Candidate, ctx: &Context, mut vars: Variables) ->
         .ok_or(Error::Invalid("missing graph"))?;
     let nodes = graph.nodes();
     if candidate.changes.any() || !create.is_empty() {
-        let known_warnings = candidate
+        let before = candidate
             .original
             .as_ref()
-            .map(|g| validation::structure(g.nodes()))
+            .map(Graph::nodes)
             .unwrap_or_default();
-        let mut issues = validation::structure(nodes);
+        let known_warnings = validation::structure_for_edit(before, before);
+        let mut issues = validation::structure_for_edit(before, nodes);
         issues.extend(validation::capabilities(nodes, &ctx.devices));
         issues.extend(validation::variable_issues(nodes, &vars));
         let mut failures = vec![];

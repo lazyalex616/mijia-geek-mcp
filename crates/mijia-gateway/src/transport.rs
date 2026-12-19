@@ -1,8 +1,4 @@
-use std::{
-    net::{Ipv4Addr, SocketAddrV4},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use mijia_service::{
@@ -33,25 +29,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const BAD_URL: Error = Error::Invalid("GATEWAY_URL");
 
 pub fn endpoint(input: &str) -> Result<Url> {
-    let value = input.trim();
-    let bare = value.trim_end_matches('/');
-    let address = if bare.parse::<Ipv4Addr>().is_ok() || bare.parse::<SocketAddrV4>().is_ok() {
-        format!("http://{bare}")
-    } else {
-        let scheme = value.split_once("://").ok_or(BAD_URL)?.1;
-        if scheme.starts_with(['/', '?', '#']) {
-            return Err(BAD_URL);
-        }
-        value.to_owned()
-    };
-    let mut url = Url::parse(&address).map_err(|_| BAD_URL)?;
-    if url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-    {
-        return Err(BAD_URL);
-    }
+    let (_, mut url) = mijia_service::gateway_url::parse(input).map_err(|_| BAD_URL)?;
     let scheme = match url.scheme() {
         "http" => "ws",
         "https" => "wss",
@@ -62,7 +40,6 @@ pub fn endpoint(input: &str) -> Result<Url> {
         "{}/centrallinkws/",
         url.path().trim_end_matches('/')
     ));
-    url.set_fragment(None);
     Ok(url)
 }
 
@@ -626,14 +603,17 @@ mod tests {
             "ws://127.0.0.1:1234/centrallinkws/"
         );
         assert_eq!(
-            endpoint("https://hub.invalid/path/?x=y#section")
-                .unwrap()
-                .as_str(),
-            "wss://hub.invalid/path/centrallinkws/?x=y"
+            endpoint("https://hub.invalid/path/").unwrap().as_str(),
+            "wss://hub.invalid/path/centrallinkws/"
         );
         for bad in [
             "",
             "http:///missing",
+            "https://hub.invalid/path/?x=y",
+            "https://hub.invalid/path/#section",
+            "http://hub.invalid\\path",
+            "http://hub.\tinvalid",
+            "http://name@hub.invalid",
             "ftp://hub.invalid",
             "bad.local:123",
             "127.0.0.1:0",

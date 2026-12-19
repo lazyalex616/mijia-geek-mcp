@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use mijia_service::{
@@ -15,12 +17,76 @@ use crate::atomic;
 #[derive(Clone)]
 pub struct FileState {
     root: PathBuf,
+    cleanup: Arc<Cleanup>,
 }
 
 struct Reservation {
     _file: File,
+    draft: Option<(Uuid, Arc<Cleanup>)>,
 }
 impl Owner for Reservation {}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // 另一进程可能在提交期间丢弃草稿。析构时只登记 ID，磁盘操作留在阻塞线程。
+        if let Some((id, cleanup)) = &self.draft {
+            cleanup.defer(*id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Cleanup {
+    scan: OnceLock<()>,
+    retry: Mutex<HashSet<Uuid>>,
+}
+
+impl Cleanup {
+    fn defer(&self, id: Uuid) {
+        if let Ok(mut retry) = self.retry.lock() {
+            retry.insert(id);
+        }
+    }
+
+    // 仅在成功读取草稿文档且持有 graph-drafts.json.lock 时调用。
+    fn collect(&self, root: &Path, current: &Value) {
+        let mut ids = match self.retry.lock() {
+            Ok(mut retry) => std::mem::take(&mut *retry),
+            Err(_) => return,
+        };
+        // 启动后的第一次访问清理上次崩溃遗留的孤儿。克隆共享标记，后续只处理已知 ID。
+        self.scan.get_or_init(|| {
+            let Ok(entries) = fs::read_dir(root) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(raw) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("draft-"))
+                    .and_then(|s| s.strip_suffix(".lock"))
+                    && let Ok(id) = Uuid::parse_str(raw)
+                    && id.to_string() == raw
+                {
+                    ids.insert(id);
+                }
+            }
+        });
+        self.retire(root, current, ids);
+    }
+
+    fn retire(&self, root: &Path, current: &Value, ids: impl IntoIterator<Item = Uuid>) {
+        for id in ids {
+            if current.get(id.to_string()).is_some() {
+                continue;
+            }
+            let path = root.join(format!("draft-{id}.lock"));
+            if matches!(atomic::retire_draft_lock(&path), Err(Error::Busy(_))) {
+                self.defer(id);
+            }
+        }
+    }
+}
 
 fn blocking<T: Send + 'static>(
     op: impl FnOnce() -> Result<T> + Send + 'static,
@@ -34,11 +100,15 @@ fn blocking<T: Send + 'static>(
 
 impl FileState {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            cleanup: Arc::default(),
+        }
     }
 
     fn access(&self, document: Document, edit: Option<Update>) -> Operation<'static, Value> {
         let root = self.root.clone();
+        let cleanup = self.cleanup.clone();
         blocking(move || {
             atomic::directory(&root)?;
             let (root, filename) = match document {
@@ -50,6 +120,8 @@ impl FileState {
             let mut current = atomic::load(&path)?;
             if document == Document::Pending {
                 crate::pending::validate(&current)?;
+            } else {
+                cleanup.collect(&root, &current);
             }
             let Some(edit) = edit else {
                 return Ok(current);
@@ -82,20 +154,7 @@ impl FileState {
                 }
             }
             atomic::replace(&path, &current)?;
-            // Claims also take the store lock before opening a per-draft file.
-            // A removed record can only retire its own unused lock file.
-            for id in previous {
-                if current.get(id.to_string()).is_some() {
-                    continue;
-                }
-                let lock = root.join(format!("draft-{id}.lock"));
-                if lock.is_file()
-                    && let Ok(guard) = atomic::lock(&lock, false)
-                {
-                    drop(guard);
-                    let _ = fs::remove_file(lock);
-                }
-            }
+            cleanup.retire(&root, &current, previous);
             Ok(reply)
         })
     }
@@ -111,7 +170,10 @@ impl State for FileState {
                     Error::Busy(_) => Error::Busy("another writer owns the state directory"),
                     other => other,
                 })?;
-            Ok(Box::new(Reservation { _file: file }) as Box<dyn Owner>)
+            Ok(Box::new(Reservation {
+                _file: file,
+                draft: None,
+            }) as Box<dyn Owner>)
         })
     }
 
@@ -125,17 +187,20 @@ impl State for FileState {
 
     fn claim(&self, draft: Uuid) -> Operation<'_, Box<dyn Owner>> {
         let root = self.root.clone();
+        let cleanup = self.cleanup.clone();
         blocking(move || {
             atomic::directory(&root)?;
             let _guard = atomic::lock(&root.join("graph-drafts.json.lock"), true)?;
-            if atomic::load(&root.join("graph-drafts.json"))?
-                .get(draft.to_string())
-                .is_none()
-            {
+            let current = atomic::load(&root.join("graph-drafts.json"))?;
+            cleanup.collect(&root, &current);
+            if current.get(draft.to_string()).is_none() {
                 return Err(Error::Unavailable("draft missing or expired"));
             }
             let file = atomic::lock(&root.join(format!("draft-{draft}.lock")), false)?;
-            Ok(Box::new(Reservation { _file: file }) as Box<dyn Owner>)
+            Ok(Box::new(Reservation {
+                _file: file,
+                draft: Some((draft, cleanup)),
+            }) as Box<dyn Owner>)
         })
     }
 }

@@ -78,13 +78,11 @@ function Invoke-RestMethod { param($Uri,$TimeoutSec,$MaximumRedirection)
   $events.Add('health')
   [pscustomobject]@{ok=$fixture.Health; connected=$false}
 }
-function node { throw 'unexpected node invocation' }
 
 function Invoke-Case {
-  param([hashtable]$Options = @{}, [string]$ExpectedFailure, [switch]$Legacy)
+  param([hashtable]$Options = @{}, [string]$ExpectedFailure)
   $events.Clear()
   $params = @{ TaskName=$taskName; NativePath=$program; Port=3791 }
-  if ($Legacy) { $params.Remove('NativePath') }
   foreach ($key in $Options.Keys) { $params[$key] = $Options[$key] }
   $output = @()
   $failure = ''
@@ -109,7 +107,7 @@ try {
   $code = $code.Replace($identity, "'fixture-user'")
   $mocks = 'Get-ScheduledTask','Get-NetTCPConnection','New-ScheduledTaskAction','New-ScheduledTaskTrigger',
     'New-ScheduledTaskPrincipal','New-ScheduledTaskSettingsSet','Register-ScheduledTask','Start-ScheduledTask',
-    'Stop-ScheduledTask','Unregister-ScheduledTask','Get-CimInstance','Stop-Process','Invoke-RestMethod','Start-Sleep','node'
+    'Stop-ScheduledTask','Unregister-ScheduledTask','Get-CimInstance','Stop-Process','Invoke-RestMethod','Start-Sleep'
   foreach ($name in $mocks) {
     Assert-Fixture ((Get-Command $name).CommandType -eq 'Function') "unmocked $name"
   }
@@ -118,7 +116,7 @@ try {
     'Out-Null','Get-Date','New-TimeSpan')
   $ast = [Management.Automation.Language.Parser]::ParseInput($code, [ref]$null, [ref]$null)
   foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]}, $true)) {
-    Assert-Fixture (($cmd.GetCommandName() -in $safe) -or $cmd.Extent.Text -eq '& $node -v') "unreviewed command $($cmd.Extent.Text)"
+    Assert-Fixture (($cmd.GetCommandName() -in $safe)) "unreviewed command $($cmd.Extent.Text)"
   }
   [void][IO.Directory]::CreateDirectory((Split-Path $installer))
   [void][IO.Directory]::CreateDirectory((Split-Path $program))
@@ -173,20 +171,8 @@ try {
   Invoke-Case @{} 'synthetic replacement' | Out-Null
   Assert-Fixture ($fixture.Task -and !($events -contains 'unregister') -and !($events -contains 'scan')) 'replacement task retained'
   Write-Output 'PASS unowned file, registration failure, failed health and replacement rollback'
-  foreach ($scriptName in 'cli.js', 'index.js') {
-    $scriptPath = Join-Path $root "dist\mcp\mcp\$scriptName"
-    $legacy = '--headless "C:\Program Files\nodejs\node.exe" --env-file="{0}" "{1}" --http' -f $config, $scriptPath
-    $fixture.Task = [pscustomobject]@{
-      TaskName=$taskName; Description='oh-my-sage MCP Server (HTTP, 127.0.0.1)'
-      Actions=@([pscustomobject]@{Execute=(Join-Path $env:SystemRoot 'System32\conhost.exe'); Arguments=($legacy+' --other')})
-    }
-    Invoke-Case @{Uninstall=$true} 'different service' -Legacy | Out-Null
-    Assert-NoChange
-    $fixture.Task.Actions[0].Arguments = $legacy
-    Invoke-Case @{Uninstall=$true} -Legacy | Out-Null
-    Assert-Fixture (!$fixture.Task -and ($events -contains 'stop-111') -and !($events -contains 'stop-222') -and !($events -contains 'stop-333')) "legacy $scriptName identity"
-  }
-  Write-Output 'PASS legacy cli.js and index.js task identities'
+  Invoke-Case @{NativePath=$null} 'NativePath' | Out-Null
+  Assert-NoChange
 } finally {
   # Scratch is created exclusively by this process and never contains an executed program.
   $expectedRoot = [IO.Path]::GetFullPath($Scratch).TrimEnd('\') + '\'

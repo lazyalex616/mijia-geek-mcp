@@ -84,6 +84,19 @@ pub(super) fn lock(path: &Path, wait: bool) -> Result<File> {
     Ok(file)
 }
 
+/// 调用方持续持有草稿文档锁，其他进程无法在释放独占锁和删除文件之间取得新租约。
+pub(super) fn retire_draft_lock(path: &Path) -> Result<()> {
+    if !regular_file(path)? {
+        return Ok(());
+    }
+    let guard = lock(path, false)?;
+    if guard.metadata().is_ok_and(|meta| meta.len() == 0) {
+        drop(guard);
+        fs::remove_file(path).map_err(|_| Error::Storage("cannot retire draft lock"))?;
+    }
+    Ok(())
+}
+
 // 直接反序列化为 Value 时，重复的草稿或操作 ID 会静默覆盖前一条记录。
 // 在构造文档时检查原始键，保留记录内部的扩展字段、数值精度和顺序。
 struct Records;

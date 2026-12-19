@@ -15,10 +15,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-      target: ${MCP_BUILD_TARGET:-legacy}
-    # 默认标签跟随构建目标：未设置时仍是 oh-my-sage-mcp:local，native 为 oh-my-sage-mcp:native，互不覆盖。
+      target: native
+    # 原生镜像使用独立标签，保留原容器名和状态卷。
     # 固定容器名与已安装服务共享。单独改项目名不能避免冲突，隔离演练使用 tests/container 下的脚本。
-    image: ${MCP_LOCAL_IMAGE:-oh-my-sage-mcp:${MCP_BUILD_TARGET:-local}}
+    image: ${MCP_LOCAL_IMAGE:-mijia-geek-mcp:native}
     container_name: oh-my-sage-mcp
     restart: unless-stopped
     stop_grace_period: 20s

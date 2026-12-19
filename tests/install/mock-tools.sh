@@ -7,7 +7,6 @@ record() { printf '%s\n' "$*" >> "$MOCK_ROOT/events"; }
 uname() { printf '%s\n' "$MOCK_OS"; }
 id() { [[ "$1" == -u ]] || exit 91; echo 1234; }
 sleep() { :; }
-node() { exit 92; }
 ss() {
   echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port'
   if [[ "$MOCK_CASE" == busy ]]; then echo 'LISTEN 0 0 127.0.0.1:3791 0.0.0.0:*'; fi
@@ -59,7 +58,7 @@ mkdir() {
 }
 chmod() { [[ "$*" == "600 $MOCK_TARGET" ]] || exit 98; record 'chmod 600'; }
 rm() { [[ "$*" == "-f $MOCK_TARGET" ]] || exit 99; /usr/bin/rm -f "$MOCK_TARGET"; }
-for name in systemctl launchctl curl ss lsof id uname sleep node mkdir chmod rm; do
+for name in systemctl launchctl curl ss lsof id uname sleep mkdir chmod rm; do
   [[ "$(type -t "$name")" == function ]] || exit 100
 done
 record 'mocks ready'

@@ -11,8 +11,8 @@ cleanup() {
 }
 trap cleanup EXIT
 home="$root/home"
-mkdir -p "$root/empty" "$root/app & 50% cash" "$home" "$root/legacy app/deploy"
-cp "$here/../../deploy/install-local.sh" "$root/legacy app/deploy/"
+mkdir -p "$root/empty" "$root/app & 50% cash" "$home" "$root/installer path/deploy"
+cp "$here/../../deploy/install-local.sh" "$root/installer path/deploy/"
 native="$root/app & 50% cash/mijia-geek-mcp"
 printf '#!/bin/sh\nexit 103\n' > "$native"
 chmod +x "$native"
@@ -34,7 +34,7 @@ run_case() {
   /usr/bin/env -i PATH="$root/empty" HOME="$home" USER=fixture \
     MOCK_ROOT="$root" MOCK_OS="$platform" MOCK_CASE="$mode" MOCK_TARGET="$target" \
     BASH_ENV="$here/mock-tools.sh" MCP_AUTH_TOKEN="$token" \
-    /usr/bin/bash --noprofile --norc "$root/legacy app/deploy/install-local.sh" \
+    /usr/bin/bash --noprofile --norc "$root/installer path/deploy/install-local.sh" \
     --name test-service --port 3791 "$@" > "$output" 2>&1 || result=error
   contains "$events" 'mocks ready'
   if grep -Fq 'fixture-only' "$output"; then fail 'token leaked'; fi
@@ -117,24 +117,8 @@ for platform in Linux Darwin; do
     contains "$events" 'health'
     [[ ! -e "$target" ]] || fail 'failed fresh install left its file'
   done
-  run_case loaded error
+  run_case no-path error
   no_changes
-  contains "$output" 'already'
-  echo "PASS $platform inactive service and bad health rollback, existing job retained"
-  for script in cli.js index.js; do
-    old="$root/legacy app/dist/mcp/mcp/$script"
-    if [[ "$platform" == Darwin ]]; then
-      printf '  <key>Label</key><string>%s</string>\n  <array><string>/usr/bin/node</string><string>%s</string><string>--http</string></array>\n' "$label" "$old" > "$target"
-    else
-      printf 'Description=oh-my-sage MCP Server (HTTP, 127.0.0.1)\nExecStart="/usr/bin/node" "%s" --http\n' "$old" > "$target"
-    fi
-    cp "$target" "$root/legacy"
-    sed 's|legacy app/dist|other app/dist|' "$root/legacy" > "$target"
-    run_case foreign error --uninstall
-    no_changes
-    cp "$root/legacy" "$target"
-    run_case legacy ok --uninstall
-    [[ ! -e "$target" ]] || fail 'legacy file was not removed'
-  done
-  echo "PASS $platform legacy cli.js and index.js identities"
+  contains "$output" 'Expected absolute native executable path'
+  echo "PASS $platform inactive service and bad health rollback, native path required"
 done

@@ -6,7 +6,7 @@ use mijia_service::{
     Error, Result,
     ports::{Models, Operation},
 };
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde_json::Value;
 
 const SERVICE: &str = "https://miot-spec.org/miot-spec-v2/instance";
@@ -46,12 +46,16 @@ impl Models for Miot {
     fn definition(&self, urn: String) -> Operation<'_, Arc<Value>> {
         Box::pin(async move {
             let url = definition_url(&urn)?;
-            let mut response = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| Error::Unavailable("MIOT provider"))?;
+            let mut response = self.client.get(url).send().await.map_err(|error| {
+                if error.is_timeout() {
+                    Error::Timeout("MIOT provider")
+                } else {
+                    Error::Unavailable("MIOT provider")
+                }
+            })?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Err(Error::Unavailable("MIOT definition not found"));
+            }
             if !response.status().is_success() {
                 return Err(Error::Unavailable("MIOT definition"));
             }

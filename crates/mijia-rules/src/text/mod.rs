@@ -127,6 +127,17 @@ fn raw_id(token: &str) -> Parse<String> {
     Ok(id)
 }
 
+fn edit_id(token: &str, saved: &HashSet<&str>) -> Parse<String> {
+    if NodeId::valid_new(token) {
+        return Ok(token.to_owned());
+    }
+    let id = raw_id(token)?;
+    if !saved.contains(id.as_str()) {
+        return Err("only saved nodes may use a legacy ID");
+    }
+    Ok(id)
+}
+
 fn output_ports(node: &mut Value, body: &str) -> Parse<()> {
     let kind = node["type"].as_str().ok_or("missing node type")?.to_owned();
     let defaults = lookup(&kind).map_or(&["output"][..], |card| card.outputs);
@@ -161,7 +172,7 @@ fn output_ports(node: &mut Value, body: &str) -> Parse<()> {
     Ok(())
 }
 
-fn parse_line(fields: &[&str], ctx: &Context, line: usize) -> Parse<Line> {
+fn parse_line(fields: &[&str], ctx: &Context, line: usize, saved: &HashSet<&str>) -> Parse<Line> {
     let cut = fields
         .iter()
         .position(|t| *t == "->")
@@ -190,12 +201,12 @@ fn parse_line(fields: &[&str], ctx: &Context, line: usize) -> Parse<Line> {
             line,
         });
     }
-    checked_id(id)?;
+    let id = edit_id(id, saved)?;
     let (args, diff) = match args.split_last() {
         Some((last, rest)) if last.starts_with("+{") => (rest, Some(literal(&last[1..])?)),
         _ => (args, None),
     };
-    let mut node = decode::head(id, kind, args, ctx)?;
+    let mut node = decode::head(&id, kind, args, ctx)?;
     if cut < fields.len() {
         output_ports(&mut node, &fields[cut + 1..].join(" "))?;
     }
@@ -296,6 +307,7 @@ impl Targets {
 
 enum Neighbors<'a> {
     Existing(&'a [Value]),
+    Replace(&'a [Value]),
     Export(&'a Targets),
 }
 
@@ -304,6 +316,10 @@ fn resolve_targets(parsed: &mut [Line], neighbors: Neighbors<'_>) -> Result<(), 
     let Targets { kinds, counts } = match neighbors {
         Neighbors::Existing(nodes) => {
             built = Targets::build(parsed, nodes)?;
+            &built
+        }
+        Neighbors::Replace(_) => {
+            built = Targets::build(parsed, &[])?;
             &built
         }
         Neighbors::Export(index) => index,
@@ -321,6 +337,9 @@ fn resolve_targets(parsed: &mut [Line], neighbors: Neighbors<'_>) -> Result<(), 
                     .map_or((text, None), |(id, port)| (id, Some(port)));
                 let kind = kinds.get(id).ok_or_else(|| fail("unknown wire target"))?;
                 if let Some(port) = port {
+                    if kinds.contains_key(text) {
+                        return Err(fail("ambiguous wire target; use raw JSON to preserve it"));
+                    }
                     if port.is_empty() {
                         return Err(fail("invalid target port"));
                     }
@@ -328,7 +347,11 @@ fn resolve_targets(parsed: &mut [Line], neighbors: Neighbors<'_>) -> Result<(), 
                     let port = lookup(kind)
                         .and_then(|card| card.primary())
                         .ok_or_else(|| fail("target requires an explicit port"))?;
-                    *target = json!(format!("{id}.{port}"));
+                    let explicit = format!("{id}.{port}");
+                    if kinds.contains_key(&explicit) {
+                        return Err(fail("ambiguous wire target; use raw JSON to preserve it"));
+                    }
+                    *target = json!(explicit);
                 }
             }
         }
@@ -377,12 +400,23 @@ pub fn parse(text: &str, ctx: &Context, existing: &[Value]) -> Result<Parsed, Di
     parse_with_boundary(text, ctx, Neighbors::Existing(existing), None)
 }
 
+/// 整图替换可以引用原来的旧 ID，但不能把本次已删除的卡片当作连线目标。
+pub fn replacement(text: &str, ctx: &Context, before: &[Value]) -> Result<Parsed, Diagnostic> {
+    parse_with_boundary(text, ctx, Neighbors::Replace(before), None)
+}
+
 fn parse_with_boundary(
     text: &str,
     ctx: &Context,
     neighbors: Neighbors<'_>,
-    split: Option<(usize, HashSet<&str>)>,
+    split: Option<usize>,
 ) -> Result<Parsed, Diagnostic> {
+    let saved: HashSet<_> = match neighbors {
+        Neighbors::Existing(nodes) | Neighbors::Replace(nodes) => {
+            nodes.iter().filter_map(|n| n["id"].as_str()).collect()
+        }
+        Neighbors::Export(_) => HashSet::new(),
+    };
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = normalized.lines().enumerate();
     let mut entries = vec![];
@@ -404,7 +438,7 @@ fn parse_with_boundary(
                 }
                 _ => return Err(fail("invalid note header")),
             };
-            checked_id(id).map_err(fail)?;
+            let id = edit_id(id, &saved).map_err(fail)?;
             if diff
                 .as_ref()
                 .is_some_and(|d| d["cfg"].get("contents").is_some())
@@ -416,9 +450,9 @@ fn parse_with_boundary(
                 let (_, part) = lines
                     .next()
                     .ok_or_else(|| fail("missing note terminator"))?;
-                if split.as_ref().is_some_and(|(boundary, _)| {
-                    line <= *boundary && index + body.len() + 2 > *boundary
-                }) {
+                if split
+                    .is_some_and(|boundary| line <= boundary && index + body.len() + 2 > boundary)
+                {
                     return Err(fail("note crosses edit boundary"));
                 }
                 if part.trim() == ">>>" {
@@ -426,7 +460,7 @@ fn parse_with_boundary(
                 }
                 body.push(part);
             }
-            let mut node = lookup("nop").unwrap().template(id);
+            let mut node = lookup("nop").unwrap().template(&id);
             node["cfg"]["contents"] = notes::from_markdown(&body.join("\n")).map_err(fail)?;
             entries.push(Line {
                 node,
@@ -452,15 +486,24 @@ fn parse_with_boundary(
                 push_var(v)?;
             }
             for part in expanded {
-                entries.push(parse_line(&tokens(&part).map_err(fail)?, ctx, line).map_err(fail)?);
+                entries.push(
+                    parse_line(&tokens(&part).map_err(fail)?, ctx, line, &saved).map_err(fail)?,
+                );
             }
         } else {
-            entries.push(parse_line(&fields, ctx, line).map_err(fail)?);
+            entries.push(parse_line(&fields, ctx, line, &saved).map_err(fail)?);
         }
     }
-    if let Some((last_add, known)) = split {
+    if let Some(last_add) = split {
         for item in &entries {
-            let exists = known.contains(item.node["id"].as_str().unwrap());
+            let id = item.node["id"].as_str().unwrap();
+            let exists = saved.contains(id);
+            if !exists && !NodeId::valid_new(id) {
+                return Err(Diagnostic {
+                    line: item.line,
+                    message: "only saved nodes may use a legacy ID",
+                });
+            }
             if exists == (item.line <= last_add) {
                 return Err(Diagnostic {
                     line: item.line,
@@ -491,12 +534,11 @@ pub fn combined(
     let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
     let (add, replace) = (normalize(add), normalize(replace));
     let boundary = add.split('\n').count();
-    let existing_ids: HashSet<_> = existing.iter().filter_map(|n| n["id"].as_str()).collect();
     parse_with_boundary(
         &format!("{add}\n{replace}"),
         ctx,
         Neighbors::Existing(existing),
-        Some((boundary, existing_ids)),
+        Some(boundary),
     )
 }
 
