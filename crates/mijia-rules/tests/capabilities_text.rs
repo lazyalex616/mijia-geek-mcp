@@ -242,3 +242,26 @@ fn duration_units_convert_without_rounding_and_enum_synonyms_do_not_shadow() {
         "亮度"
     );
 }
+
+#[test]
+fn plural_units_and_presence_descriptions_use_declared_codes() {
+    let mut ctx = context();
+    let properties = ctx.devices.get_mut("00012").unwrap()["properties"]
+        .as_array_mut()
+        .unwrap();
+    properties.extend([
+        json!({"name":"no-motion-duration","siid":7,"piid":20,"access":["notify"],"dtype":"uint16","unit":"minutes","list":[{"value":44,"description":"2 Minutes"},{"value":97,"description":"5 Minutes"}]}),
+        json!({"name":"occupancy-status","siid":8,"piid":12,"access":["read"],"dtype":"uint8","list":[{"value":9,"description":"No One"},{"value":4,"description":"Has One"}]}),
+        json!({"name":"no-one-determine-time","siid":8,"piid":40,"access":["write"],"dtype":"uint16","unit":"seconds"})
+    ]);
+    let text = "a in 00012 无人移动时长 = 120秒\nb get 00012 人体存在 = 有人\nc set 00012 无人判定时间 = 3分钟\nd set 00012 电源 = 开\ne set 00012 明暗 = 35%";
+    let nodes = parse(text, &ctx, &[]).unwrap().nodes;
+    assert_eq!(nodes[0]["props"]["v1"], json!([44]));
+    assert_eq!(nodes[1]["props"]["v1"], json!([4]));
+    assert_eq!(nodes[2]["props"]["value"], 180);
+    assert_eq!(nodes[3]["props"]["value"], true);
+    assert_eq!(nodes[4]["props"]["value"], 35);
+    assert!(parse("a in 00012 无人移动时长 = 3分钟", &ctx, &[]).is_err());
+    assert!(parse("a get 00012 人体存在 = 离线", &ctx, &[]).is_err());
+    assert_eq!(capabilities(&nodes, &ctx.devices), []);
+}

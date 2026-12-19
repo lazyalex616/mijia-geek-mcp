@@ -7,15 +7,15 @@ use crate::validation::{accepts_literal, supported_format};
 // 英文候选只匹配规范短名，不能按子串把目标温度和当前温度混为一谈。
 // 开关、动作及事件按所在能力表分开查找。
 const NAMES: &[&[&str]] = &[
-    &["on", "switch", "开关", "电源开关"],
-    &["brightness", "亮度"],
-    &["color-temperature", "color-temp", "色温"],
+    &["on", "switch", "开关", "电源开关", "电源", "通电"],
+    &["brightness", "亮度", "明暗"],
+    &["color-temperature", "color-temp", "色温", "冷暖"],
     &["color", "颜色"],
     &["rgb", "RGB颜色"],
     &["color-mode", "色彩模式"],
     &["night-light", "夜灯"],
     &["mode", "模式", "工作模式"],
-    &["fan-level", "风速", "风档", "风速档位"],
+    &["fan-level", "风速", "风档", "风速档位", "档位"],
     &["speed-level", "速度档位"],
     &["motor-control", "电机控制"],
     &["target-position", "目标位置"],
@@ -33,19 +33,24 @@ const NAMES: &[&[&str]] = &[
     ],
     &["relative-humidity", "humidity", "湿度", "相对湿度"],
     &["target-humidity", "目标湿度", "设定湿度"],
-    &["volume", "音量"],
+    &["volume", "音量", "声音大小"],
     &["mute", "静音"],
     &["illumination", "illuminance", "光照度", "照度"],
-    &["battery-level", "电池电量", "剩余电量"],
+    &["battery-level", "电池电量", "剩余电量", "电量", "电池剩余"],
     &["electric-power", "功率", "实时功率"],
     &["power-consumption", "耗电量"],
     &["pm2.5-density", "pm25-density", "PM2.5", "PM2.5浓度"],
     &["co2-density", "二氧化碳浓度", "CO2浓度"],
     &["air-quality", "空气质量"],
     &["motion-state", "移动状态"],
+    &["illumination-degree", "光照等级"],
+    &["switch-status", "开关状态"],
+    &["has-someone-duration", "有人时长"],
+    &["no-one-duration", "无人时长"],
+    &["no-one-determine-time", "无人判定时间"],
     &["contact-state", "接触状态"],
     &["no-motion-duration", "无人移动时长"],
-    &["occupancy-status", "有人状态"],
+    &["occupancy-status", "有人状态", "人体存在", "有人"],
     &["charging-state", "充电状态"],
     &["status", "状态"],
     &["fault", "故障"],
@@ -90,7 +95,7 @@ fn short_name(item: &Value) -> Option<&str> {
 fn synonyms(item: &Value, name: &str) -> &'static [&'static str] {
     let key = normalized(name);
     if item["dtype"] == "bool" && matches!(key.as_str(), "on" | "switch" | "power") {
-        return &["开关", "电源开关", "on", "switch", "power"];
+        return &["开关", "电源开关", "电源", "通电", "on", "switch", "power"];
     }
     NAMES
         .iter()
@@ -202,6 +207,10 @@ pub(super) fn named<'a>(device: &'a Value, token: &str, kind: &str) -> Parse<&'a
 // 仅以设备实际枚举列表为准，不约定 0/1 或枚举位置的含义。
 const ENUM_NAMES: &[&[&str]] = &[
     &["auto", "automatic", "自动"],
+    &["no-one", "无人", "没人"],
+    &["has-one", "有人"],
+    &["weak", "弱"],
+    &["strong", "强"],
     &["manual", "手动"],
     &["cool", "cooling", "制冷"],
     &["heat", "heating", "制热"],
@@ -227,6 +236,9 @@ fn enum_value(prop: &Value, token: &str) -> Parse<Value> {
     if key.is_empty() {
         return Err("枚举名称不能为空");
     }
+    // 有些设备把时长写进枚举标签。比较换算后的标签，返回真实枚举值，而非时长本身。
+    let duration =
+        time_unit(prop).and_then(|scale| duration_in(token, scale).ok().map(|n| (scale, n)));
     let mut matches = prop["list"]
         .as_array()
         .into_iter()
@@ -234,6 +246,16 @@ fn enum_value(prop: &Value, token: &str) -> Parse<Value> {
         .filter_map(|entry| {
             let desc = normalized(entry["description"].as_str()?);
             (desc == key
+                || duration.as_ref().is_some_and(|(scale, n)| {
+                    duration_in(
+                        &entry["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase(),
+                        *scale,
+                    )
+                    .is_ok_and(|other| crate::same_value(&other, n))
+                })
                 || ENUM_NAMES
                     .iter()
                     .any(|g| g.contains(&key.as_str()) && g.contains(&desc.as_str())))
@@ -247,7 +269,20 @@ fn enum_value(prop: &Value, token: &str) -> Parse<Value> {
     Ok(found.clone())
 }
 
+fn time_unit(prop: &Value) -> Option<u64> {
+    match normalized(prop["unit"].as_str()?).as_str() {
+        "second" | "seconds" | "s" => Some(1_000),
+        "minute" | "minutes" | "min" => Some(60_000),
+        "millisecond" | "milliseconds" | "ms" => Some(1),
+        "hour" | "hours" | "h" => Some(3_600_000),
+        _ => None,
+    }
+}
+
 fn with_unit(prop: &Value, text: &str) -> Parse<Value> {
+    if let Some(scale) = time_unit(prop) {
+        return duration_in(text, scale);
+    }
     let unit = prop["unit"]
         .as_str()
         .ok_or("设备未声明单位，不能自动换算")?;
@@ -259,10 +294,6 @@ fn with_unit(prop: &Value, text: &str) -> Parse<Value> {
         "kelvin" | "k" => &["K", "开尔文"],
         "watt" | "w" => &["W", "瓦"],
         "lux" | "lx" => &["lx", "勒克斯"],
-        "second" | "s" => return duration_in(text, 1_000),
-        "minute" | "min" => return duration_in(text, 60_000),
-        "millisecond" | "ms" => return duration_in(text, 1),
-        "hour" | "h" => return duration_in(text, 3_600_000),
         _ => return Err("不支持该数值单位"),
     };
     let number = suffixes
@@ -282,7 +313,15 @@ fn with_unit(prop: &Value, text: &str) -> Parse<Value> {
 // 不使用计时卡片的毫秒四舍五入逻辑。换算结果仍须符合目标属性的类型和步长。
 fn duration_in(text: &str, target: u64) -> Parse<Value> {
     let (number, scale) = [
-        ("ms", 1_u64),
+        ("milliseconds", 1_u64),
+        ("millisecond", 1),
+        ("seconds", 1_000),
+        ("second", 1_000),
+        ("minutes", 60_000),
+        ("minute", 60_000),
+        ("hours", 3_600_000),
+        ("hour", 3_600_000),
+        ("ms", 1),
         ("毫秒", 1),
         ("s", 1_000),
         ("秒", 1_000),
