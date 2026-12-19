@@ -28,6 +28,12 @@ dist/
 # OS
 Thumbs.db
 
+# Private state files
+**/device-preferences.json*
+**/graph-drafts.json*
+**/pending-writes.json*
+!tests/fixtures/hub/pending.json
+
 # Local rule files exported by the native CLI (contain device IDs)
 /rules/
 *.rule

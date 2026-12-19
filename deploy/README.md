@@ -155,3 +155,36 @@ The native `rules` client connects to the MCP HTTP endpoint named by `OH_MY_SAGE
 ### Release tags
 
 The fork's `main` branch retains the previous tag-triggered publication workflow. The migration branch's committed `release.yml` only builds and tests. On this fork, a dedicated commit with the prefix `[native-check] ` on `refactor/remove-web` requests the five-platform rehearsal while the workflow is absent from the default branch's dispatch list. Ordinary pushes do not start its runners. Do not push or mirror `v*` tags.
+
+## 设备检索与偏好
+
+### 设备与房间
+
+- `mijia_get_rooms` 只读取网关设备清单。未报告房间的设备归入“未分组”。同名房间按名称汇总。在线、离线、未报告三项之和等于房间总数。
+- `mijia_get_devices` 支持 `room`、`category`、`query`、`online`、`capability`、`group`、`refresh` 和 `includeCapabilities`。多个条件取交集。`query` 对设备 ID、名称、别名、房间和型号做子串匹配。`room` 选定房间。`online=false` 不包含状态未上报的设备。`refresh=true` 绕过 30 秒清单缓存。
+- `category` 可传“照明”“环境”“安防”“空气调节”“清洁”“影音”“遮阳”“基础设施”“其他”等大类、中文子类或英文短名。`categorySource` 说明来自个人配置、标准类别、产品型号、能力推断还是尚未识别。仅对有依据的类型细分。设备分类不会赋予写权限。
+- `capability` 可以写属性名，或在前面加 `read:`、`write:`、`notify:`、`action:`、`event:` 以限定能力。`includeCapabilities=true` 附加标签。能力筛选和详情可能读取公开型号定义，只有型号 URN 用于规格请求。返回结果中的 `unresolved` 表示无法完成匹配的设备。`missingDids` 指静态组或收藏中已失效的成员。
+- `mijia_get_device` 的 `dids` 数组接受 ID、唯一名称、别名及 `房间/名称`。`capability` 按名称或编号缩小结果，`siids` 限制服务。已知设备但缺规格、找不到设备、离线分别看 `specError`、`notFound` 和 `online`。
+- `mijia_find_device_usage` 与 `mijia_query_rules` 可传 `group` 展开成员。后者的 `property` 支持跨设备中文属性、英文名称、`服务名/属性名` 或原有 `siid/piid`。读查询返回全部命中，规则写入拒绝歧义。
+
+### 收藏、别名和分组
+
+`mijia_device_preferences` 的写操作只修改私有状态目录的 `device-preferences.json`。设置按已绑定中枢隔离，以 DID 固定设备身份。换网关或遇到同名设备不会自动迁移。使用 Compose 时保留 `mijia-state` 卷。没有可信中枢身份时只读空配置，无法写入偏好。
+
+| 操作 | 参数示例 |
+|---|---|
+| 列出当前中枢的设置 | `{"action":"list"}` |
+| 给设备增加别名并收藏 | `{"action":"set_device","did":"<设备 ID>","aliases":["床头灯"],"favorite":true}` |
+| 设置个人类别 | `{"action":"set_device","did":"<设备 ID>","category":"夜灯"}` |
+| 取消这三项 | `{"action":"set_device","did":"<设备 ID>","category":"","aliases":[],"favorite":false}` |
+| 静态组 | `{"action":"set_group","name":"床边","dids":["<设备 ID>"]}` |
+| 动态组 | `{"action":"set_group","name":"夜间照明","filter":{"room":"主卧","category":"照明","capability":"write:亮度"}}` |
+| 删除用户组 | `{"action":"delete_group","name":"床边"}` |
+
+设备字段按需指定，别名数组整体替换。同名组用 `set_group` 替换定义。静态成员和动态筛选只能选一种，动态筛选支持 `room`、`query`、`category`、`online`、`capability`。不允许递归引用分组。内置“收藏”和 `favorites` 只接受设备级收藏操作。用 `mijia_get_devices` 传 `group` 展开。新增成员必须在当前中枢清单中。设备丢失后允许移除旧设置。
+
+### 健康检查
+
+`mijia_health_check` 默认忽略名称以 BAK（不区分大小写）或“备份”结尾的规则。`includeBackups=true` 显式纳入。`enabledOnly=true` 只分析启用规则，设备清单仍完整。`refresh=true` 刷新设备与规则内容。`minutes` 取 1 到 10080，省略时不请求日志。可见日志未出现活动只是一条排查线索。
+
+先看 `complete` 表示数据是否读全，再看 `summary`、`devices`、`graphs` 和 `warnings`。问题设备关联受影响的规则和卡片，并标明触发、读取或写入角色。规则结构错误、失效引用、变量表读取失败和近期无记录分开报告。检查不写入网关，也不修复或重绑设备。

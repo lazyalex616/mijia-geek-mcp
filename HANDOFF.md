@@ -2,9 +2,15 @@
 
 The working branch is `refactor/remove-web` on `lazyalex616/mijia-geek-mcp`. The owner approved retirement of the TypeScript runtime and replacement of the designated NAS service. Normal fixes, isolated tests, builds, pushes to this branch and read-only five-platform CI are preapproved under [AGENTS.md](AGENTS.md). No upstream changes, releases, tags or default-branch changes are implied. Real automations and device state require a separate request.
 
-- Current service build **0.2.0-dev.2**, source [84b0e78](https://github.com/lazyalex616/mijia-geek-mcp/commit/84b0e78). The live deployment uses one native image, one private state volume and the existing endpoint. Inspect `mijia_status` before any login. Reuse a connected gateway. Credentials are private and the login lives only in memory.
+- Current service build **0.3.0**, source [c4f79a3](https://github.com/lazyalex616/mijia-geek-mcp/commit/c4f79a3). The live deployment uses one native image, one private state volume and the existing endpoint. Inspect `mijia_status` before any login. Reuse a connected gateway. Credentials are private and the login lives only in memory.
 - [OpenSpec implementation checklist](openspec/changes/rewrite-mijia-in-rust/tasks.md), [verification](docs/native-offline-verification.md), [tool definitions](tests/fixtures/mcp/catalog.json), [deployment and recovery](deploy/README.md). Archive the change only on request.
 - The original OpenCode handoff predates native acceptance. [4cfe6af](https://github.com/lazyalex616/mijia-geek-mcp/tree/4cfe6af) preserves the last reference implementation and its old SDK tests. The upstream npm release remains independent. The active tree has no Node build dependencies.
+
+## Device directory
+
+Use `mijia_get_rooms` and `mijia_get_devices` for discovery. `mijia_device_preferences` stores local aliases, category overrides, favorites and group definitions in `device-preferences.json` under the private state directory. Never commit it. The active hub identity selects the private namespace. A backup or migration must retain this file with drafts and the pending journal. `mijia_health_check` skips backup rules by default and keeps incomplete reads distinct from failed validation. See the [directory examples](deploy/README.md#设备检索与偏好).
+
+The [local property research](docs/local-property-reads.md) is for 0.4.0. It adds no new gateway methods or external credentials. Do not present a capability as a sensor observation.
 
 ## Maintenance notes
 

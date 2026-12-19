@@ -4,13 +4,13 @@
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![MCP](https://img.shields.io/badge/MCP-32_tools-6366f1)](#mcp-工具列表)
+[![MCP](https://img.shields.io/badge/MCP-35_tools-6366f1)](#mcp-工具列表)
 [![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-本分支使用 Rust 实现全部 32 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
+本分支使用 Rust 实现全部 35 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -51,6 +51,21 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.3.0 设备目录和健康检查
+
+| 你想知道什么 | 对应调用 |
+|---|---|
+| 哪些房间有离线设备 | `mijia_get_rooms {}` |
+| 主卧哪些灯能调亮度 | `mijia_get_devices {"room":"主卧","category":"照明","capability":"write:亮度"}` |
+| 哪个服务提供色温 | `mijia_get_device {"dids":["主卧/主灯"],"capability":"色温"}` |
+| 哪些规则引用夜间照明组 | `mijia_find_device_usage {"group":"夜间照明"}` |
+| 哪些卡片涉及亮度 | `mijia_query_rules {"group":"夜间照明","property":"亮度"}` |
+| 启用的规则是否受离线设备、过期规格或失效变量影响 | `mijia_health_check {"enabledOnly":true,"refresh":true}` |
+
+设备能力描述支持的操作和取值范围。它不提供当前温度或亮度。`online` 缺失表示网关没有报告状态。缺少规格的设备可能无法参加能力筛选，注意 `unresolved`。同名设备使用 `房间/名称` 或设备 ID。详情见[设备检索与偏好](deploy/README.md#设备检索与偏好)。
+
+规则文本可以写 `a set 主卧/主灯 亮度 = 30%`。服务端按真实设备规格解析服务、属性、动作、枚举和单位，导出仍保留数字地址。输入的设备与能力必须能唯一匹配。该语法描述自动化卡片，不会提供直接遥控功能。
+
 ## 写入前一定校验
 
 写入网关之前固定做两项检查，任意一项不通过就不写入，并把原因交给 AI 修正：
@@ -72,7 +87,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## MCP 工具列表
 
-共 32 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
+共 35 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
 
 <details>
 <summary><b>展开完整工具列表</b></summary>
@@ -96,9 +111,9 @@ off set 客厅吸顶灯 2/1 = false
       <td>检查连接状态（<code>verify=true</code> 实际询问网关一次，确认连接可用）</td>
     </tr>
     <tr>
-      <td rowspan="3">设备</td>
+      <td rowspan="6">设备</td>
       <td><code>mijia_get_devices</code></td>
-      <td>获取设备列表</td>
+      <td>按房间、名称、类别、在线状态、能力和分组组合筛选设备</td>
     </tr>
     <tr>
       <td><code>mijia_get_device</code></td>
@@ -107,6 +122,18 @@ off set 客厅吸顶灯 2/1 = false
     <tr>
       <td><code>mijia_find_device_usage</code></td>
       <td>一次扫描全部规则，找出引用指定设备的规则和节点，并列出残留引用</td>
+    </tr>
+    <tr>
+      <td><code>mijia_get_rooms</code></td>
+      <td>分房间统计在线、离线及未报告状态的设备，单列未分组成员</td>
+    </tr>
+    <tr>
+      <td><code>mijia_device_preferences</code></td>
+      <td>管理与中枢身份绑定的本地别名、自定义类别、收藏、静态和动态组</td>
+    </tr>
+    <tr>
+      <td><code>mijia_health_check</code></td>
+      <td>只读核对设备、规则卡片、变量和执行日志，默认跳过备份</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

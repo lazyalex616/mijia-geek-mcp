@@ -263,3 +263,10 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - 旧卡片沿用原 ID。带特殊字符的节点优先用 `merge` 或 `positions`，紧凑文本出现 `raw` 时保留原始字段。若一个端口字符串能指向两个不同节点，先核对画布，不要猜测目标。
 - 遇到部分完成或结果不明，先用 `mijia_get_graph` 读取当前卡片和连线，按作用域调用 `mijia_get_variables`。区分保留的占位规则、已创建的变量和最终保存的卡片。不要重发或主动清理未确认的资源。先前操作已核实的提示只针对上次操作。
 - 读取设备时区分型号、属性数据格式和在线状态。若有 `typeError`，报告具体服务与属性的编号、原始格式及缺失依据，不把它猜成数字。
+
+## 0.3.0 设备定位与只读巡检
+
+- 只找设备时先用 `mijia_get_rooms` 或 `mijia_get_devices`，按 `room`、`category`、`query`、`online`、`capability`、`group` 组合过滤。使用 `write:亮度` 等前缀区分属性用途。仅需名称时不拉取全部设备详情。设备清单和规格不能证明当前属性值。
+- 设备同名用 `房间/名称` 或 DID 区分。`mijia_get_device` 可按能力名过滤，遇到多个匹配服务请查看 `siid`、`piid`、`aiid` 和 `eiid`，不要依赖数组顺序。
+- `mijia_device_preferences` 的 `list`、`set_device`、`set_group` 和 `delete_group` 用于当前中枢的本地偏好。别名和组不改米家设备。只在用户要求时改变偏好。管理静态组使用 `dids`，动态组使用 `filter`。收藏使用显式 `favorite` 布尔值。成员缺失时不自动替换。
+- 一般健康检查用 `mijia_health_check`，需要关注运行中的自动化时使用 `enabledOnly=true`。默认不检查备份。`complete=false` 表示有数据未读全。`quietGraphs` 不能当作执行失败。优先说明受影响的设备、规则及卡片角色。

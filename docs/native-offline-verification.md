@@ -1,5 +1,14 @@
 # Native offline verification
 
+## Device directory in 0.3.0
+
+The [0.3.0 workflow](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50477962259) exercises [c4f79a3](https://github.com/lazyalex616/mijia-geek-mcp/tree/c4f79a3). The local workspace passed 188 Rust tests. A process-only helper is run explicitly from its parent test. The staged Windows executable and the executable extracted from the Linux deployment image passed both MCP protocols over stdio and HTTP with 35 tools. A temporary Linux systemd unit verified startup, user, path with spaces, authenticated status and removal.
+
+- [End-to-end tool cases](../crates/mijia-mcp/tests/devices.rs) cover local preferences, room queries, aliases, dynamic and static groups, the Chinese rule editor and exact device references on a synthetic hub.
+- [Rule language](../crates/mijia-rules/tests/capabilities_text.rs) checks Chinese labels against actual definitions, unique resolution, units, bounds and ordered action inputs.
+- [File state](../crates/mijia-state/tests/preferences.rs) checks persistence, concurrent updates, hub isolation, invalid membership and missing devices.
+- [Health tests](../crates/mijia-service/tests/health.rs) cover backup filtering, partial reads, references and optional log evidence. Health checks never change devices, rules or variables.
+
 ## Native-only deployment
 
 At [84b0e78](https://github.com/lazyalex616/mijia-geek-mcp/tree/84b0e78), the six private Rust crates supply the complete service, CLI and recovery store. [The native rehearsal](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50470055384) builds the current workspace and exercises packaged binaries with a standard-library [Python wire client](../tests/fixtures/mcp/package.py). No SDK or script runtime is shipped. The native image is built from Rust sources, the lockfile, the embedded JSON catalog and the license.
@@ -103,7 +112,7 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.2.0-dev.2
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.0
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 

@@ -38,7 +38,7 @@ Static review establishes the intended shapes. Offline transport, gateway, packa
 
 `mcp/catalog.json` is the runtime input and output contract. It began as a declaration-only snapshot from the prior SDK. The native patch schema accepts existing special-character IDs in `upsert`. The service enforces the stricter creation rule using the original graph. `mcp/calls.json` preserves example requests and exact replies.
 
-`mcp/package.py` starts the packaged executable offline in isolated state. It compares all 32 schemas, checks negotiated versions `2025-03-26` and `2025-06-18` over stdio and HTTP, and exercises status, validation, duplicate draft edits, health checks and teardown. Rust integration tests also cover synthetic connected reads and writes. The previous SDK's acceptance tests remain in the reference revision.
+`mcp/package.py` starts the packaged executable offline in isolated state. It compares all 35 schemas, checks negotiated versions `2025-03-26` and `2025-06-18` over stdio and HTTP, and exercises status, validation, duplicate draft edits, health checks and teardown. Rust integration tests also cover synthetic connected reads and writes. The 0.3.0 catalog adds room summaries, hub-scoped local preferences and a read-only health check. The wire client also checks that prior requests remain valid. The previous SDK's acceptance tests remain in the reference revision.
 
 ## Rule reference
 
