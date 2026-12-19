@@ -8,7 +8,7 @@
 #
 # 网络要求：容器需能访问局域网内的米家网关（WebSocket），
 # 并能访问公网 miot-spec.org（校验设备能力时拉取 MIOT Spec）。
-# 普通端口映射即可，无需 network_mode: host。
+# 常规网关操作可用端口映射。启用可选摄像机直连时，另按 camera.md 核对 UDP 应答和网络模式。
 
 services:
   oh-my-sage-mcp:

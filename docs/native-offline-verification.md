@@ -120,4 +120,6 @@ The workload uses a synthetic peer. A timing difference between runs alone does 
 
 ## 0.3.1 camera checks
 
+The 0.3.1 native build passed 211 Windows tests and 212 Linux tests. Both binaries and the packaged Linux container executable passed the four protocol checks with 36 tools. The Linux draft suite also passed 25 consecutive parallel runs after explicit lease release.
+
 Use the synthetic camera port in `crates/mijia-mcp/tests/camera.rs` and the local transport tests in `crates/mijia-geek-mcp/src/camera.rs`. Use only a synthetic [camera configuration](../deploy/camera.md) for automated checks. Keep the production camera and credentials out of CI. The 36-tool package fixture exercises the disabled default.
