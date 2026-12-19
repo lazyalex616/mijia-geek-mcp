@@ -150,12 +150,18 @@ fn summarize_property(p: &Value) -> Value {
             "piid",
             "desc",
             "dtype",
+            "name",
+            "serviceName",
             "unit",
             "range",
             "typeError",
             "propertyUrn",
         ],
     );
+    let aliases = text::capability_aliases(p);
+    if !aliases.is_empty() {
+        item.insert("aliases".into(), json!(aliases));
+    }
     let access = [("read", 'r'), ("write", 'w'), ("notify", 'n')]
         .into_iter()
         .filter_map(|(key, letter)| {
@@ -221,6 +227,13 @@ pub fn device_detail(mut devices: Vec<Value>, services: &[u64], full: bool) -> V
                 "roomName",
                 "urn",
                 "specError",
+                "category",
+                "categoryName",
+                "categoryGroup",
+                "categorySource",
+                "aliases",
+                "favorite",
+                "capabilities",
             ],
         );
         summary.insert(
@@ -244,7 +257,11 @@ pub fn device_detail(mut devices: Vec<Value>, services: &[u64], full: bool) -> V
                 .flatten()
                 .filter(|v| v[key].is_number())
                 .map(|v| {
-                    let mut item = pick(v, &["siid", key, "desc"]);
+                    let mut item = pick(v, &["siid", key, "desc", "name", "serviceName"]);
+                    let aliases = text::capability_aliases(v);
+                    if !aliases.is_empty() {
+                        item.insert("aliases".into(), json!(aliases));
+                    }
                     // 摘要通常只有参数编号。没有属性定义时保留参数问题，避免被当成可用输入。
                     let unresolved: Vec<_> = v[inputs]
                         .as_array()
@@ -732,9 +749,16 @@ pub fn logs(raw: &str, query: &Value, now: u64) -> Result<Value> {
 }
 
 pub async fn search(inventory: &Inventory, query: &Value) -> Result<Value> {
-    if !["variable", "device", "nodeType", "contains"]
-        .iter()
-        .any(|key| query[key].as_str().is_some_and(|s| !s.is_empty()))
+    search_scoped(inventory, query, &Value::Null).await
+}
+
+pub async fn search_scoped(inventory: &Inventory, query: &Value, prefs: &Value) -> Result<Value> {
+    use crate::directory;
+    if ![
+        "variable", "device", "nodeType", "contains", "group", "property",
+    ]
+    .iter()
+    .any(|key| query[key].as_str().is_some_and(|s| !s.is_empty()))
     {
         return Err(Error::Invalid("missing search criteria"));
     }
@@ -746,19 +770,30 @@ pub async fn search(inventory: &Inventory, query: &Value) -> Result<Value> {
     let filter = query.get("graphs").map(|_| graphs.as_slice());
     let mut hits = vec![];
     let mut unreadable = vec![];
-    let property = query["property"].as_str().map(|v| {
-        let (siid, piid) = v.split_once('/')?;
-        if ![siid, piid]
-            .iter()
-            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return None;
-        }
-        Some((siid.parse::<u64>().ok()?, piid.parse::<u64>().ok()?))
+    let property = query["property"].as_str().map(str::trim);
+    let numeric = property.and_then(|v| {
+        let (service, attribute) = v.split_once('/')?;
+        Some((service.parse::<u64>().ok()?, attribute.parse::<u64>().ok()?))
     });
-    if property == Some(None) {
-        return Err(Error::Invalid("property must be siid/piid"));
+    let named = property.filter(|_| numeric.is_none());
+    if named.is_some_and(|n| n.is_empty() || n.chars().all(|c| c == '/' || c.is_ascii_digit())) {
+        return Err(Error::Invalid(
+            "property must be siid/piid or an attribute name",
+        ));
     }
+    let group = if let Some(name) = query["group"].as_str() {
+        Some(directory::list(inventory, prefs, &json!({"group":name})).await?)
+    } else {
+        None
+    };
+    let members = group.as_ref().map(|list| {
+        list["devices"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .filter_map(|r| r["did"].as_str())
+            .collect::<HashSet<_>>()
+    });
     let (devices, rows) = tokio::try_join!(
         inventory.devices(&tokens),
         inventory.scan_only(false, filter)
@@ -768,11 +803,44 @@ pub async fn search(inventory: &Inventory, query: &Value) -> Result<Value> {
         scope: "global".parse()?,
         devices: devices.as_ref().clone(),
     };
+    directory::attach_aliases(&mut ctx.devices, prefs);
     let did = tokens
         .first()
-        .map(|name| ctx.resolve(name))
-        .transpose()
-        .map_err(Error::Invalid)?;
+        .map(|name| directory::resolve(&ctx, prefs, name))
+        .transpose()?;
+    let selected = |id: &str| {
+        did.as_ref().is_none_or(|d| d == id) && members.as_ref().is_none_or(|m| m.contains(id))
+    };
+    let mut ports = HashMap::<String, HashSet<(u64, u64)>>::new();
+    let mut unresolved = vec![];
+    if let Some(name) = named {
+        // 只为所选规则实际引用的设备查询规格。读查询允许同一名称命中多个服务。
+        let ids = rows
+            .iter()
+            .filter_map(|r| r.nodes.as_ref())
+            .flat_map(|nodes| nodes.iter())
+            .filter_map(|node| node["props"]["did"].as_str())
+            .filter(|id| selected(id))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for (id, detail) in ids.iter().zip(inventory.detail(&ids).await?) {
+            if detail["found"] != true || detail.get("specError").is_some() {
+                unresolved.push(
+                    json!({"did":id,"reason":detail["specError"].as_str().unwrap_or("设备未找到")}),
+                );
+                continue;
+            }
+            for p in detail["properties"].as_array().into_iter().flatten() {
+                if text::capability_matches(p, name)
+                    && let (Some(s), Some(a)) = (p["siid"].as_u64(), p["piid"].as_u64())
+                {
+                    ports.entry(id.clone()).or_default().insert((s, a));
+                }
+            }
+        }
+    }
     for row in rows {
         let id = row.summary["id"]
             .as_str()
@@ -794,16 +862,27 @@ pub async fn search(inventory: &Inventory, query: &Value) -> Result<Value> {
                     return false;
                 }
             }
-            if did.as_ref().is_some_and(|id| &node["props"]["did"] != id)
+            let device = node["props"]["did"].as_str().unwrap_or_default();
+            if !selected(device)
                 || query["nodeType"]
                     .as_str()
                     .is_some_and(|t| node["type"] != t)
             {
                 return false;
             }
-            property
-                .flatten()
-                .is_none_or(|(s, p)| node["props"]["siid"] == s && node["props"]["piid"] == p)
+            if property.is_none() {
+                return true;
+            }
+            let (Some(s), Some(p)) = (
+                node["props"]["siid"].as_u64(),
+                node["props"]["piid"].as_u64(),
+            ) else {
+                return false;
+            };
+            numeric.map_or_else(
+                || ports.get(device).is_some_and(|set| set.contains(&(s, p))),
+                |pair| pair == (s, p),
+            )
         })?;
         if let Some(text) = query["contains"].as_str() {
             lines.retain(|block| block.contains(text));
@@ -813,6 +892,17 @@ pub async fn search(inventory: &Inventory, query: &Value) -> Result<Value> {
         }
     }
     let mut output = json!({"scanned":scanned,"hits":hits});
+    if let Some(group) = group {
+        if let Some(ids) = group.get("missingDids") {
+            output["missingDids"] = ids.clone()
+        }
+        if let Some(extra) = group["unresolved"].as_array() {
+            unresolved.extend(extra.iter().cloned());
+        }
+    }
+    if !unresolved.is_empty() {
+        output["unresolved"] = json!(unresolved);
+    }
     if !unreadable.is_empty() {
         output["unreadableGraphs"] = json!(unreadable);
     }

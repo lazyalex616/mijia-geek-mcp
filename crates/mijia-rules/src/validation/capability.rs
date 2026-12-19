@@ -87,6 +87,12 @@ fn member(value: &Value, prop: &Value) -> bool {
     })
 }
 
+// 文字输入转换后与网关校验共用范围、步长、枚举及类型规则。
+pub(crate) fn accepts_literal(property: &Value, value: &Value) -> bool {
+    let dtype = property["dtype"].as_str().unwrap_or_default();
+    valid(value, dtype) && member(value, property) && in_range(value, property)
+}
+
 fn known_property(node: &Value, property: &Value, issues: &mut Vec<Issue>) -> bool {
     let dtype = property["dtype"].as_str().unwrap_or_default();
     if supported_format(dtype) {

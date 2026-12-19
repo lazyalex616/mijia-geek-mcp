@@ -14,8 +14,8 @@ fn context() -> Context {
     let fixture = data();
     ctx.devices = fixture["devices"].as_object().unwrap().clone();
     ctx.devices.get_mut("lamp1").unwrap()["properties"] = fixture["properties"].clone();
-    ctx.devices.insert("speaker".into(),json!({"name":"Test speaker","properties":[{"siid":2,"piid":1,"dtype":"uint8","desc":"Volume"}],
-        "actions":[{"siid":7,"aiid":3,"type":"action","desc":"Play Text"}]}));
+    ctx.devices.insert("speaker".into(),json!({"name":"Test speaker","properties":[{"siid":2,"piid":1,"dtype":"uint8","desc":"Volume","access":["read","write"]}],
+        "actions":[{"siid":7,"aiid":3,"type":"action","desc":"Play Text","in":[{"piid":19,"dtype":"string"}]}]}));
     ctx
 }
 
@@ -128,6 +128,7 @@ fn macros_literals_and_names() {
     assert_eq!(result.nodes[2]["props"]["timeout"], 10);
     assert_eq!(result.nodes[4]["props"]["timeout"], 180000);
     assert_eq!(result.nodes[9]["props"]["ins"][0]["scope"], "Rdemo");
+    assert_eq!(result.nodes[9]["props"]["ins"][0]["piid"], 19);
     assert_eq!(result.variables[1]["id"], "bVol");
     assert_eq!(result.nodes[12]["props"]["dtype"], "boolean");
     assert_eq!(result.nodes[13]["props"]["elements"][0]["value"], "a -> b");

@@ -1,5 +1,5 @@
 use super::{
-    Context, Parse, checked_id,
+    Context, Parse, capability, checked_id,
     lex::{duration, literal, variable},
 };
 use serde_json::{Value, json};
@@ -50,29 +50,24 @@ pub(super) fn expand(fields: &[&str], ctx: &Context) -> Parse<(Vec<String>, Opti
         "@tts" => {
             let did = ctx.resolve(target)?;
             let spec = ctx.devices.get(&did).ok_or("speaker not found")?;
-            let property = spec["properties"]
+            let property = capability::named(spec, "音量", "set")?;
+            if !property["access"]
                 .as_array()
-                .and_then(|ps| {
-                    ps.iter().find(|p| {
-                        p["desc"]
-                            .as_str()
-                            .is_some_and(|s| s.to_lowercase().contains("volume"))
-                    })
-                })
-                .ok_or("missing speaker volume")?;
-            let play = spec["actions"]
-                .as_array()
-                .and_then(|items| {
-                    items.iter().find(|a| {
-                        a["type"] == "action"
-                            && a["desc"].as_str().is_some_and(|s| {
-                                s.to_lowercase()
-                                    .replace(['-', ' '], "")
-                                    .contains("playtext")
-                            })
-                    })
-                })
-                .ok_or("missing text action")?;
+                .is_some_and(|a| a.iter().any(|v| v == "read"))
+            {
+                return Err("播报前需要读取音量以便恢复");
+            }
+            let play = capability::named(spec, "play-text", "do")?;
+            // 播报文本的 piid 由服务定义，不同音箱不一定相同。
+            let [argument] = play["in"].as_array().map(Vec::as_slice).unwrap_or_default() else {
+                return Err("播报动作必须有唯一的文本参数");
+            };
+            if argument["dtype"] != "string" {
+                return Err("播报动作未声明字符串参数");
+            }
+            let piid = argument["piid"]
+                .as_u64()
+                .ok_or("播报动作缺少输入参数编号")?;
             let level = option("volume")?;
             let say = option("text")?;
             let restore = options.remove("restore").unwrap_or("40s");
@@ -82,13 +77,13 @@ pub(super) fn expand(fields: &[&str], ctx: &Context) -> Parse<(Vec<String>, Opti
             duration(restore)?;
             let input = if say.starts_with('$') {
                 let (scope, id) = variable(say, ctx)?;
-                json!([{"id":id,"scope":scope,"dtype":"string","piid":1}])
+                json!([{"id":id,"scope":scope,"dtype":"string","piid":piid}])
             } else {
                 let value = literal(say)?;
                 if !value.is_string() {
                     return Err("expected quoted speech");
                 }
-                json!([{"piid":1,"value":value}])
+                json!([{"piid":piid,"value":value}])
             };
             let prop = format!("{}/{}", property["siid"], property["piid"]);
             let action = format!("{}.a{}", play["siid"], play["aiid"]);

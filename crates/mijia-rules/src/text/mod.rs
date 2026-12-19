@@ -1,4 +1,5 @@
 //! Compact rule text. Parsing resolves links after collecting the whole edit.
+mod capability;
 mod decode;
 mod encode;
 mod lex;
@@ -12,6 +13,7 @@ use crate::{
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub use capability::{capability_aliases, capability_matches};
 pub use encode::{blocks, matching_blocks, render};
 pub use lex::tokens;
 use lex::{literal, variable};
@@ -49,10 +51,26 @@ impl Context {
         if self.devices.contains_key(&name) {
             return Ok(name);
         }
+        let wanted = name.trim();
         let mut matches = self.devices.iter().filter(|(_, item)| {
-            item["name"]
-                .as_str()
-                .is_some_and(|s| s.trim() == name.trim())
+            let matches_name = |s: &str| {
+                !s.is_empty()
+                    && (item["name"].as_str().is_some_and(|n| n.trim() == s)
+                        || item["aliases"].as_array().is_some_and(|aliases| {
+                            aliases
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|a| a.trim() == s)
+                        }))
+            };
+            matches_name(wanted)
+                || wanted.split_once('/').is_some_and(|(room, candidate)| {
+                    !room.trim().is_empty()
+                        && item["roomName"]
+                            .as_str()
+                            .is_some_and(|r| r.trim() == room.trim())
+                        && matches_name(candidate.trim())
+                })
         });
         match (matches.next(), matches.next()) {
             (Some((id, _)), None) => Ok(id.clone()),

@@ -154,7 +154,7 @@
     {
       "name": "mijia_get_devices",
       "title": "获取设备列表",
-      "description": "获取已连接网关下的所有设备列表。\n\nReturns（紧凑）：\n  - markdown: 每台设备一行「名称 (did) | 房间 | 型号 | [在线]/[离线]」\n  - json: {count, devices:[{did,name,modelName,online,roomName}]}\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth",
+      "description": "按房间、分组、类别、状态、名称及能力组合筛选设备，条件取交集。不扫描规则。返回设备清单，不包含实时属性值。规格缺失时保留其他可用结果并报告 unresolved。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -166,6 +166,48 @@
             ],
             "default": "markdown",
             "description": "输出格式"
+          },
+          "room": {
+            "type": "string",
+            "description": "精确房间名，未绑定房间用「未分组」",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "query": {
+            "type": "string",
+            "description": "按名称、别名、房间、型号或 DID 模糊筛选",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "category": {
+            "type": "string",
+            "description": "大类或设备类别，如照明、传感器、light",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "online": {
+            "type": "boolean",
+            "description": "只选在线或离线，未报告状态不计入"
+          },
+          "capability": {
+            "type": "string",
+            "description": "属性、动作或事件短名/中文名，可用 write:亮度、read:温度、notify:开关、event:单击、action:播报",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "group": {
+            "type": "string",
+            "description": "静态组、动态组或内置的 收藏/favorites",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "强制重读中枢设备清单，不读取实时属性值"
+          },
+          "includeCapabilities": {
+            "type": "boolean",
+            "description": "附加设备能力标签，首次加载可能需要查询公开型号规格"
           }
         },
         "additionalProperties": false,
@@ -205,12 +247,70 @@
                 },
                 "roomName": {
                   "type": "string"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "categoryName": {
+                  "type": "string"
+                },
+                "categoryGroup": {
+                  "type": "string"
+                },
+                "categorySource": {
+                  "type": "string"
+                },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "favorite": {
+                  "type": "boolean"
+                },
+                "capabilities": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "model": {
+                  "type": "string"
+                },
+                "specError": {
+                  "type": "string"
                 }
               },
               "required": [
                 "did"
               ],
               "additionalProperties": false
+            }
+          },
+          "missingDids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unresolved": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "did": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "did",
+                "reason"
+              ]
             }
           }
         },
@@ -225,7 +325,7 @@
     {
       "name": "mijia_get_device",
       "title": "获取设备详情",
-      "description": "获取指定设备的详细信息，包括 MIOT Spec 能力定义。\n\n默认 detail=\"summary\"：每个属性只出现一次 {siid,piid,desc,dtype,access(r=读 w=写 n=订阅),unit?,range?,values?[{v,d}]}，枚举最多 30 项（超出见 valuesTruncated），另含 events{siid,eiid,desc,args:[piid]} 与 actions{siid,aiid,desc,in:[piid]}。\ndetail=\"full\" 返回原始完整对象（含 triggers/actions/readable，体积大）。siids 可只看指定服务。\n返回每个设备完整 urn：构造规则节点时必须原样复制到 cfg.urn，不要从型号字符串推导版本号。排查设备映射时优先使用本工具，无需先读取日志。\n\nArgs:\n  - dids (string[]): 设备ID数组，支持批量查询\n  - detail (\"summary\"|\"full\", optional): 默认 summary\n  - siids (number[], optional): 只返回这些服务的能力\n  - response_format (string, optional): 默认 \"markdown\"（每个属性一行），json 为紧凑 JSON\n\nReturns:\n  - devices, count, notFound: 网关设备表中不存在的设备ID列表（为空表示全部命中）\n  - found=false 表示该ID在网关设备表中不存在，不是「设备离线」\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth",
+      "description": "获取指定设备的详细信息，包括 MIOT Spec 能力定义。\n\n默认 detail=\"summary\"：每个属性只出现一次 {siid,piid,desc,dtype,access(r=读 w=写 n=订阅),unit?,range?,values?[{v,d}]}，枚举最多 30 项（超出见 valuesTruncated），另含 events{siid,eiid,desc,args:[piid]} 与 actions{siid,aiid,desc,in:[piid]}。\ndetail=\"full\" 返回原始完整对象（含 triggers/actions/readable，体积大）。siids 可只看指定服务。\n返回每个设备完整 urn：构造规则节点时必须原样复制到 cfg.urn，不要从型号字符串推导版本号。排查设备映射时优先使用本工具，无需先读取日志。\n\nArgs:\n  - dids (string[]): 设备ID数组，支持批量查询\n  - detail (\"summary\"|\"full\", optional): 默认 summary\n  - siids (number[], optional): 只返回这些服务的能力\n  - response_format (string, optional): 默认 \"markdown\"（每个属性一行），json 为紧凑 JSON\n\nReturns:\n  - devices, count, notFound: 网关设备表中不存在的设备ID列表（为空表示全部命中）\n  - found=false 表示该ID在网关设备表中不存在，不是「设备离线」\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth 支持别名、房间/名称与能力筛选，只返回能力定义和访问权限，不表示当前属性值。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -235,7 +335,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "description": "设备ID数组"
+            "description": "设备 ID、唯一名称、别名或 房间/名称，同名时返回候选"
           },
           "detail": {
             "type": "string",
@@ -261,6 +361,16 @@
             ],
             "default": "markdown",
             "description": "输出格式"
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "强制重读中枢设备清单，不读取实时属性值"
+          },
+          "capability": {
+            "type": "string",
+            "description": "按属性、事件或动作名称精确过滤，如亮度、light/亮度、2/1",
+            "minLength": 1,
+            "maxLength": 128
           }
         },
         "required": [
@@ -407,6 +517,33 @@
                     "type": "object",
                     "additionalProperties": {}
                   }
+                },
+                "category": {
+                  "type": "string"
+                },
+                "categoryName": {
+                  "type": "string"
+                },
+                "categoryGroup": {
+                  "type": "string"
+                },
+                "categorySource": {
+                  "type": "string"
+                },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "favorite": {
+                  "type": "boolean"
+                },
+                "capabilities": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [
@@ -429,7 +566,7 @@
     {
       "name": "mijia_find_device_usage",
       "title": "查询设备被哪些自动化规则引用",
-      "description": "一次扫描全部自动化规则，找出引用了指定设备的规则和节点。\n\n替代逐条 mijia_get_graph 翻查。更换、拆除、排查设备前先用本工具确认影响范围。\n\nArgs:\n  - dids (string[], optional): 设备ID数组。已从网关删除的设备ID同样可查，用于排查残留引用\n  - query (string, optional): 名称/型号/房间/设备ID的模糊匹配，不区分大小写。型号同时匹配 model 串(如 linp-es5b)与中文型号名\n  - response_format (string, optional): 输出格式，默认 \"markdown\"；json 为紧凑 JSON\n  - dids 与 query 至少提供一个；两者同时提供时取并集\n\nReturns:\n  - devices: 每个设备命中的规则列表，含节点ID、节点类型、角色(trigger 触发 / read 读取 / write 控制)、siid/piid/eiid/aiid\n  - orphans: 规则引用了但网关设备表中已不存在的设备ID及其规则名，为空表示没有残留引用\n  - scannedGraphs: 本次扫描的规则总数\n  - unreadableGraphs: 读取失败的规则ID，非空说明这些规则的引用情况未确认\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth\n  - \"必须提供 dids 或 query 之一\"\n  - query 无匹配时返回错误，请先用 mijia_get_devices 确认名称\n\nNote: 需要逐条拉取规则，规则较多时耗时数秒。",
+      "description": "一次扫描全部自动化规则，找出引用了指定设备的规则和节点。\n\n替代逐条 mijia_get_graph 翻查。更换、拆除、排查设备前先用本工具确认影响范围。\n\nArgs:\n  - dids (string[], optional): 设备ID数组。已从网关删除的设备ID同样可查，用于排查残留引用\n  - query (string, optional): 名称/型号/房间/设备ID的模糊匹配，不区分大小写。型号同时匹配 model 串(如 linp-es5b)与中文型号名\n  - response_format (string, optional): 输出格式，默认 \"markdown\"；json 为紧凑 JSON\n  - dids 与 query 至少提供一个；两者同时提供时取并集\n\nReturns:\n  - devices: 每个设备命中的规则列表，含节点ID、节点类型、角色(trigger 触发 / read 读取 / write 控制)、siid/piid/eiid/aiid\n  - orphans: 规则引用了但网关设备表中已不存在的设备ID及其规则名，为空表示没有残留引用\n  - scannedGraphs: 本次扫描的规则总数\n  - unreadableGraphs: 读取失败的规则ID，非空说明这些规则的引用情况未确认\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth\n  - \"必须提供 dids 或 query 之一\"\n  - query 无匹配时返回错误，请先用 mijia_get_devices 确认名称\n\nNote: 需要逐条拉取规则，规则较多时耗时数秒。 可单独传 group 查看组内设备的引用与卡片作用。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -438,7 +575,7 @@
             "items": {
               "type": "string"
             },
-            "description": "设备ID数组"
+            "description": "设备 ID、唯一名称、别名或 房间/名称"
           },
           "query": {
             "type": "string",
@@ -452,6 +589,16 @@
             ],
             "default": "markdown",
             "description": "输出格式"
+          },
+          "group": {
+            "type": "string",
+            "description": "静态组、动态组或内置的 收藏/favorites",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "强制重读中枢设备清单，不读取实时属性值"
           }
         },
         "additionalProperties": false,
@@ -582,6 +729,31 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "missingDids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unresolved": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "did": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "did",
+                "reason"
+              ]
             }
           }
         },
@@ -1026,7 +1198,7 @@
     {
       "name": "mijia_patch_graph",
       "title": "增量修改自动化规则",
-      "description": "修改已有规则的首选方式：一次调用完成建变量、改节点、改备注、结构与能力校验和写入。响应丢失后先回读，状态未知时不要重复提交。verifyLayout=true 时另行确认坐标。\n\n  - baseHash: 必填，传 mijia_get_graph 返回的 hash，防止覆盖他人修改的逻辑\n  - add: 新增节点（紧凑文本，可多行，可含 var 声明和 @tts/@pulse 宏）；节点 ID 已存在时拒绝，避免误覆盖\n  - replace: 整行替换已有节点（紧凑文本）；ID 不存在时拒绝\n  - merge: [{id, props?, cfg?, inputs?, outputs?}] 浅合并；值为 null 删除该键；outputs 按端口替换\n  - removeIds: 删除节点并清理指向它们的连线\n  - note: 备注操作数组，按顺序执行：{section, append} 在某段末尾加一条；{replace, with} 替换恰好出现一次的原文；{changelog} 在「变更」段最前加一条；{set} 整体替换为 Markdown。缺省改第一个备注节点（noteId 可指定），没有备注时新建\n  - variables: [{id, scope, type, value, name?}] 需要的变量，不存在才创建；scope 写 \"rule\" 表示本规则\n  - upsert: 完整 JSON 节点（兼容旧用法）\n  - positions: {节点ID: {x, y, width?, height?}} 只改卡片位置（只写这几个字段）；只改位置也会保存\n  - baseLayoutHash: 挪动已有卡片或重排时必填，传读取时的 layoutHash；与 baseHash 互相独立\n  - layout: 默认只给没有坐标的新卡片找空位（靠近上下游、不与任何卡片重叠），已有卡片不动；{mode:\"full\", pinned?:[...]} 全图重排\n  - verifyLayout: 写入后回读确认坐标已保存（多一次网关往返，默认不做）\n  - dryRun: 只预览不写入；与正式写入做同样的结构、设备能力和变量校验（本次声明的变量视为已存在），校验不通过时同样返回错误\n连线默认端口：写目标节点 ID 即可（delay/varGet 等自动用 input，deviceOutput/condition 用 trigger）；condition.condition、logicOr 的 inputN 等需写明端口。\n\n本次摆放或移动的卡片与任何卡片重叠时拒绝写入。保存会整条重写规则，网关可能重新加载规则，进行中的延时不保证延续。\n\n返回：{graphId, hash, layoutHash, added, changed, removed, moved, placed, noteChanged, createdVariables, diff（改动节点的文本）, warnings?（如定时/时间段的日期过滤被改掉、本次新出现的结构警告如一个输入接多条线；警告不阻止写入）, layout（重叠/可能重叠/穿卡连线/交叉估计）, message}。写入前已完成两项校验，无需再单独调用校验工具。",
+      "description": "修改已有规则的首选方式：一次调用完成建变量、改节点、改备注、结构与能力校验和写入。响应丢失后先回读，状态未知时不要重复提交。verifyLayout=true 时另行确认坐标。\n\n  - baseHash: 必填，传 mijia_get_graph 返回的 hash，防止覆盖他人修改的逻辑\n  - add: 新增节点（紧凑文本，可多行，可含 var 声明和 @tts/@pulse 宏）；节点 ID 已存在时拒绝，避免误覆盖\n  - replace: 整行替换已有节点（紧凑文本）；ID 不存在时拒绝\n  - merge: [{id, props?, cfg?, inputs?, outputs?}] 浅合并；值为 null 删除该键；outputs 按端口替换\n  - removeIds: 删除节点并清理指向它们的连线\n  - note: 备注操作数组，按顺序执行：{section, append} 在某段末尾加一条；{replace, with} 替换恰好出现一次的原文；{changelog} 在「变更」段最前加一条；{set} 整体替换为 Markdown。缺省改第一个备注节点（noteId 可指定），没有备注时新建\n  - variables: [{id, scope, type, value, name?}] 需要的变量，不存在才创建；scope 写 \"rule\" 表示本规则\n  - upsert: 完整 JSON 节点（兼容旧用法）\n  - positions: {节点ID: {x, y, width?, height?}} 只改卡片位置（只写这几个字段）；只改位置也会保存\n  - baseLayoutHash: 挪动已有卡片或重排时必填，传读取时的 layoutHash；与 baseHash 互相独立\n  - layout: 默认只给没有坐标的新卡片找空位（靠近上下游、不与任何卡片重叠），已有卡片不动；{mode:\"full\", pinned?:[...]} 全图重排\n  - verifyLayout: 写入后回读确认坐标已保存（多一次网关往返，默认不做）\n  - dryRun: 只预览不写入；与正式写入做同样的结构、设备能力和变量校验（本次声明的变量视为已存在），校验不通过时同样返回错误\n连线默认端口：写目标节点 ID 即可（delay/varGet 等自动用 input，deviceOutput/condition 用 trigger）；condition.condition、logicOr 的 inputN 等需写明端口。\n\n本次摆放或移动的卡片与任何卡片重叠时拒绝写入。保存会整条重写规则，网关可能重新加载规则，进行中的延时不保证延续。\n\n返回：{graphId, hash, layoutHash, added, changed, removed, moved, placed, noteChanged, createdVariables, diff（改动节点的文本）, warnings?（如定时/时间段的日期过滤被改掉、本次新出现的结构警告如一个输入接多条线；警告不阻止写入）, layout（重叠/可能重叠/穿卡连线/交叉估计）, message}。写入前已完成两项校验，无需再单独调用校验工具。 紧凑文本允许唯一别名、房间/名称、中文属性和动作，例如 a set 主卧/灯 亮度 = 30%。同名属性可写 服务名/属性名，仍可使用数字地址。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1434,7 +1606,7 @@
     {
       "name": "mijia_put_graph_text",
       "title": "用紧凑文本替换规则",
-      "description": "用一份完整的紧凑文本（mijia_get_graph format=text 的格式）替换规则内容，是「规则文件」工作流的服务端：本地 .rule 文件改完后由 mijia-geek-mcp rules push 调用。\n\n服务端解析文本、按差异计算新增/修改/删除、创建 var 声明的变量、执行结构与能力校验、保留卡片坐标并给新卡片找空位后写入，返回改动明细、布局检查和写入后的规范文本。必须传 baseHash，网关上的规则在此期间被改过时拒绝写入。dryRun=true 只预览不写网关（不建变量），但结构、设备能力与变量校验和正式写入相同，本次 var 声明的变量视为已存在。",
+      "description": "用一份完整的紧凑文本（mijia_get_graph format=text 的格式）替换规则内容，是「规则文件」工作流的服务端：本地 .rule 文件改完后由 mijia-geek-mcp rules push 调用。\n\n服务端解析文本、按差异计算新增/修改/删除、创建 var 声明的变量、执行结构与能力校验、保留卡片坐标并给新卡片找空位后写入，返回改动明细、布局检查和写入后的规范文本。必须传 baseHash，网关上的规则在此期间被改过时拒绝写入。dryRun=true 只预览不写网关（不建变量），但结构、设备能力与变量校验和正式写入相同，本次 var 声明的变量视为已存在。 紧凑文本允许唯一别名、房间/名称、中文属性和动作，例如 a set 主卧/灯 亮度 = 30%。同名属性可写 服务名/属性名，仍可使用数字地址。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1636,7 +1808,7 @@
     {
       "name": "mijia_query_rules",
       "title": "跨规则查询节点",
-      "description": "在服务端扫描全部规则，只返回命中的节点（紧凑文本），不把整张规则传回对话。\n\n条件可组合（同时满足）：\n  - variable: \"$livingOccupied\"（全局）、\"$R1234.x\"（指定作用域）或 \"x\"（任意作用域）\n  - device: did 或设备名称；property: \"siid/piid\"\n  - nodeType: 节点类型，如 varChange\n  - contains: 节点文本包含的字符串\n  - graphs: 只查这些规则\n返回：{scanned, hits:[{graphId, name, enable, lines}], unreadableGraphs?}。unreadableGraphs 列出的规则读取失败，不能据此排除引用。",
+      "description": "按设备、分组、属性、变量、节点类型或卡片文本检索规则。可单独按属性检索。属性示例 2/1、亮度、light/亮度。无法读取的规则与缺少设备规格分别说明。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1644,10 +1816,14 @@
             "type": "string"
           },
           "device": {
-            "type": "string"
+            "type": "string",
+            "description": "设备 ID、唯一名称、别名或 房间/名称"
           },
           "property": {
-            "type": "string"
+            "type": "string",
+            "description": "可单独使用。接受 siid/piid、服务/属性名、中文名或英文短名。按每台设备规格分别匹配。",
+            "minLength": 1,
+            "maxLength": 128
           },
           "nodeType": {
             "type": "string"
@@ -1660,6 +1836,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "group": {
+            "type": "string",
+            "description": "静态组、动态组或内置的 收藏/favorites",
+            "minLength": 1,
+            "maxLength": 64
           }
         },
         "additionalProperties": false,
@@ -1711,6 +1893,31 @@
                 "lines"
               ],
               "additionalProperties": false
+            }
+          },
+          "missingDids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unresolved": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "did": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "did",
+                "reason"
+              ]
             }
           }
         },
@@ -1790,7 +1997,7 @@
     {
       "name": "mijia_create_graph",
       "title": "创建自动化规则",
-      "description": "创建新的自动化规则。\n\n注意：在调用此工具前，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。该 Skill 包含：\n- 完整的节点类型模板（deviceInput, deviceOutput, condition, timeRange, delay 等）\n- 节点连接规则（outputs 格式、state/event 节点区别）\n- 关键校验规则（节点ID格式、inputs/outputs 要求）\n- dtype 映射规则（bool/int/float/string）\n- 设备控制常见模式\n\n只有理解这些规则后才能正确构建 nodes 数组。小规则可直接使用本工具；超过 10 个节点的复杂规则应使用 graph_draft 工具分块上传，避免在上下文中重复传输完整节点图。\n\n系统会自动进行节点布局和连接完整性校验。创建前可用 mijia_validate_graph / mijia_validate_graph_capabilities 预检（后者接受同样的 variables，用于校验 scope=\"rule\" 的引用）。\n\n参数：\n  - name (string): 规则名称\n  - text (string, 推荐): 紧凑文本（见 mijia-automation Skill 的 references/rule-text-format.md），支持 var 声明与 @tts/@pulse 宏，与 nodes 二选一\n  - nodes (array): 节点列表，包含触发器、条件、动作等（必须符合 mijia-automation Skill 中的模板规范）\n  - variables (array, optional): 同时创建的本规则变量；节点中使用 scope=\"rule\"，系统会替换为真实作用域\n  - enable (boolean, optional): 是否立即启用，默认 true\n\n返回：\n  - graphId: 创建的规则ID\n\n错误处理：\n  - \"规则校验失败\" - 节点连接不完整或不符合规范\n  - \"网关未连接\" - 请先调用 mijia_auth",
+      "description": "创建新的自动化规则。\n\n注意：在调用此工具前，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。该 Skill 包含：\n- 完整的节点类型模板（deviceInput, deviceOutput, condition, timeRange, delay 等）\n- 节点连接规则（outputs 格式、state/event 节点区别）\n- 关键校验规则（节点ID格式、inputs/outputs 要求）\n- dtype 映射规则（bool/int/float/string）\n- 设备控制常见模式\n\n只有理解这些规则后才能正确构建 nodes 数组。小规则可直接使用本工具；超过 10 个节点的复杂规则应使用 graph_draft 工具分块上传，避免在上下文中重复传输完整节点图。\n\n系统会自动进行节点布局和连接完整性校验。创建前可用 mijia_validate_graph / mijia_validate_graph_capabilities 预检（后者接受同样的 variables，用于校验 scope=\"rule\" 的引用）。\n\n参数：\n  - name (string): 规则名称\n  - text (string, 推荐): 紧凑文本（见 mijia-automation Skill 的 references/rule-text-format.md），支持 var 声明与 @tts/@pulse 宏，与 nodes 二选一\n  - nodes (array): 节点列表，包含触发器、条件、动作等（必须符合 mijia-automation Skill 中的模板规范）\n  - variables (array, optional): 同时创建的本规则变量；节点中使用 scope=\"rule\"，系统会替换为真实作用域\n  - enable (boolean, optional): 是否立即启用，默认 true\n\n返回：\n  - graphId: 创建的规则ID\n\n错误处理：\n  - \"规则校验失败\" - 节点连接不完整或不符合规范\n  - \"网关未连接\" - 请先调用 mijia_auth 紧凑文本允许唯一别名、房间/名称、中文属性和动作，例如 a set 主卧/灯 亮度 = 30%。同名属性可写 服务名/属性名，仍可使用数字地址。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3505,6 +3712,462 @@
           "params"
         ],
         "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "mijia_get_rooms",
+      "title": "查看房间与在线统计",
+      "description": "按当前中枢设备清单汇总房间，在线、离线和未报告状态分别计数。未分配房间的设备归入未分组。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "refresh": {
+            "type": "boolean",
+            "description": "强制重读中枢设备清单，不读取实时属性值"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deviceCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rooms": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "online": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "offline": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unreported": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "count",
+                "online",
+                "offline",
+                "unreported"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "count",
+          "deviceCount",
+          "rooms"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "mijia_device_preferences",
+      "title": "管理本地设备别名、分组和收藏",
+      "description": "仅修改私有服务端配置，按已核实中枢隔离，不修改米家设备或规则。list 列出设置。set_device 指定 did 和至少一个字段，别名数组整体替换，[] 清除、category 空串重置、favorite=false 取消收藏。set_group 以名称建立或替换分组，在 dids 与 filter 中二选一。delete_group 按 name 删除。用 mijia_get_devices 的 group 展开成员。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "set_device",
+              "set_group",
+              "delete_group"
+            ],
+            "default": "list"
+          },
+          "did": {
+            "type": "string",
+            "description": "真实设备 ID",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "maxItems": 32
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "favorite": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string",
+            "description": "组名，保留 收藏 和 favorites",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "dids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "minItems": 1,
+            "maxItems": 512
+          },
+          "filter": {
+            "type": "object",
+            "properties": {
+              "room": {
+                "type": "string",
+                "description": "精确房间名，未绑定房间用「未分组」",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "query": {
+                "type": "string",
+                "description": "按名称、别名、房间、型号或 DID 模糊筛选",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "category": {
+                "type": "string",
+                "description": "大类或设备类别，如照明、传感器、light",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "online": {
+                "type": "boolean",
+                "description": "只选在线或离线，未报告状态不计入"
+              },
+              "capability": {
+                "type": "string",
+                "description": "属性、动作或事件短名/中文名，可用 write:亮度、read:温度、notify:开关、event:单击、action:播报",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "additionalProperties": false,
+            "minProperties": 1
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "category": {
+                  "type": "string"
+                },
+                "favorite": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "groups": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "dids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "room": {
+                      "type": "string",
+                      "description": "精确房间名，未绑定房间用「未分组」",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "query": {
+                      "type": "string",
+                      "description": "按名称、别名、房间、型号或 DID 模糊筛选",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "category": {
+                      "type": "string",
+                      "description": "大类或设备类别，如照明、传感器、light",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "online": {
+                      "type": "boolean",
+                      "description": "只选在线或离线，未报告状态不计入"
+                    },
+                    "capability": {
+                      "type": "string",
+                      "description": "属性、动作或事件短名/中文名，可用 write:亮度、read:温度、notify:开关、event:单击、action:播报",
+                      "minLength": 1,
+                      "maxLength": 128
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "devices",
+          "groups"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "mijia_health_check",
+      "title": "设备健康及自动化影响分析",
+      "description": "只读检查设备清单、连接状态、规格、失效引用、变量、结构和受影响规则。默认跳过 BAK 和备份后缀。complete 标记数据是否读全，结果请查看 summary、devices、graphs 和 warnings。minutes 可选，仅提供可见日志中无活动的线索，不代表故障。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "refresh": {
+            "type": "boolean",
+            "description": "强制重读中枢设备清单，不读取实时属性值"
+          },
+          "enabledOnly": {
+            "type": "boolean",
+            "default": false
+          },
+          "includeBackups": {
+            "type": "boolean",
+            "default": false
+          },
+          "minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10080
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "object",
+            "properties": {
+              "deviceCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "graphCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "affectedDevices": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "affectedGraphs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "offlineDevices": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unreportedDevices": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "missingDevices": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "specUnavailable": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unreadableGraphs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "variableScopeFailures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "quietGraphs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minutes": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "deviceCount",
+              "graphCount"
+            ]
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "did": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "graphs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": true
+                  }
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "did",
+                "status"
+              ]
+            }
+          },
+          "graphs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "enable": {
+                  "type": "boolean"
+                },
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": true,
+                    "required": [
+                      "type"
+                    ]
+                  }
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "id",
+                "issues"
+              ]
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "complete": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "summary",
+          "devices",
+          "graphs",
+          "warnings",
+          "complete"
+        ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       }
     }

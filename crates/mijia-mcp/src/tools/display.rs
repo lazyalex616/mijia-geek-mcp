@@ -86,6 +86,27 @@ pub(super) fn markdown(name: &str, output: &Value) -> Option<String> {
                         None => "[未提供在线状态]",
                     },
                 ));
+                let mut labels = vec![];
+                if let Some(category) = row["categoryName"].as_str() {
+                    labels.push(format!("类别 {category}"));
+                }
+                if row["favorite"] == true {
+                    labels.push("已收藏".to_string());
+                }
+                for (field, title) in [("aliases", "别名"), ("capabilities", "能力")] {
+                    if let Some(list) = row[field].as_array().filter(|a| !a.is_empty()) {
+                        labels.push(format!(
+                            "{title} {}",
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        ));
+                    }
+                }
+                if !labels.is_empty() {
+                    lines.push(format!("  - {}", labels.join(" | ")))
+                }
                 if let Some(reason) = row["specError"].as_str() {
                     lines.push(format!("  - 规格说明：{reason}"));
                 }
@@ -104,7 +125,7 @@ pub(super) fn markdown(name: &str, output: &Value) -> Option<String> {
             }
         }
     }
-    for field in ["unreadableGraphs", "orphans"] {
+    for field in ["unreadableGraphs", "orphans", "missingDids", "unresolved"] {
         if output[field]
             .as_array()
             .is_some_and(|items| !items.is_empty())

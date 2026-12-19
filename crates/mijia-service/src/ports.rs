@@ -139,6 +139,7 @@ impl Clock for WallClock {
 pub enum Document {
     Drafts,
     Pending,
+    Preferences,
 }
 
 pub type Update = Box<dyn FnOnce(&mut Value) -> Result<Value> + Send>;

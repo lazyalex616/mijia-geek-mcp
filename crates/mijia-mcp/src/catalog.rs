@@ -51,7 +51,7 @@ fn compile() -> Result<Catalog, ErrorData> {
             return Err(broken());
         }
     }
-    if entries.len() != 32 {
+    if entries.len() != 35 {
         return Err(broken());
     }
     Ok(Catalog {

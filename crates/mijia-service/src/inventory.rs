@@ -147,6 +147,16 @@ impl Inventory {
         Ok(updated)
     }
 
+    /// 显式刷新只取一次设备表，同一批缺失设备不再触发第二次读取。
+    pub async fn refresh_devices(&self) -> Result<Arc<Map<String, Value>>> {
+        let mut cache = self.devices.lock().await;
+        let current = self.fetch_devices().await?;
+        let now = self.clock.millis();
+        cache.loaded = Some((now, current.clone()));
+        cache.forced = Some(now);
+        Ok(current)
+    }
+
     async fn fetch_devices(&self) -> Result<Arc<Map<String, Value>>> {
         let mut response = self
             .connection
@@ -302,6 +312,20 @@ impl Inventory {
         fresh: bool,
         ids: Option<&[String]>,
     ) -> Result<Vec<ScannedGraph>> {
+        let selected = ids.map(|list| list.iter().map(String::as_str).collect::<HashSet<_>>());
+        self.scan_filtered(fresh, |row| {
+            selected.as_ref().is_none_or(|set| {
+                set.contains(row["id"].as_str().expect("validated graph list ID"))
+            })
+        })
+        .await
+    }
+
+    pub async fn scan_filtered(
+        &self,
+        fresh: bool,
+        keep: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<ScannedGraph>> {
         let revision = self.graphs.lock().await.revision;
         let mut rows = graph_list(self.connection.hub.as_ref()).await?;
         let live: HashSet<_> = rows.iter().filter_map(|s| s["id"].as_str()).collect();
@@ -311,12 +335,7 @@ impl Inventory {
                 cache.entries.retain(|id, _| live.contains(id.as_str()));
             }
         }
-        if let Some(ids) = ids {
-            let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
-            rows.retain(|row| {
-                selected.contains(row["id"].as_str().expect("validated graph list ID"))
-            });
-        }
+        rows.retain(keep);
         Ok(stream::iter(rows)
             .map(|summary| async move {
                 let nodes = self.scan_item(&summary, fresh, revision).await.ok();
@@ -401,6 +420,16 @@ fn array<'a>(item: &'a Value, key: &str) -> Result<&'a [Value]> {
     }
 }
 
+// 从标准 URN 保留机器可读名称。显示名可本地化，不作为数字端口的唯一依据。
+fn add_names(entry: &mut Value, service: &Value, item: &Value, kind: &str) {
+    if let Some(short) = urn_name(&service["type"], "service") {
+        entry["serviceName"] = json!(short);
+    }
+    if let Some(short) = urn_name(&item["type"], kind) {
+        entry["name"] = json!(short);
+    }
+}
+
 pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
     let mut properties = vec![];
     let mut events = vec![];
@@ -434,6 +463,7 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
             let dtype = format.unwrap_or("unknown");
             let mut p = json!({"siid":siid,"piid":piid,"desc":desc,"dtype":dtype});
             // 同一设备的其他属性仍可用。仅保留未识别属性的定义，不生成可执行动作。
+            add_names(&mut p, service, property, "property");
             let supported = supported_format(dtype);
             if !supported {
                 p["typeError"] = json!(if format.is_none() {
@@ -520,6 +550,12 @@ pub fn normalize(spec: &Value) -> Result<Map<String, Value>> {
                     item_label(item, "action", "动作")
                 };
                 let mut entry = json!({"siid":siid, (id_key):id,"desc":format!("{service_name}-{name}"),(args_key):args});
+                add_names(
+                    &mut entry,
+                    service,
+                    item,
+                    if key == "events" { "event" } else { "action" },
+                );
                 if key == "events" {
                     events.push(entry.clone());
                     if args.is_empty() {

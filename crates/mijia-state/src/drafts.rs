@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use crate::atomic;
 
+const PREFERENCES: &str = "device-preferences.json";
+
 #[derive(Clone)]
 pub struct FileState {
     root: PathBuf,
@@ -110,17 +112,28 @@ impl FileState {
         let root = self.root.clone();
         let cleanup = self.cleanup.clone();
         blocking(move || {
+            // 未启用个性化时，普通查询不创建目录、空配置或锁。文件存在后和写入共用文档锁。
+            if document == Document::Preferences
+                && edit.is_none()
+                && root
+                    .join(PREFERENCES)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(serde_json::json!({}));
+            }
             atomic::directory(&root)?;
             let (root, filename) = match document {
                 Document::Drafts => (root, "graph-drafts.json"),
                 Document::Pending => (crate::pending::directory(&root)?, "pending-writes.json"),
+                Document::Preferences => (root, PREFERENCES),
             };
             let _guard = atomic::lock(&root.join(format!("{filename}.lock")), true)?;
             let path = root.join(filename);
             let mut current = atomic::load(&path)?;
             if document == Document::Pending {
                 crate::pending::validate(&current)?;
-            } else {
+            } else if document == Document::Drafts {
                 cleanup.collect(&root, &current);
             }
             let Some(edit) = edit else {

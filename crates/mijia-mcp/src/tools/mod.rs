@@ -10,9 +10,11 @@ use mijia_rules::{
 use mijia_service::{
     Error, Result,
     commit::Coordinator,
+    directory,
     drafts::Drafts,
     inventory::Inventory,
     ports::{Clock, Connections, IdSource, LoginCode, Models, ReadMethod, State},
+    preferences,
 };
 use rmcp::model::CallToolResult;
 use serde::de::DeserializeOwned;
@@ -28,6 +30,7 @@ use crate::{catalog, result};
 struct Connected {
     inventory: Arc<Inventory>,
     writer: Coordinator,
+    state: Arc<dyn State>,
 }
 
 pub struct Operations {
@@ -134,7 +137,11 @@ impl Operations {
             self.state.clone(),
             self.clock.clone(),
         );
-        let active = Arc::new(Connected { inventory, writer });
+        let active = Arc::new(Connected {
+            inventory,
+            writer,
+            state: self.state.clone(),
+        });
         *cache = Some(active.clone());
         Ok(active)
     }
@@ -207,6 +214,7 @@ impl Operations {
                 .disconnect()
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
+            "mijia_device_preferences" => self.preferences(&args).await,
             "mijia_graph_draft_begin"
             | "mijia_graph_draft_append"
             | "mijia_graph_draft_edit"
@@ -247,6 +255,13 @@ impl Operations {
         result::reply(value, mutating, display.as_deref(), limit)
     }
 
+    async fn preferences(&self, args: &Value) -> Result<Value> {
+        // 仅更新本地偏好。切换网关和绑定目标不能交错。
+        let _guard = self.connections.writer().lock().await;
+        let active = self.connected()?;
+        preferences::manage(self.state.as_ref(), &active.inventory, args).await
+    }
+
     fn failure(&self, name: &str, error: Error) -> CallToolResult {
         if name == "mijia_auth" {
             let detail = json!({
@@ -282,6 +297,9 @@ impl Operations {
 }
 
 impl Connected {
+    async fn preferences(&self) -> Result<Value> {
+        preferences::load(self.state.as_ref(), self.inventory.lease().hub.identity()).await
+    }
     async fn context(&self, id: &GraphId, text: &str, nodes: &[Value]) -> Result<Context> {
         let mut tokens = text::device_tokens(text);
         tokens.extend(
@@ -294,9 +312,11 @@ impl Connected {
             return Ok(ctx);
         }
         ctx.devices = self.inventory.devices(&tokens).await?.as_ref().clone();
+        let prefs = self.preferences().await?;
+        directory::attach_aliases(&mut ctx.devices, &prefs);
         let mut ids = HashSet::new();
         for token in tokens {
-            let did = ctx.resolve(&token).map_err(Error::Invalid)?;
+            let did = directory::resolve(&ctx, &prefs, &token)?;
             ids.insert(did);
         }
         let ids = ids.into_iter().collect::<Vec<_>>();
@@ -306,6 +326,7 @@ impl Connected {
                 ctx.devices.insert(did, record);
             }
         }
+        directory::attach_aliases(&mut ctx.devices, &prefs);
         Ok(ctx)
     }
 }

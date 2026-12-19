@@ -4,7 +4,7 @@ use mijia_rules::{
     validation::{self, Variables},
 };
 use mijia_service::{
-    Error, Result,
+    Error, Result, directory, health,
     inventory::READ_TIMEOUT,
     ports::{HubReader, ReadMethod},
     query,
@@ -35,6 +35,9 @@ impl Operations {
         let active = self.connected()?;
         let inventory = &active.inventory;
         let hub = inventory.lease().hub.as_ref();
+        if name != "mijia_health_check" && args["refresh"] == true {
+            inventory.refresh_devices().await?;
+        }
         let scope = args["scope"].as_str().unwrap_or("global");
         match name {
             "mijia_get_graphs" => query::list(hub).await,
@@ -53,24 +56,75 @@ impl Operations {
                     .await?;
                 query::inspect(graph, args.clone(), ctx).await
             }
-            "mijia_query_rules" => query::search(inventory, args).await,
-            "mijia_get_devices" => query::devices(inventory).await,
+            "mijia_health_check" => health::check(inventory, args, self.clock.millis()).await,
+            "mijia_get_rooms" => Ok(directory::rooms(inventory.devices(&[]).await?.as_ref())),
+            "mijia_query_rules" => {
+                query::search_scoped(inventory, args, &active.preferences().await?).await
+            }
+            "mijia_get_devices" => {
+                directory::list(inventory, &active.preferences().await?, args).await
+            }
             "mijia_get_device" => {
-                let ids = query::strings(&args["dids"])?;
+                let prefs = active.preferences().await?;
+                let ids =
+                    directory::resolve_many(inventory, &prefs, &query::strings(&args["dids"])?)
+                        .await?;
+                let mut details = inventory.detail(&ids).await?;
+                let raw = inventory.devices(&[]).await?;
+                for (id, d) in ids.iter().zip(&mut details) {
+                    if let Some(item) = raw.get(id) {
+                        directory::annotate(item, d, &prefs);
+                    }
+                    if let Some(search) = args["capability"].as_str() {
+                        for key in ["properties", "actions", "events", "triggers", "readable"] {
+                            if let Some(items) = d.get_mut(key).and_then(Value::as_array_mut) {
+                                items.retain(|item| {
+                                    mijia_rules::text::capability_matches(item, search)
+                                });
+                            }
+                        }
+                    }
+                }
                 let services: Vec<u64> = decode(Value::Array(array(args, "siids")), "siids")?;
                 Ok(query::device_detail(
-                    inventory.detail(&ids).await?,
+                    details,
                     &services,
                     args["detail"] == "full",
                 ))
             }
             "mijia_find_device_usage" => {
-                query::usage(
-                    inventory,
-                    &query::strings(&args["dids"])?,
-                    args["query"].as_str().unwrap_or_default(),
-                )
-                .await
+                let prefs = active.preferences().await?;
+                let mut ids =
+                    directory::resolve_many(inventory, &prefs, &query::strings(&args["dids"])?)
+                        .await?;
+                let mut selected = None;
+                if args.get("group").is_some() || args.get("query").is_some() {
+                    let listing = directory::list(inventory, &prefs, args).await?;
+                    let matches = listing["devices"].as_array().expect("device list");
+                    if args.get("group").is_some() && !ids.is_empty() {
+                        ids.retain(|id| matches.iter().any(|d| d["did"] == *id));
+                    } else {
+                        ids.extend(
+                            matches
+                                .iter()
+                                .filter_map(|row| row["did"].as_str().map(str::to_owned)),
+                        );
+                    }
+                    selected = Some(listing);
+                }
+                let mut report = if ids.is_empty() && selected.is_some() {
+                    json!({"devices":[],"orphans":[],"scannedGraphs":0,"unreadableGraphs":[]})
+                } else {
+                    query::usage(inventory, &ids, "").await?
+                };
+                if let Some(list) = selected {
+                    for k in ["missingDids", "unresolved"] {
+                        if let Some(value) = list.get(k) {
+                            report[k] = value.clone()
+                        }
+                    }
+                }
+                Ok(report)
             }
             "mijia_get_log" => {
                 let log = hub

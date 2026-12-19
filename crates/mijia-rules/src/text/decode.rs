@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    Context, Parse,
+    Context, Parse, capability,
     lex::{clock, days, duration, expression, literal, variable},
 };
 use crate::nodes::lookup;
@@ -16,14 +16,19 @@ fn address(s: &str, sep: &str) -> Parse<(u64, u64)> {
 
 /// Like the reference parser: any operator token and an optional second value
 /// for every operator. Only variable comparisons restrict the operator.
-fn compare<'a>(p: &mut Value, parts: &[&'a str], is_variable: bool) -> Parse<Vec<&'a str>> {
+fn compare<'a>(
+    p: &mut Value,
+    parts: &[&'a str],
+    is_variable: bool,
+    property: Option<&Value>,
+) -> Parse<Vec<&'a str>> {
     let [op, first, rest @ ..] = parts else {
         return Err("missing comparison");
     };
-    let v1 = literal(first)?;
+    let v1 = capability::comparison(property, first, op)?;
     let (v2, rest) = match rest {
         [second, tail @ ..] if *second != "preload" && !second.starts_with("days=") => {
-            (Some(literal(second)?), tail)
+            (Some(capability::scalar(property, second)?), tail)
         }
         _ => (None, rest),
     };
@@ -43,6 +48,15 @@ fn compare<'a>(p: &mut Value, parts: &[&'a str], is_variable: bool) -> Parse<Vec
     }
     p["operator"] = json!(op);
     p["v1"] = v1;
+    // 只有文字枚举的等值比较才改写，数字和历史规则的表达形式原样保留。
+    if *op == "="
+        && property.is_some_and(|v| v["list"].is_array())
+        && p["v1"].is_number()
+        && !literal(first).is_ok_and(|v| v.is_number())
+    {
+        p["operator"] = json!("include");
+        p["v1"] = json!([p["v1"]]);
+    }
     if let Some(v2) = v2 {
         p["v2"] = v2;
     }
@@ -66,20 +80,46 @@ fn device(node: &mut Value, alias: &str, args: &[&str], ctx: &Context) -> Parse<
     }
     let p = &mut node["props"];
     p["did"] = json!(did);
+    // 以操作类型决定查找的表。数字输入保持原有行为，原始规则不依赖规格即可回读。
+    let is_event = alias == "in"
+        && rest
+            .first()
+            .is_none_or(|s| *s == "preload" || s.starts_with("args="));
+    let (kind, sep, iid) = if alias == "do" {
+        ("do", ".a", "aiid")
+    } else if is_event {
+        ("event", ".e", "eiid")
+    } else {
+        (alias, "/", "piid")
+    };
+    let (siid, id, resolved) = if let Ok((siid, id)) = address(field, sep) {
+        (siid, id, None)
+    } else {
+        let item = capability::named(ctx.devices.get(&did).ok_or("找不到设备")?, field, kind)?;
+        (
+            item["siid"].as_u64().ok_or("能力缺少服务 ID")?,
+            item[iid].as_u64().ok_or("能力缺少 ID")?,
+            Some(item),
+        )
+    };
+    p["siid"] = json!(siid);
+    p[iid] = json!(id);
     if alias == "do" {
-        let (siid, aiid) = address(field, ".a")?;
-        let inputs = match rest {
-            [] => json!([]),
-            [input] => literal(input)?,
+        let inputs = match (rest, resolved) {
+            ([], Some(action)) if action["in"].as_array().is_some_and(|a| !a.is_empty()) => {
+                return Err("缺少动作输入参数");
+            }
+            ([], _) => json!([]),
+            ([input], Some(action)) if input.starts_with('{') => {
+                capability::action_inputs(action, input)?
+            }
+            ([input], _) => literal(input)?,
             _ => return Err("invalid action input"),
         };
-        p["siid"] = json!(siid);
-        p["aiid"] = json!(aiid);
         p["ins"] = inputs;
         return Ok(());
     }
-    if alias == "in" && field.contains(".e") {
-        let (siid, eiid) = address(field, ".e")?;
+    if is_event {
         let mut rest = rest.to_vec();
         let args = match rest.iter().position(|s| s.starts_with("args=")) {
             Some(i) => literal(&rest.remove(i)["args=".len()..])?,
@@ -92,20 +132,15 @@ fn device(node: &mut Value, alias: &str, args: &[&str], ctx: &Context) -> Parse<
         if !args.is_array() {
             return Err("event arguments must be an array");
         }
-        p["siid"] = json!(siid);
-        p["eiid"] = json!(eiid);
         p["preload"] = json!(preload);
         p["arguments"] = args;
         return Ok(());
     }
-    let (siid, piid) = address(field, "/")?;
-    p["siid"] = json!(siid);
-    p["piid"] = json!(piid);
-    let property = ctx.property(&did, siid, piid);
+    let property = resolved.or_else(|| ctx.property(&did, siid, id));
     let dtype = property.and_then(|v| v["dtype"].as_str());
     match (alias, rest) {
         ("in" | "get", parts) => {
-            let (preload, rest) = take(&compare(p, parts, false)?, "preload");
+            let (preload, rest) = take(&compare(p, parts, false, property)?, "preload");
             if !rest.is_empty() || (alias == "get" && preload) {
                 return Err("unexpected comparison argument");
             }
@@ -122,7 +157,9 @@ fn device(node: &mut Value, alias: &str, args: &[&str], ctx: &Context) -> Parse<
                 None => "int",
             });
         }
-        ("set", ["=", value]) if !value.starts_with('$') => p["value"] = literal(value)?,
+        ("set", ["=", value]) if !value.starts_with('$') => {
+            p["value"] = capability::scalar(property, value)?
+        }
         ("set", ["=", reference]) | ("getvar", [reference]) => {
             let (scope, id) = variable(reference, ctx)?;
             p["scope"] = json!(scope);
@@ -186,7 +223,7 @@ pub(super) fn head(id: &str, alias: &str, args: &[&str], ctx: &Context) -> Parse
             let p = &mut node["props"];
             p["id"] = json!(id);
             p["scope"] = json!(scope);
-            let (preload, rest) = take(&compare(p, parts, true)?, "preload");
+            let (preload, rest) = take(&compare(p, parts, true, None)?, "preload");
             if alias == "vget" && preload {
                 return Err("vget has no preload");
             }

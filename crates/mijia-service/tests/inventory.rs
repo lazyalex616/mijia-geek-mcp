@@ -314,3 +314,67 @@ fn broken_definition_constraints_are_not_silently_ignored() {
         assert!(mijia_service::inventory::normalize(&model).is_err());
     }
 }
+
+#[tokio::test]
+async fn device_filters_preserve_offline_unknown_and_failed_matches() {
+    use mijia_service::directory::{list, rooms};
+    let fake = Arc::new(Fake::default());
+    let inv = inventory(&fake, 1);
+    let prefs = json!({"devices":{"a":{"aliases":["测试灯"],"favorite":true}},"groups":{"d":{"filter":{"category":"照明"}},"s":{"dids":["a","gone"]}}});
+    let result = list(
+        &inv,
+        &prefs,
+        &json!({"group":"d","online":false,"query":"测试灯"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["count"], 1);
+    assert_eq!(result["devices"][0]["did"], "a");
+    assert!(fake.looked_up.lock().unwrap().is_empty());
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    let result = list(&inv, &prefs, &json!({"group":"s"})).await.unwrap();
+    assert_eq!(result["missingDids"], json!(["gone"]));
+    assert_eq!(result["count"], 1);
+    let data = rooms(inv.devices(&[]).await.unwrap().as_ref());
+    assert_eq!(
+        data["rooms"],
+        json!([{"name":"未分组","count":4,"online":2,"offline":1,"unreported":1}])
+    );
+    let result = list(&inv, &prefs, &json!({"capability":"write:2/1"}))
+        .await
+        .unwrap();
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["unresolved"].as_array().unwrap().len(), 2);
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    inv.refresh_devices().await.unwrap();
+    assert_eq!(fake.lists.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn stale_aliases_are_not_reassigned_and_ambiguous_candidates_are_identified() {
+    use mijia_rules::text::Context;
+    use mijia_service::directory::{annotate, resolve};
+    let mut ctx = Context::empty("Rdemo".parse().unwrap());
+    for id in ["主卧", "客厅"] {
+        ctx.devices
+            .insert(id.into(), json!({"name":"灯","roomName":id}));
+    }
+    let prefs = json!({"devices":{"gone":{"aliases":["灯"]}}});
+    assert!(resolve(&ctx, &prefs, "灯").is_err());
+    assert!(resolve(&ctx, &prefs, "\"主卧/灯\"").is_err());
+    let err = resolve(&ctx, &Value::Null, "灯").unwrap_err().to_string();
+    assert!(err.contains("主卧/灯") && err.contains("客厅/灯"));
+    let raw = json!({"modelName":"示例吸顶灯","urn":"urn:miot-spec-v2:device:light:01:test:1"});
+    let mut item = json!({"did":"a"});
+    annotate(&raw, &mut item, &Value::Null);
+    assert_eq!(item["categoryName"], "吸顶灯");
+    annotate(
+        &raw,
+        &mut item,
+        &json!({"devices":{"a":{"category":"我的分类"}}}),
+    );
+    assert_eq!(item["categoryName"], "我的分类");
+    let mut unknown = json!({"did":"x","properties":[{"name":"brightness"}]});
+    annotate(&json!({"name":"开关"}), &mut unknown, &Value::Null);
+    assert_eq!(unknown["category"], "other");
+}

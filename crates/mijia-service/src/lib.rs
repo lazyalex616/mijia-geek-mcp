@@ -1,12 +1,15 @@
 //! Application operations with injected hub, state and time interfaces.
 
 pub mod commit;
+pub mod directory;
 pub mod drafts;
 mod errors;
 pub mod gateway_url;
+pub mod health;
 pub mod inventory;
 pub mod plan;
 pub mod ports;
+pub mod preferences;
 pub mod query;
 pub use errors::{Error, Result};
 

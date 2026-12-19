@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub struct Fake {
     connected: AtomicBool,
     writer: tokio::sync::Mutex<()>,
-    storage: Mutex<[Option<Value>; 2]>,
+    storage: Mutex<[Option<Value>; 3]>,
     peer: Arc<Peer>,
 }
 
@@ -53,7 +53,7 @@ impl HubReader for Peer {
                     .map(|g| json!({"id":g["id"],"nodes":g["nodes"]}))
                     .ok_or(Error::Unavailable("rule")),
                 ReadMethod::GetDevList => Ok(
-                    json!({"devList":{"lamp":{"name":"Light","online":false,"urn":"urn:test:light"}}}),
+                    json!({"devList":{"lamp":{"name":"Light","online":false,"roomName":"卧室","model":"test.light.v1","urn":"urn:test:light"}}}),
                 ),
                 ReadMethod::GetVarScopeList => Ok(json!(["global"])),
                 ReadMethod::GetVarList => Ok(json!(
@@ -180,7 +180,7 @@ impl Models for Fake {
         assert_eq!(urn, "urn:test:light");
         Box::pin(async {
             Ok(Arc::new(
-                json!({"services":[{"iid":2,"description":"Light","properties":[{"iid":1,"format":"bool","description":"Power","access":["read","write","notify"]}]}]}),
+                json!({"services":[{"iid":2,"type":"urn:miot-spec-v2:service:light:123","description":"Light","properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:456","format":"bool","description":"Power","access":["read","write","notify"]},{"iid":2,"type":"urn:miot-spec-v2:property:brightness:222","format":"uint8","description":"Brightness","access":["read","write"],"unit":"percentage","value-range":[1,100,1]}]}]}),
             ))
         })
     }
