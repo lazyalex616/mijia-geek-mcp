@@ -1,11 +1,12 @@
-//! Xiaomi Home favorite positions for the pinned 3 Pro. Only MIoT 10.1
+//! Xiaomi Home favorite positions for the bound cameras. Only MIoT 10.1
 //! (the full favorite table) and 10.2 (the active index) are accessible here.
 //! The phone creates its own thumbnails. This module never changes cruise settings.
 
-use super::{Auth, B64, Client, CloudResult, Devices, LIST, authorized, verify_device};
+use super::{Auth, B64, Client, CloudResult, Devices, LIST, authorized, verify_bound};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 const GET: &str = "/miotspec/prop/get";
@@ -14,27 +15,67 @@ const INVALID: &str = "invalid camera preset arguments";
 const BAD_TABLE: &str = "camera preset table is missing or invalid";
 const CHANGED: &str = "camera presets changed during the operation";
 const REJECTED: &str = "camera rejected preset operation";
+const PROTECTED: &str = "cannot delete a preset reserved for automation";
+const CONFLICT: &str = "camera preset name or coordinates already exist";
+const NOT_FOUND: &str = "camera preset does not exist";
 const CAPACITY: u8 = 6;
 
 // A phone can also write this property. There is no server-side compare-and-swap.
 // Serialize local writes and check a fresh copy just before each mutation.
 static WRITER: Mutex<()> = Mutex::const_new(());
 
-/// Read the favorite table, activate an existing favorite, or append one.
-/// Both mutations default to a read-only preview.
+/// Compatibility entry point for the primary 3 Pro.
 pub async fn access(raw: &[u8], did: &str, op: &str, args: &Value) -> Result<Value, &'static str> {
-    let request = Request::parse(op, args)?;
-    let c = crate::camera::parse(raw, did)?;
+    access_bound(
+        raw,
+        did,
+        did,
+        mijia_service::commit::camera::MODEL,
+        op,
+        args,
+    )
+    .await
+}
+
+/// The binding and model come from trusted local configuration. All mutations
+/// default to preview. Destructive edits require the complete table revision.
+pub async fn access_bound(
+    raw: &[u8],
+    primary: &str,
+    did: &str,
+    model: &str,
+    op: &str,
+    args: &Value,
+) -> Result<Value, &'static str> {
+    if args.get("did").is_some_and(|id| id != did) {
+        return Err(INVALID);
+    }
+    let request = Request::parse(op, args, did == primary)?;
+    let c = crate::camera::binding(raw, primary, did, model)?;
     let (client, auth) = authorized(&c.account, &c.pass_token).await?;
     let devices: Devices = auth.request(&client, LIST, "{}").await?;
-    verify_device(&devices, did, &c.mac, c.ip)?;
+    verify_bound(&devices, did, model, &c.mac, c.ip)?;
     drop(c);
     let _guard = if request.execute {
         Some(WRITER.lock().await)
     } else {
         None
     };
-    run(&Cloud { client, auth }, did, request).await
+    run(
+        &Cloud {
+            client: &client,
+            auth: &auth,
+        },
+        did,
+        request,
+    )
+    .await
+}
+
+/// Only the parent cloud adapter can supply an existing, revalidated login.
+/// There is no operation argument or write path on this entry point.
+pub(super) async fn list_verified(client: &Client, auth: &Auth, did: &str) -> CloudResult<Value> {
+    Ok(read(&Cloud { client, auth }, did).await?.list())
 }
 
 enum Operation<'a> {
@@ -45,6 +86,19 @@ enum Operation<'a> {
         angle: i64,
         elevation: i64,
     },
+    Edit {
+        index: u8,
+        base_hash: &'a str,
+        change: Change<'a>,
+    },
+}
+
+enum Change<'a> {
+    Update {
+        name: Option<&'a str>,
+        position: Option<(i64, i64)>,
+    },
+    Delete,
 }
 
 struct Request<'a> {
@@ -53,8 +107,19 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    fn parse(op: &str, args: &'a Value) -> CloudResult<Self> {
+    fn parse(op: &str, args: &'a Value, primary: bool) -> CloudResult<Self> {
         let fields = args.as_object().ok_or(INVALID)?;
+        if fields.get("op").is_some_and(|value| value != op)
+            || fields.keys().any(|key| match key.as_str() {
+                "op" | "execute" | "did" => false,
+                "index" => !matches!(op, "goto" | "update" | "delete"),
+                "baseHash" => !matches!(op, "update" | "delete"),
+                "name" | "angle" | "elevation" => !matches!(op, "add" | "update"),
+                _ => true,
+            })
+        {
+            return Err(INVALID);
+        }
         let execute = match fields.get("execute") {
             None => false,
             Some(v) => v.as_bool().ok_or(INVALID)?,
@@ -65,31 +130,66 @@ impl<'a> Request<'a> {
                 .filter(|v| (1..=101).contains(v))
                 .ok_or(INVALID)
         };
+        let index = || {
+            args["index"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (1..=CAPACITY).contains(n))
+                .ok_or(INVALID)
+        };
+        let name = || {
+            let name = args["name"].as_str().ok_or(INVALID)?.trim();
+            // The app counts UTF-16 units and rejects emoji and punctuation.
+            if name.is_empty()
+                || name.encode_utf16().count() > 8
+                || !name
+                    .chars()
+                    .all(|c| c == ' ' || (c.len_utf16() == 1 && c.is_alphanumeric()))
+            {
+                return Err("use 1 to 8 letters, digits, or spaces for the preset name");
+            }
+            Ok(name)
+        };
         let operation = match op {
             "list" if !execute => Operation::List,
-            "goto" => {
-                let n = args["index"].as_u64().ok_or(INVALID)?;
-                let index = u8::try_from(n).map_err(|_| INVALID)?;
-                if !(1..=CAPACITY).contains(&index) {
-                    return Err(INVALID);
-                }
-                Operation::Goto(index)
-            }
-            "add" => {
-                let name = args["name"].as_str().ok_or(INVALID)?.trim();
-                // The app counts UTF-16 units and rejects emoji and punctuation.
-                if name.is_empty()
-                    || name.encode_utf16().count() > 8
-                    || !name
-                        .chars()
-                        .all(|c| c == ' ' || (c.len_utf16() == 1 && c.is_alphanumeric()))
-                {
-                    return Err("use 1 to 8 letters, digits, or spaces for the preset name");
-                }
-                Operation::Add {
-                    name,
-                    angle: coordinate("angle")?,
-                    elevation: coordinate("elevation")?,
+            "goto" => Operation::Goto(index()?),
+            "add" => Operation::Add {
+                name: name()?,
+                angle: coordinate("angle")?,
+                elevation: coordinate("elevation")?,
+            },
+            "update" | "delete" => {
+                let index = index()?;
+                let base_hash = args["baseHash"]
+                    .as_str()
+                    .filter(|s| {
+                        s.len() == 64
+                            && s.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    .ok_or("supply baseHash from the latest preset list")?;
+                let change = if op == "delete" {
+                    if index == 1 || (primary && index == 2) {
+                        return Err(PROTECTED);
+                    }
+                    Change::Delete
+                } else {
+                    let name = fields.contains_key("name").then(name).transpose()?;
+                    let position =
+                        if fields.contains_key("angle") || fields.contains_key("elevation") {
+                            Some((coordinate("angle")?, coordinate("elevation")?))
+                        } else {
+                            None
+                        };
+                    if name.is_none() && position.is_none() {
+                        return Err(INVALID);
+                    }
+                    Change::Update { name, position }
+                };
+                Operation::Edit {
+                    index,
+                    base_hash,
+                    change,
                 }
             }
             _ => return Err(INVALID),
@@ -144,6 +244,7 @@ struct Table {
     raw: String,
     rows: Vec<Preset>,
     active: Option<u8>,
+    hash: String,
 }
 
 impl Table {
@@ -162,11 +263,21 @@ impl Table {
         }
         rows.sort_by_key(|r| r.location);
         let active = active.filter(|index| rows.iter().any(|p| p.index == *index));
-        Ok(Self { raw, rows, active })
+        // Include opaque fields and array order, but not the independently
+        // changing active index. Object key order and whitespace are immaterial.
+        let mut canonical: Value = serde_json::from_str(&raw).map_err(|_| BAD_TABLE)?;
+        canonical.sort_all_objects();
+        let hash = hex::encode(Sha256::digest(canonical.to_string().as_bytes()));
+        Ok(Self {
+            raw,
+            rows,
+            active,
+            hash,
+        })
     }
 
     fn list(&self) -> Value {
-        let mut response = json!({"status":"ok", "presets":self.rows});
+        let mut response = json!({"status":"ok", "presets":self.rows, "baseHash": self.hash});
         if let Some(n) = self.active {
             response["activeIndex"] = json!(n);
         }
@@ -182,7 +293,7 @@ impl Table {
             .iter()
             .any(|p| p.name == name || (p.angle, p.elevation) == (angle, elevation))
         {
-            return Err("camera preset name or coordinates already exist");
+            return Err(CONFLICT);
         }
         let location = self
             .rows
@@ -218,6 +329,62 @@ impl Table {
             wire,
         ))
     }
+
+    fn row(&self, index: u8) -> CloudResult<&Preset> {
+        self.rows.iter().find(|p| p.index == index).ok_or(NOT_FOUND)
+    }
+
+    fn edit(&self, index: u8, change: Change<'_>) -> CloudResult<(Value, String)> {
+        let old = self.row(index)?;
+        // Display order is sorted by location. Locate the original array item
+        // by idx so sparse indices, order, zoom and firmware metadata survive.
+        let mut array: Vec<Value> = serde_json::from_str(&self.raw).map_err(|_| BAD_TABLE)?;
+        let slot = array
+            .iter()
+            .position(|v| v["idx"] == index)
+            .ok_or(BAD_TABLE)?;
+        let target = match change {
+            Change::Delete => {
+                array.remove(slot);
+                json!(old)
+            }
+            Change::Update { name, position } => {
+                let name = name.unwrap_or(&old.name);
+                let (angle, elevation) = position.unwrap_or((old.angle, old.elevation));
+                let rename = old.name != name;
+                let move_point = (angle, elevation) != (old.angle, old.elevation);
+                if !rename && !move_point {
+                    return Err("camera preset is unchanged");
+                }
+                if self.rows.iter().any(|p| {
+                    p.index != index
+                        && (p.name == name || (p.angle, p.elevation) == (angle, elevation))
+                }) {
+                    return Err(CONFLICT);
+                }
+                if rename {
+                    array[slot]["name"] = json!(B64.encode(name.as_bytes()));
+                }
+                if move_point {
+                    let pos = &mut array[slot]["pos"];
+                    *pos = if pos.is_string() {
+                        json!(format!("[{angle},{elevation}]"))
+                    } else {
+                        json!([angle, elevation])
+                    };
+                }
+                json!(Preset {
+                    index,
+                    location: old.location,
+                    name: name.to_owned(),
+                    angle,
+                    elevation
+                })
+            }
+        };
+        let wire = serde_json::to_string(&array).map_err(|_| BAD_TABLE)?;
+        Ok((target, wire))
+    }
 }
 
 // Compare all fields, tolerating JSON whitespace and object-key ordering.
@@ -247,19 +414,19 @@ trait Transport {
     async fn request(&self, endpoint: Endpoint, params: Value) -> CloudResult<Vec<Property>>;
 }
 
-struct Cloud {
-    client: Client,
-    auth: Auth,
+struct Cloud<'a> {
+    client: &'a Client,
+    auth: &'a Auth,
 }
 
-impl Transport for Cloud {
+impl Transport for Cloud<'_> {
     async fn request(&self, endpoint: Endpoint, params: Value) -> CloudResult<Vec<Property>> {
         let path = match endpoint {
             Endpoint::Read => GET,
             Endpoint::Write => SET,
         };
         self.auth
-            .request(&self.client, path, &params.to_string())
+            .request(self.client, path, &params.to_string())
             .await
     }
 }
@@ -302,14 +469,11 @@ async fn read(io: &impl Transport, did: &str) -> CloudResult<Table> {
 
 async fn run(io: &impl Transport, did: &str, request: Request<'_>) -> CloudResult<Value> {
     let before = read(io, did).await?;
+    let mut edit = None;
     let (piid, target, wire) = match request.operation {
         Operation::List => return Ok(before.list()),
         Operation::Goto(index) => {
-            let item = before
-                .rows
-                .iter()
-                .find(|p| p.index == index)
-                .ok_or("camera preset does not exist")?;
+            let item = before.row(index)?;
             (2_u8, json!(item), json!(index))
         }
         Operation::Add {
@@ -320,15 +484,36 @@ async fn run(io: &impl Transport, did: &str, request: Request<'_>) -> CloudResul
             let (item, raw) = before.append(name, angle, elevation)?;
             (1_u8, json!(item), Value::String(raw))
         }
+        Operation::Edit {
+            index,
+            base_hash,
+            change,
+        } => {
+            if before.hash != base_hash {
+                return Err(CHANGED);
+            }
+            let op = match &change {
+                Change::Update { .. } => "update",
+                Change::Delete => "delete",
+            };
+            edit = Some((op, before.row(index)?));
+            let (item, raw) = before.edit(index, change)?;
+            (1_u8, item, Value::String(raw))
+        }
     };
     let mut response = target.clone();
     response["preset"] = target;
+    if let Some((op, old)) = edit {
+        response["op"] = json!(op);
+        response["baseHash"] = json!(before.hash);
+        response["before"] = json!(old);
+    }
     if !request.execute {
         response["status"] = json!("preview");
         return Ok(response);
     }
     let latest = read(io, did).await?;
-    if !same_table(&before.raw, &latest.raw) {
+    if before.hash != latest.hash || !same_table(&before.raw, &latest.raw) {
         return Err(CHANGED);
     }
 
@@ -343,6 +528,7 @@ async fn run(io: &impl Transport, did: &str, request: Request<'_>) -> CloudResul
     };
     let status = match read(io, did).await {
         Ok(after) if piid == 1 && wire.as_str().is_some_and(|s| same_table(s, &after.raw)) => {
+            response["hash"] = json!(after.hash);
             "verified"
         }
         Ok(after) if piid == 2 && same_table(&latest.raw, &after.raw) => {
@@ -374,6 +560,10 @@ mod tests {
     const DID: &str = "42";
     const EXISTING: &str =
         r#"[{"idx":2,"location":4,"name":"QQ==","pos":"[10,20]","opaque":{"version":1.00}}]"#;
+    const SPARSE: &str = r#"[
+        {"idx":5,"location":9,"name":"Qg==","pos":"[30,40]","zar":17,"opaque":{"version":1.00}},
+        {"idx":1,"location":1,"name":"QQ==","pos":[10,20],"zar":1,"extra":true}
+    ]"#;
 
     struct Mock {
         replies: RefCell<VecDeque<CloudResult<Value>>>,
@@ -389,7 +579,7 @@ mod tests {
         }
 
         async fn call(&self, op: &str, args: Value) -> CloudResult<Value> {
-            let output = run(self, DID, Request::parse(op, &args)?).await;
+            let output = run(self, DID, Request::parse(op, &args, true)?).await;
             assert!(self.replies.borrow().is_empty());
             output
         }
@@ -431,6 +621,226 @@ mod tests {
         json!({"name":" B ", "angle":1, "elevation":101, "execute":true})
     }
 
+    fn edit_args() -> Value {
+        let table = Table::parse(SPARSE.to_owned(), None).unwrap();
+        json!({"index":5,"baseHash":table.hash})
+    }
+
+    #[test]
+    fn edit_requires_a_revision_and_a_valid_complete_patch() {
+        let valid = edit_args();
+        let hash = &valid["baseHash"];
+        for (op, args) in [
+            ("update", json!({"index":5,"name":"C"})),
+            ("delete", json!({"index":5})),
+            ("delete", json!({"index":5,"baseHash":"f".repeat(63)})),
+            ("delete", json!({"index":5,"baseHash":"Z".repeat(64)})),
+            ("delete", json!({"index":5,"baseHash":hash,"angle":51})),
+            ("update", edit_args()),
+            ("update", json!({"index":5,"baseHash":hash,"name":""})),
+            (
+                "update",
+                json!({"index":5,"baseHash":hash,"name":"C","angle":10}),
+            ),
+            ("update", json!({"index":5,"baseHash":hash,"elevation":55})),
+            (
+                "update",
+                json!({"index":5,"baseHash":hash,"angle":102,"elevation":1}),
+            ),
+            (
+                "update",
+                json!({"index":5,"baseHash":hash,"name":"C","zar":10}),
+            ),
+            (
+                "update",
+                json!({"index":5,"baseHash":hash,"name":"C","location":3}),
+            ),
+            (
+                "add",
+                json!({"baseHash":hash,"name":"C","angle":50,"elevation":60}),
+            ),
+        ] {
+            assert!(Request::parse(op, &args, true).is_err());
+        }
+        for primary in [false, true] {
+            for index in 1..=6 {
+                let args = json!({"index":index,"baseHash":hash,"execute":true});
+                if index == 1 || (primary && index == 2) {
+                    assert!(matches!(
+                        Request::parse("delete", &args, primary),
+                        Err(PROTECTED)
+                    ));
+                } else {
+                    assert!(Request::parse("delete", &args, primary).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revision_covers_opaque_data_without_depending_on_key_order_or_active_index() {
+        let before = Table::parse(SPARSE.into(), Some(1)).unwrap();
+        let mut rows: Value = serde_json::from_str(SPARSE).unwrap();
+        rows.sort_all_objects();
+        let reordered = Table::parse(rows.to_string(), Some(5)).unwrap();
+        assert_eq!(before.hash, reordered.hash);
+        rows[0]["zar"] = json!(18);
+        assert_ne!(
+            before.hash,
+            Table::parse(rows.to_string(), Some(1)).unwrap().hash
+        );
+    }
+
+    #[test]
+    fn editing_name_or_coordinates_preserves_the_other_field_and_wire_type() {
+        let before = Table::parse(SPARSE.into(), None).unwrap();
+        let (_, renamed) = before
+            .edit(
+                5,
+                Change::Update {
+                    name: Some("C"),
+                    position: None,
+                },
+            )
+            .unwrap();
+        let (_, moved) = before
+            .edit(
+                1,
+                Change::Update {
+                    name: None,
+                    position: Some((50, 60)),
+                },
+            )
+            .unwrap();
+        let mut expected: Value = serde_json::from_str(SPARSE).unwrap();
+        expected[0]["name"] = json!("Qw==");
+        assert_eq!(serde_json::from_str::<Value>(&renamed).unwrap(), expected);
+        expected[0]["name"] = json!("Qg==");
+        expected[1]["pos"] = json!([50, 60]);
+        assert_eq!(serde_json::from_str::<Value>(&moved).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn edit_previews_show_both_versions_and_do_not_write() {
+        let snap = snapshot(SPARSE, 1);
+        let inventory = Mock::new([Ok(snap.clone())])
+            .call("list", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(inventory["baseHash"], edit_args()["baseHash"]);
+        for (op, patch, name, x, y) in [
+            ("update", json!({"name":" C "}), "C", 30, 40),
+            ("update", json!({"angle":101,"elevation":1}), "B", 101, 1),
+            (
+                "update",
+                json!({"name":"D","angle":1,"elevation":101}),
+                "D",
+                1,
+                101,
+            ),
+            ("delete", json!({}), "B", 30, 40),
+        ] {
+            let mut args = edit_args();
+            args.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let mock = Mock::new([Ok(snap.clone())]);
+            let out = mock.call(op, args).await.unwrap();
+            assert_eq!(out["status"], "preview");
+            assert_eq!(out["baseHash"], inventory["baseHash"]);
+            assert_eq!(out["before"], inventory["presets"][1]);
+            assert_eq!(out["op"], op);
+            assert_eq!(
+                out["preset"],
+                json!({"index":5,"location":9,"angle":x,"elevation":y,"name":name})
+            );
+            assert!(mock.writes.borrow().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_duplicates_missing_targets_noops_and_stale_revisions() {
+        let current = snapshot(SPARSE, 0);
+        for patch in [
+            json!({"name":"A"}),
+            json!({"angle":10,"elevation":20}),
+            json!({"name":" B "}),
+            json!({"index":4,"name":"C"}),
+        ] {
+            let mock = Mock::new([Ok(current.clone())]);
+            let mut args = edit_args();
+            args.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            args["execute"] = json!(true);
+            assert!(mock.call("update", args).await.is_err());
+            assert!(mock.writes.borrow().is_empty());
+        }
+        let changed = snapshot(&SPARSE.replace("1.00", "7.25"), 0);
+        for op in ["update", "delete"] {
+            let mut args = edit_args();
+            if op == "update" {
+                args["name"] = json!("C");
+            }
+            let mock = Mock::new([Ok(changed.clone())]);
+            assert_eq!(mock.call(op, args.clone()).await, Err(CHANGED));
+            args["execute"] = json!(true);
+            for reads in [
+                vec![Ok(changed.clone())],
+                vec![Ok(current.clone()), Ok(changed.clone())],
+            ] {
+                let mock = Mock::new(reads);
+                assert_eq!(mock.call(op, args.clone()).await, Err(CHANGED));
+                assert!(mock.writes.borrow().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_preserves_order_zoom_and_unknown_fields_and_never_replays_on_timeout() {
+        let original: Vec<Value> = serde_json::from_str(SPARSE).unwrap();
+        for op in ["update", "delete"] {
+            let mut expected = original.clone();
+            let mut args = edit_args();
+            args["execute"] = json!(true);
+            if op == "update" {
+                args["name"] = json!("C");
+                args["angle"] = json!(66);
+                args["elevation"] = json!(55);
+                expected[0]["name"] = json!("Qw==");
+                expected[0]["pos"] = json!("[66,55]");
+            } else {
+                expected.remove(0);
+            }
+            let wire = serde_json::to_string(&expected).unwrap();
+            for (reply, after, status) in [
+                (Err("timeout"), Ok(snapshot(&wire, 1)), "verified"),
+                (Ok(ack(1)), Ok(snapshot(SPARSE, 1)), "unknown"),
+                (Ok(ack(1)), Err("timeout"), "unknown"),
+            ] {
+                let mock = Mock::new([
+                    Ok(snapshot(SPARSE, 1)),
+                    Ok(snapshot(SPARSE, 5)),
+                    reply,
+                    after,
+                ]);
+                let out = mock.call(op, args.clone()).await.unwrap();
+                assert_eq!(out["status"], status);
+                if status == "verified" {
+                    assert_eq!(out["hash"], Table::parse(wire.clone(), None).unwrap().hash);
+                } else {
+                    assert!(out.get("hash").is_none());
+                }
+                assert_eq!(
+                    *mock.writes.borrow(),
+                    vec![json!({"params":[
+                        {"did":DID,"siid":10,"piid":1,"value":wire}
+                    ]})]
+                );
+            }
+        }
+    }
+
     #[test]
     fn arguments_never_coerce_execution_or_allow_other_operations() {
         for (op, args) in [
@@ -446,7 +856,7 @@ mod tests {
             ("add", json!({"name":" ","angle":3,"elevation":80})),
             ("add", json!({"name":"abcdefgh9","angle":3,"elevation":80})),
         ] {
-            assert!(Request::parse(op, &args).is_err());
+            assert!(Request::parse(op, &args, true).is_err());
         }
     }
 
@@ -491,13 +901,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_list_reads_never_reuse_a_preset_table() {
+        let first = snapshot(EXISTING, 2);
+        let changed = snapshot(SPARSE, 5);
+        let io = Mock::new([Ok(first.clone()), Ok(changed.clone()), Err(BAD_TABLE)]);
+        for expected in [first, changed] {
+            let fresh = read(&io, DID).await.unwrap().list();
+            let normal = Mock::new([Ok(expected)])
+                .call("list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(fresh, normal);
+        }
+        assert!(read(&io, DID).await.is_err());
+        assert!(io.writes.borrow().is_empty());
+        assert!(io.replies.borrow().is_empty());
+    }
+
+    #[tokio::test]
     async fn list_and_previews_never_write() {
         let current = snapshot(EXISTING, 2);
         let mock = Mock::new([Ok(current.clone())]);
         let list = mock.call("list", json!({})).await.unwrap();
         assert_eq!(
             list,
-            json!({"status":"ok","activeIndex":2,"presets":[
+            json!({"status":"ok","activeIndex":2,"baseHash":Table::parse(EXISTING.to_owned(),None).unwrap().hash,"presets":[
                 {"name":"A","index":2,"location":4,"angle":10,"elevation":20}
             ]})
         );

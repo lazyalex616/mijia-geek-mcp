@@ -2,6 +2,7 @@
 pub mod alignment;
 mod display;
 mod read;
+mod return_signal;
 mod schedule;
 mod write;
 

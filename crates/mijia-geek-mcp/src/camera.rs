@@ -1,7 +1,13 @@
 //! Camera credentials are private deployment inputs. Read only on demand,
 //! never from a tool argument, and keep out of command lines and responses.
-use crate::{account::read, vision::Vision};
+use crate::{
+    account::read,
+    returns::{Report, Watch},
+    vision::Vision,
+};
+use mijia_gateway::cloud::activity;
 use mijia_mcp::tools::alignment::AlignmentPort;
+use mijia_service::commit::camera::MODEL;
 use mijia_service::{
     Error, Result,
     commit::camera::{CalibrationPort, Camera, Status},
@@ -29,6 +35,7 @@ impl VisualTarget {
 enum Calibration {
     Preview,
     Standard,
+    Guarded,
     Visual { target: VisualTarget, event_ms: u64 },
 }
 
@@ -36,6 +43,7 @@ pub struct Schedule {
     pub graph: mijia_mcp::tools::GraphId,
     pub hour: u8,
     pub minute: u8,
+    pub extra: Option<(u8, u8)>,
 }
 
 fn schedule(
@@ -48,16 +56,26 @@ fn schedule(
     };
     let (graph, hm) = value.split_once('@').ok_or(INVALID)?;
     let graph = graph.parse().map_err(|_| INVALID)?;
-    let (h, m) = hm.split_once(':').ok_or(INVALID)?;
-    if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
-        return Err(INVALID);
-    }
-    let hour = h.parse::<u8>().map_err(|_| INVALID)?;
-    let minute = m.parse::<u8>().map_err(|_| INVALID)?;
-    if hour > 23 || minute > 59 {
+    let (hm, extra) = hm.split_once(',').map_or((hm, None), |(a, b)| (a, Some(b)));
+    let parse_time = |hm: &str| -> std::result::Result<(u8, u8), &'static str> {
+        let (h, m) = hm.split_once(':').ok_or(INVALID)?;
+        if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        let hour = h.parse::<u8>().map_err(|_| INVALID)?;
+        let minute = m.parse::<u8>().map_err(|_| INVALID)?;
+        if hour > 23 || minute > 59 {
+            return Err(INVALID);
+        }
+        Ok((hour, minute))
+    };
+    let (hour, minute) = parse_time(hm)?;
+    let extra = extra.map(parse_time).transpose()?;
+    if extra == Some((hour, minute)) {
         return Err(INVALID);
     }
     Ok(Some(Schedule {
+        extra,
         graph,
         hour,
         minute,
@@ -67,11 +85,16 @@ fn schedule(
 pub struct Settings {
     pub vision: Option<Arc<Vision>>,
     pub schedule: Option<Schedule>,
+    pub watch: Option<Watch>,
+    peers: Vec<(String, String)>,
     path: PathBuf,
     did: String,
     visual_target: Option<VisualTarget>,
 }
 struct DirectCamera {
+    primary: String,
+    peers: Vec<(String, String)>,
+    report: Option<Report>,
     vision: Option<Arc<Vision>>,
     path: PathBuf,
     state: FileState,
@@ -87,14 +110,18 @@ impl Settings {
 
     pub fn bind(self, state: FileState) -> Result<Camera> {
         Camera::new(
-            self.did,
+            self.did.clone(),
             Box::new(DirectCamera {
+                primary: self.did,
+                peers: self.peers.clone(),
+                report: self.watch.map(|w| w.report),
                 vision: self.vision,
                 path: self.path,
                 state,
                 visual_target: self.visual_target,
             }),
-        )
+        )?
+        .with_peers(self.peers)
     }
 }
 
@@ -105,7 +132,22 @@ pub fn configured(
     let did = env("MIJIA_CAMERA_DID").unwrap_or_default();
     let vision = Vision::configured(&env, &did)?;
     let schedule = schedule(&env)?;
-    if path.is_empty() && did.is_empty() && schedule.is_none() {
+    let mut peers = Vec::new();
+    for (key, model) in [
+        ("MIJIA_CAMERA_ZOOM_DID", "xiaomi.camera.083ac1"),
+        ("MIJIA_CAMERA_MAX_DID", "xiaomi.camera.pc02"),
+    ] {
+        if let Some(id) = env(key).filter(|s| !s.is_empty()) {
+            peers.push((id, model.to_string()));
+        }
+    }
+    let graph = env("MIJIA_CAMERA_RETURN_GRAPH").filter(|v| !v.is_empty());
+    if path.is_empty()
+        && did.is_empty()
+        && schedule.is_none()
+        && peers.is_empty()
+        && graph.is_none()
+    {
         return Ok(None);
     }
     if !Path::new(&path).is_absolute()
@@ -118,7 +160,23 @@ pub fn configured(
             "set MIJIA_CAMERA_CREDENTIALS to an absolute file and MIJIA_CAMERA_DID to its decimal device ID",
         );
     }
+    let watch = if let Some(id) = graph {
+        if vision.as_ref().is_some_and(|v| v.automatic) {
+            return Err("disable automatic visual motion for guarded returns");
+        }
+        Some(Watch {
+            path: PathBuf::from(&path),
+            primary: did.clone(),
+            peers: peers.clone(),
+            graph: id.parse().map_err(|_| "invalid return graph")?,
+            report: Report::default(),
+        })
+    } else {
+        None
+    };
     Ok(Some(Settings {
+        watch,
+        peers,
         vision,
         schedule,
         path: PathBuf::from(path),
@@ -137,12 +195,44 @@ impl DirectCamera {
 
     async fn calibrate(&self, did: &str, trigger: Calibration) -> Result<Status> {
         let data = self.credentials().await?;
+        if matches!(trigger, Calibration::Guarded) {
+            if !self.report.as_ref().is_some_and(|r| r.ready(did)) {
+                return Ok(Status::Rejected);
+            }
+            let io = activity::open(&data, did, &[])
+                .await
+                .map_err(Error::Unavailable)?;
+            let now = mijia_service::ports::Clock::millis(&mijia_service::ports::WallClock);
+            if io
+                .last_visit(did, now)
+                .await
+                .map_err(Error::Unavailable)?
+                .is_some_and(|t| now.saturating_sub(t) < 90_000)
+            {
+                return Ok(Status::Rejected);
+            }
+        }
         let result = mijia_gateway::camera::connect(&data, did).await;
         drop(data);
         let mut session = result.map_err(Error::Unavailable)?;
         let reserved = match trigger {
             Calibration::Preview => return Ok(Status::Ready),
             Calibration::Standard => self.state.reserve_calibration().await?,
+            Calibration::Guarded => {
+                let position = session.position().await.map_err(Error::Unavailable)?;
+                let Some(report) = self.report.as_ref().filter(|r| r.ready(did)) else {
+                    return Ok(Status::Rejected);
+                };
+                if report.status(did)["position"] != coordinates(position) {
+                    return Ok(Status::Rejected);
+                }
+                self.state
+                    .reserve_visual_calibration(
+                        mijia_service::ports::Clock::millis(&mijia_service::ports::WallClock),
+                        VISUAL_COOLDOWN_MS,
+                    )
+                    .await?
+            }
             Calibration::Visual { target, event_ms } => {
                 // Confirm the camera did not move to the door view while the
                 // optical observation was being evaluated. Never reconnect
@@ -193,11 +283,67 @@ impl CalibrationPort for DirectCamera {
                     }
                 });
             }
+            if op == "activity" {
+                return Ok(self
+                    .report
+                    .as_ref()
+                    .ok_or(Error::Unavailable("camera monitor disabled"))?
+                    .status(did));
+            }
+            if let Some(report) = &self.report {
+                if op == "position"
+                    && let Some(channel) = report.channel(did)
+                {
+                    let pos = channel
+                        .lock()
+                        .await
+                        .position()
+                        .await
+                        .map_err(Error::Unavailable)?;
+                    return Ok(json!({"status":"ok","position":coordinates(pos)}));
+                }
+                if op == "list"
+                    && let Some(reader) = report.reader()
+                {
+                    return reader.list_presets(did).await.map_err(Error::Unavailable);
+                }
+            }
+            let model = if did == self.primary {
+                MODEL
+            } else {
+                self.peers
+                    .iter()
+                    .find(|(id, _)| id == did)
+                    .map(|(_, model)| model.as_str())
+                    .ok_or(Error::Invalid("unbound camera"))?
+            };
             let data = self.credentials().await?;
-            if matches!(op, "list" | "goto" | "add") {
-                return mijia_gateway::cloud::presets::access(&data, did, op, args)
+            if matches!(op, "list" | "goto" | "add" | "update" | "delete") {
+                return mijia_gateway::cloud::presets::access_bound(
+                    &data,
+                    &self.primary,
+                    did,
+                    model,
+                    op,
+                    args,
+                )
+                .await
+                .map_err(Error::Unavailable);
+            }
+            if did != self.primary {
+                if op != "position" {
+                    return Err(Error::Invalid("position query only"));
+                }
+                let reader =
+                    activity::open(&data, &self.primary, &[(did.to_string(), model.to_owned())])
+                        .await
+                        .map_err(Error::Unavailable)?;
+                let mut peer = reader
+                    .position_session(did)
                     .await
-                    .map_err(Error::Unavailable);
+                    .map_err(Error::Unavailable)?;
+                let current = peer.position().await.map_err(Error::Unavailable)?;
+                return Ok(json!({"status":"ok","position":coordinates(current)}));
             }
             let mut session = mijia_gateway::camera::connect(&data, did)
                 .await
@@ -241,6 +387,16 @@ impl CalibrationPort for DirectCamera {
         Box::pin(self.calibrate(did, trigger))
     }
 
+    fn scheduled_request<'a>(&'a self, did: &'a str) -> Operation<'a, Status> {
+        Box::pin(self.calibrate(
+            did,
+            if self.report.is_some() {
+                Calibration::Guarded
+            } else {
+                Calibration::Standard
+            },
+        ))
+    }
     fn visual_request<'a>(&'a self, did: &'a str, event_ms: u64) -> Operation<'a, Status> {
         let Some(target) = self.visual_target else {
             return Box::pin(async { Ok(Status::Rejected) });
@@ -256,6 +412,8 @@ mod tests {
     #[test]
     fn visual_position_guard_uses_both_axes_and_inclusive_limits() {
         let settings = Settings {
+            watch: None,
+            peers: vec![],
             vision: None,
             schedule: None,
             path: PathBuf::new(),
@@ -279,6 +437,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let port = DirectCamera {
+            primary: "101".to_owned(),
+            peers: vec![],
+            report: None,
             vision: None,
             path: root.path().join("missing"),
             visual_target: None,
@@ -294,6 +455,13 @@ mod tests {
     #[test]
     fn strict_schedule() {
         assert!(schedule(&|_| None).unwrap().is_none());
+        assert_eq!(
+            schedule(&|_| Some("demo@04:10,16:10".into()))
+                .unwrap()
+                .unwrap()
+                .extra,
+            Some((16, 10))
+        );
         let entry = schedule(&|_| Some("graph_demo@04:10".into()))
             .unwrap()
             .unwrap();
@@ -322,6 +490,9 @@ mod tests {
                 if matches!(
                     k,
                     "MIJIA_CAMERA_CALIBRATION"
+                        | "MIJIA_CAMERA_ZOOM_DID"
+                        | "MIJIA_CAMERA_MAX_DID"
+                        | "MIJIA_CAMERA_RETURN_GRAPH"
                         | "MIJIA_CAMERA_VISION_FILE"
                         | "MIJIA_CAMERA_AUTO_ALIGN"
                 ) {

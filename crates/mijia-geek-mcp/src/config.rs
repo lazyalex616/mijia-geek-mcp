@@ -115,6 +115,9 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MIJIA_LIVE_GATEWAY"
                 | "MIJIA_TRUSTED_HUB_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
+                | "MIJIA_CAMERA_ZOOM_DID"
+                | "MIJIA_CAMERA_MAX_DID"
+                | "MIJIA_CAMERA_RETURN_GRAPH"
                 | "MIJIA_CAMERA_VISION_FILE"
                 | "MIJIA_CAMERA_AUTO_ALIGN"
                 | "MIJIA_CAMERA_CREDENTIALS"
@@ -203,7 +206,10 @@ mod tests {
                 "MIJIA_LIVE_GATEWAY" => Some(value.to_string()),
                 "GATEWAY_URL" => Some("http://test.invalid".into()),
                 "MIJIA_TRUSTED_HUB_DID" => None,
-                "MIJIA_CAMERA_VISION_FILE"
+                "MIJIA_CAMERA_ZOOM_DID"
+                | "MIJIA_CAMERA_MAX_DID"
+                | "MIJIA_CAMERA_RETURN_GRAPH"
+                | "MIJIA_CAMERA_VISION_FILE"
                 | "MIJIA_CAMERA_AUTO_ALIGN"
                 | "MIJIA_CAMERA_CREDENTIALS"
                 | "MIJIA_CAMERA_DID"

@@ -141,11 +141,11 @@ off set 客厅吸顶灯 2/1 = false
     </tr>
     <tr>
       <td><code>mijia_camera_ptz</code></td>
-      <td>读取云台坐标，按方向点动，或用 <code>op=alignment</code> 只读检查画面偏移。可配置<a href="deploy/camera.md#归位后的视觉复核">归位后的视觉复核</a>。</td>
+      <td>三款相机可读电机坐标和 <code>op=activity</code> 静默归位状态。3 Pro 另支持点动和只读视觉复核。可配置<a href="deploy/camera.md#归位后的视觉复核">归位后的视觉复核</a>。</td>
     </tr>
     <tr>
       <td><code>mijia_camera_presets</code></td>
-      <td>查看、切换和追加米家常看位。新增保留原项目，切换按编号。写入默认预览。</td>
+      <td>查询、切换、新增、修改和删除米家常看位。写入默认预览，修改及删除校验整表版本，保护自动归位编号。</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

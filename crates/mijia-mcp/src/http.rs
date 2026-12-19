@@ -367,6 +367,12 @@ pub async fn serve_with_startup(
     let app = router(handler, options, token.clone());
     eprintln!("mijia-geek-mcp listening on {address}/mcp");
     ready();
+    // A streamable response sends small headers and SSE frames separately.
+    // Do not wait for the client's delayed ACK between those writes.
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.await;

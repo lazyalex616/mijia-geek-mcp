@@ -1,4 +1,4 @@
-//! Dedicated, outbound-only camera connection for a single configured 3 Pro.
+//! Dedicated, outbound-only camera connection for a pinned camera.
 //! Protocol interoperability based on go2rtc v1.9.14 (MIT, Alexey Khit).
 //! See licenses/go2rtc.txt. No arbitrary network destination or command input.
 use crate::cloud;
@@ -14,7 +14,18 @@ use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Peer {
+    did: String,
+    model: String,
+    ip: Ipv4Addr,
+    mac: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Credentials {
+    #[serde(default)]
+    peers: Vec<Peer>,
     pub(crate) account: String,
     pub(crate) pass_token: String,
     pub(crate) did: String,
@@ -57,6 +68,58 @@ pub(crate) fn parse(raw: &[u8], did: &str) -> Result<Credentials, &'static str> 
     {
         return Err(INVALID);
     }
+    if c.peers.len() > 2 {
+        return Err(INVALID);
+    }
+    for (i, p) in c.peers.iter().enumerate() {
+        if !matches!(
+            p.model.as_str(),
+            "xiaomi.camera.083ac1" | "xiaomi.camera.pc02"
+        ) || !p
+            .did
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == p.did)
+            || !p.ip.is_private()
+            || p.mac.len() != 17
+            || !p
+                .mac
+                .split(':')
+                .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || p.ip == c.ip
+            || p.did == c.did
+            || p.mac.eq_ignore_ascii_case(&c.mac)
+            || c.peers[..i].iter().any(|q| {
+                q.ip == p.ip
+                    || q.did == p.did
+                    || q.model == p.model
+                    || q.mac.eq_ignore_ascii_case(&p.mac)
+            })
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(c)
+}
+
+pub(crate) fn binding(
+    raw: &[u8],
+    primary: &str,
+    did: &str,
+    model: &str,
+) -> Result<Credentials, &'static str> {
+    let mut c = parse(raw, primary)?;
+    if c.did == did && c.model == model {
+        return Ok(c);
+    }
+    let p = c
+        .peers
+        .iter()
+        .find(|p| p.did == did && p.model == model)
+        .ok_or("no matching camera binding")?;
+    c.did = p.did.clone();
+    c.model = p.model.clone();
+    c.mac = p.mac.clone();
+    c.ip = p.ip;
     Ok(c)
 }
 
@@ -71,7 +134,17 @@ pub async fn connect(raw: &[u8], did: &str) -> Result<Connected, &'static str> {
         cloud::authorize(&c.account, &c.pass_token, did, &c.mac, c.ip, &public).await?;
     let ip = c.ip;
     drop(c);
-    session::connect(ip, secret, &public, &device, &sign)
+    open_session(ip, secret, &public, &device, &sign).await
+}
+
+pub(crate) async fn open_session(
+    ip: Ipv4Addr,
+    secret: StaticSecret,
+    public: &str,
+    device: &str,
+    sign: &str,
+) -> Result<Connected, &'static str> {
+    session::connect(ip, secret, public, device, sign)
         .await
         .map(Connected)
 }
@@ -96,6 +169,17 @@ impl Connected {
 mod tests {
     use super::*;
     const TEST: &str = r#"{"account":"41","pass_token":"local-only","did":"101","model":"chuangmi.camera.061a01","ip":"192.168.5.6","mac":"02:03:04:05:06:07"}"#;
+    #[test]
+    fn peer_requires_both_local_pins_and_unique_route() {
+        let with = TEST.replace("}",r#","peers":[{"did":"202","model":"xiaomi.camera.pc02","ip":"192.168.5.8","mac":"02:03:04:05:06:08"}]}"#);
+        let valid = |v: &str| binding(v.as_bytes(), "101", "202", "xiaomi.camera.pc02").is_ok();
+        assert!(valid(&with));
+        assert!(!valid(&with.replace("5.8", "5.6")));
+        assert!(!valid(&with.replace("pc02", "083ac1")));
+        assert!(!valid(&with.replace("202", "101")));
+        assert!(!valid(TEST));
+        assert!(binding(with.as_bytes(), "202", "101", MODEL).is_err());
+    }
     #[test]
     fn only_private_bound_credentials() {
         assert!(parse(TEST.as_bytes(), "101").is_ok());

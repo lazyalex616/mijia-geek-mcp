@@ -271,7 +271,13 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - `mijia_device_preferences` 的 `list`、`set_device`、`set_group` 和 `delete_group` 用于当前中枢的本地偏好。别名和组不改米家设备。只在用户要求时改变偏好。管理静态组使用 `dids`，动态组使用 `filter`。收藏使用显式 `favorite` 布尔值。成员缺失时不自动替换。
 - 一般健康检查用 `mijia_health_check`，需要关注运行中的自动化时使用 `enabledOnly=true`。默认不检查备份。`complete=false` 表示有数据未读全。`quietGraphs` 不能当作执行失败。优先说明受影响的设备、规则及卡片角色。
 
-## 3 Pro 云台校准
+## 云台校准与静默归位
+
+- 0.3.5 可显式绑定 3 Pro、4 变焦版和 4 Max AI。查坐标用 position，查独立静默倒计时用 activity。访问记录只有打开时间，不能用来判断观看结束。手机端纯数字裁切也可能无设备变化。
+- 常看位 list 返回整表版本 baseHash。update 和 delete 必须传 index、baseHash，先预览，执行前再次确认对象。保留所有 1 号位及主机 2 号位。更新视角后，旧视觉参考必须重新采集。不要手动写归位请求变量模拟事件。
+- 独立归位模式让网关保留门磁即时路径，移除周期强制归位。按设备检查 90 秒静默、门状态、常看位和连接。不要同时开启视觉自动控制。
+
+### 3 Pro 直连
 
 - 先检查登录并确认完整 DID 和型号。仅 `chuangmi.camera.061a01` 且服务端单独绑定的设备支持此通道。使用 `mijia_calibrate_camera` 时省略 `execute` 仅预检。
 - 只有用户明确允许云台大幅旋转和短暂离开原监控范围时才传 `execute=true`。一次操作只下发一次，`sent` 需另查画面，`unknown` 或超时不得重发。确认恢复时对比同一常看位置的固定参照物。

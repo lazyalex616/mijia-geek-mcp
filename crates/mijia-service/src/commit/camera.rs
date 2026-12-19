@@ -1,4 +1,4 @@
-//! One explicitly configured camera. Calibration has no readable postcondition
+//! One primary camera and optional individually configured peers. Calibration has no readable postcondition
 //! on the hub, so it must not enter graph recovery or replay.
 use super::{Coordinator, active_identity};
 use crate::{Error, Result, inventory::READ_TIMEOUT, ports::Operation};
@@ -25,6 +25,10 @@ pub trait CalibrationPort: Send + Sync {
         Box::pin(async { Err(Error::Unavailable("camera controls disabled")) })
     }
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status>;
+    /// A trusted timer may have an additional policy on the camera adapter.
+    fn scheduled_request<'a>(&'a self, did: &'a str) -> Operation<'a, Status> {
+        self.request(did, true)
+    }
     /// Only the local visual worker can supply an observation timestamp.
     /// Ports without a position guard must never fall back to a manual write.
     fn visual_request<'a>(&'a self, _did: &'a str, _event_ms: u64) -> Operation<'a, Status> {
@@ -34,12 +38,14 @@ pub trait CalibrationPort: Send + Sync {
 
 enum Trigger {
     Standard { execute: bool },
+    Scheduled,
     Visual { event_ms: u64 },
 }
 
 pub struct Camera {
     did: String,
     port: Box<dyn CalibrationPort>,
+    peers: Vec<(String, String)>,
 }
 
 impl Camera {
@@ -55,7 +61,39 @@ impl Camera {
         {
             return Err(Error::Invalid("MIJIA_CAMERA_DID"));
         }
-        Ok(Self { did, port })
+        Ok(Self {
+            did,
+            port,
+            peers: Vec::new(),
+        })
+    }
+
+    pub fn with_peers(mut self, peers: Vec<(String, String)>) -> Result<Self> {
+        for (i, (did, model)) in peers.iter().enumerate() {
+            if !matches!(
+                model.as_str(),
+                "xiaomi.camera.083ac1" | "xiaomi.camera.pc02"
+            ) || !did
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == *did)
+                || did == self.did()
+                || peers[..i].iter().any(|(d, m)| d == did || m == model)
+            {
+                return Err(Error::Invalid("camera peer"));
+            }
+        }
+        self.peers = peers;
+        Ok(self)
+    }
+
+    pub fn model(&self, did: &str) -> Option<&str> {
+        if did == self.did() {
+            return Some(MODEL);
+        }
+        self.peers
+            .iter()
+            .find(|(id, _)| id == did)
+            .map(|(_, model)| model.as_str())
     }
 }
 
@@ -66,9 +104,9 @@ impl Coordinator {
         did: &str,
         execute: bool,
     ) -> Result<(tokio::sync::MutexGuard<'_, ()>, Instant)> {
-        if did != camera.did {
-            return Err(Error::Invalid("仅允许指定摄像机的完整 DID"));
-        }
+        let model = camera
+            .model(did)
+            .ok_or(Error::Invalid("仅允许指定摄像机的完整 DID"))?;
         // Never queue a second physical action behind an in-flight request.
         let _turn = self
             .connections
@@ -93,7 +131,7 @@ impl Coordinator {
         let device = devices
             .get(did)
             .ok_or(Error::Unavailable("当前网关没有指定摄像机"))?;
-        if device["model"] != MODEL
+        if device["model"] != model
             || device
                 .get("did")
                 .is_some_and(|id| id != did && !id.as_u64().is_some_and(|n| n.to_string() == did))
@@ -112,9 +150,12 @@ impl Coordinator {
 
     pub async fn camera_control(&self, camera: &Camera, did: &str, args: &Value) -> Result<Value> {
         let execute = args["execute"] == true;
+        if did != camera.did() && matches!(args["op"].as_str(), Some("nudge" | "alignment")) {
+            return Err(Error::Invalid("此操作只支持绑定的 3 Pro"));
+        }
         match args["op"].as_str() {
-            Some("list" | "position" | "alignment") if !execute => (),
-            Some("nudge" | "add" | "goto") => (),
+            Some("list" | "position" | "alignment" | "activity") if !execute => (),
+            Some("nudge" | "add" | "goto" | "update" | "delete") => (),
             _ => return Err(Error::Invalid("camera operation")),
         }
         let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
@@ -137,6 +178,11 @@ impl Coordinator {
             .await
     }
 
+    pub async fn scheduled_calibration(&self, camera: &Camera) -> Result<Value> {
+        self.dispatch_calibration(camera, camera.did(), Trigger::Scheduled)
+            .await
+    }
+
     /// A local observation cannot select a different device or bypass the
     /// verified writer lease. Never expose this as an MCP request parameter.
     pub async fn visual_calibration(&self, camera: &Camera, event_ms: u64) -> Result<Value> {
@@ -150,10 +196,14 @@ impl Coordinator {
         did: &str,
         trigger: Trigger,
     ) -> Result<Value> {
+        if did != camera.did() {
+            return Err(Error::Invalid("云台校准直连仅支持绑定的 3 Pro"));
+        }
         let execute = !matches!(trigger, Trigger::Standard { execute: false });
         let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
         let request = match trigger {
             Trigger::Standard { execute } => camera.port.request(did, execute),
+            Trigger::Scheduled => camera.port.scheduled_request(did),
             Trigger::Visual { event_ms } => camera.port.visual_request(did, event_ms),
         };
         let status = match timeout_at(deadline, request).await {

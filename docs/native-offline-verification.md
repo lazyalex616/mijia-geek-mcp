@@ -124,7 +124,7 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.4
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.5
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 

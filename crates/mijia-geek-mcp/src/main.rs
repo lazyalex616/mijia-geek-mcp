@@ -3,6 +3,8 @@ mod bootstrap;
 mod camera;
 mod config;
 mod files;
+mod quiet;
+mod returns;
 mod vision;
 
 use config::Command;

@@ -1,0 +1,333 @@
+//! Keep movement local. A visit is evidence of a recent open, never a viewer count.
+use crate::{account::read, quiet::Quiet};
+use mijia_gateway::{
+    camera::Connected,
+    cloud::activity::{self, Reader, Sample},
+};
+use mijia_mcp::tools::{GraphId, Operations};
+use mijia_service::ports::{Clock, WallClock};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+
+const TICK: Duration = Duration::from_secs(2);
+const CLOUD_LIMIT: Duration = Duration::from_secs(4);
+const VALID: Duration = Duration::from_secs(8);
+const REFRESH: Duration = Duration::from_secs(30);
+
+#[derive(Default, Clone)]
+pub struct Report(
+    Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    Arc<Mutex<Links>>,
+);
+
+type Channel = tokio::sync::Mutex<Connected>;
+#[derive(Default)]
+struct Links {
+    reader: Weak<Reader>,
+    sessions: HashMap<String, Weak<Channel>>,
+}
+
+impl Report {
+    pub fn channel(&self, did: &str) -> Option<Arc<Channel>> {
+        self.1.lock().ok()?.sessions.get(did)?.upgrade()
+    }
+    pub fn reader(&self) -> Option<Arc<Reader>> {
+        self.1.lock().ok()?.reader.upgrade()
+    }
+    fn save(&self, did: &str, track: &Track, reading: Value) {
+        if let Ok(mut links) = self.1.lock()
+            && let Some(conn) = &track.session
+        {
+            links.sessions.insert(did.to_owned(), Arc::downgrade(conn));
+        }
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(did.to_owned(), (Instant::now(), reading));
+        }
+    }
+    pub fn status(&self, did: &str) -> Value {
+        if let Ok(map) = self.0.lock()
+            && let Some((at, v)) = map.get(did)
+            && at.elapsed() <= VALID
+        {
+            return v.clone();
+        }
+        json!({"status":"unknown","message":"没有新鲜样本，暂停归位。"})
+    }
+    pub fn ready(&self, did: &str) -> bool {
+        let v = self.status(did);
+        v["idle"] == true && v["atTarget"] == true && v["targetIndex"] == 1
+    }
+}
+
+#[derive(Clone)]
+pub struct Watch {
+    pub path: PathBuf,
+    pub primary: String,
+    pub peers: Vec<(String, String)>,
+    pub graph: GraphId,
+    pub report: Report,
+}
+
+#[derive(Default)]
+struct Track {
+    quiet: Quiet,
+    session: Option<Arc<Channel>>,
+    zoom_event: Option<u64>,
+    defer_until: Option<Instant>,
+    retry: Option<Instant>,
+    failures: u32,
+}
+
+impl Track {
+    async fn position(&mut self, io: &Reader, did: &str) -> Option<(i32, i32)> {
+        if self.retry.is_some_and(|t| t > Instant::now()) {
+            return None;
+        }
+        let conn = async {
+            if self.session.is_none() {
+                self.session = Some(Arc::new(Channel::new(io.position_session(did).await.ok()?)));
+            }
+            self.session.as_ref()?.lock().await.position().await.ok()
+        };
+        if let Ok(Some(p)) = timeout(CLOUD_LIMIT, conn).await {
+            self.failures = 0;
+            return Some(p);
+        }
+        // A timed-out stream may be mid-frame. Reconnect with bounded backoff.
+        self.session = None;
+        self.failures = self.failures.saturating_add(1);
+        self.retry = Some(Instant::now() + Duration::from_secs(15 << self.failures.min(4)));
+        None
+    }
+}
+
+impl Watch {
+    pub async fn run(self, ops: Arc<Operations>) {
+        let mut retry = 30;
+        loop {
+            let Some((generation, _, _)) = ops.return_state().await else {
+                sleep(TICK).await;
+                continue;
+            };
+            let file = self.path.clone();
+            let raw = tokio::task::spawn_blocking(move || read(&file)).await;
+            if let Ok(Ok(raw)) = raw {
+                let io = activity::open(&raw, &self.primary, &self.peers).await;
+                drop(raw);
+                if let Ok(io) = io {
+                    retry = 30;
+                    let io = Arc::new(io);
+                    if let Ok(mut links) = self.report.1.lock() {
+                        links.reader = Arc::downgrade(&io);
+                    }
+                    self.observe(&ops, generation, &io).await;
+                } else {
+                    eprintln!("camera return: authorization unavailable");
+                }
+            }
+            sleep(Duration::from_secs(retry)).await;
+            retry = (retry * 2).min(600);
+        }
+    }
+
+    async fn observe(&self, ops: &Operations, generation: u64, io: &Reader) {
+        let mut ids = vec![self.primary.as_str()];
+        ids.extend(self.peers.iter().map(|p| p.0.as_str()));
+        let mut tracks = vec![];
+        for _ in &ids {
+            tracks.push(Track::default());
+        }
+        let mut ticks = interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let start = Instant::now();
+        let mut props = HashMap::new();
+        let mut refreshed = None::<Instant>;
+        let mut errors = 0;
+        let mut online = false;
+        loop {
+            ticks.tick().await;
+            let Some((lease, stamp, hints)) = ops.return_state().await else {
+                return;
+            };
+            if lease != generation || start.elapsed() >= Duration::from_secs(6 * 3600) {
+                return;
+            }
+            // One batched cloud read. Accelerate when away, and always refresh
+            // before dispatch. The high frequency position queries stay on LAN.
+            let zoom_event = |did: &str| {
+                let offset = self
+                    .peers
+                    .iter()
+                    .find(|p| p.0 == did)
+                    .map(|p| if p.1 == "xiaomi.camera.083ac1" { 0 } else { 1 })?;
+                hints[offset]
+            };
+            let refresh = refreshed.is_none_or(|t| t.elapsed() >= REFRESH)
+                || ids.iter().zip(&tracks).any(|(id, t)| {
+                    needs_refresh(
+                        t,
+                        zoom_event(id),
+                        refreshed.map(|t| t.elapsed()).unwrap_or_default(),
+                    )
+                });
+            if refresh {
+                let Ok(Ok(samples)) = timeout(CLOUD_LIMIT, io.properties()).await else {
+                    refreshed = None;
+                    errors += 1;
+                    if errors >= 3 {
+                        return;
+                    }
+                    continue;
+                };
+                errors = 0;
+                props = samples;
+                refreshed = Some(Instant::now());
+            }
+            for (&did, track) in ids.iter().zip(&mut tracks) {
+                let pro = did == self.primary;
+                let index = if pro && stamp == 0 { 2 } else { 1 };
+                let Some(s) = props.get(did) else { continue };
+                let Some(&target) = s.targets.get(&index) else {
+                    continue;
+                };
+                let event = zoom_event(did);
+                let Some(pos) = track.position(io, did).await else {
+                    continue;
+                };
+                let now = Instant::now();
+                track.quiet.observe(now, pos, s.zoom, target, index);
+                if event.is_some() && track.zoom_event != event {
+                    // Even a quick zoom and reversal between two reads reprimes the timer.
+                    track.quiet.visit(now, Duration::ZERO);
+                    track.zoom_event = event;
+                }
+                self.report
+                    .save(did, track, report(track, pos, target, index, s));
+                if !refresh || !track.quiet.due(now) || track.defer_until.is_some_and(|t| now < t) {
+                    continue;
+                }
+                // If a graph is disabled or cloud history is unavailable,
+                // throttle read-only preflight. Never retry a dispatched signal.
+                track.defer_until = Some(now + REFRESH);
+                // A fresh open by any shared user extends the wait. A failed
+                // history lookup, stale position or moved lens prevents a write.
+                let wall = WallClock.millis();
+                let Ok(Ok(last)) = timeout(CLOUD_LIMIT, io.last_visit(did, wall)).await else {
+                    continue;
+                };
+                if let Some(t) = last {
+                    track.quiet.visit(
+                        Instant::now(),
+                        Duration::from_millis(wall.saturating_sub(t)),
+                    );
+                }
+                track.defer_until = None;
+                if !track.quiet.due(Instant::now()) {
+                    self.report
+                        .save(did, track, report(track, pos, target, index, s));
+                    continue;
+                }
+                let Some(final_pos) = track.position(io, did).await else {
+                    continue;
+                };
+                if final_pos != pos {
+                    track
+                        .quiet
+                        .observe(Instant::now(), final_pos, s.zoom, target, index);
+                    continue;
+                }
+                if !track.quiet.due(Instant::now()) || refreshed.is_none_or(|t| t.elapsed() > VALID)
+                {
+                    continue;
+                }
+                track.defer_until = Some(now + REFRESH);
+                let Some(expected) = (if pro { Some(stamp) } else { event }) else {
+                    continue;
+                };
+                let Some(ok) = ops
+                    .return_signal(&self.graph, generation, did, expected)
+                    .await
+                else {
+                    continue;
+                };
+                track.quiet.sent();
+                eprintln!(
+                    "camera return: {}",
+                    if ok {
+                        "signal confirmed"
+                    } else {
+                        "signal unconfirmed"
+                    }
+                );
+            }
+            if !online && tracks.iter().all(|t| t.session.is_some()) {
+                online = true;
+                eprintln!("camera return: observing {} cameras", ids.len());
+            }
+        }
+    }
+}
+
+fn needs_refresh(track: &Track, hint: Option<u64>, age: Duration) -> bool {
+    if hint.is_some() && hint != track.zoom_event {
+        return true;
+    }
+    let now = Instant::now();
+    let about_to_return = track.quiet.due(now + Duration::from_secs(3));
+    !track.quiet.home()
+        && track.session.is_some()
+        && track.defer_until.is_none_or(|t| now >= t)
+        && (about_to_return || age >= Duration::from_secs(10))
+}
+
+fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: &Sample) -> Value {
+    let now = Instant::now();
+    json!({"status":"ok","position":{"angle":pos.0,"elevation":pos.1},
+      "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
+      "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
+      "atTarget":track.quiet.home(),"idle":track.quiet.idle(now),"quietSeconds":90,
+      "remainingSeconds":track.quiet.remaining(now),"viewerState":"unknown"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zoom_notifications_wake_only_the_affected_sampler() {
+        let t = Track {
+            zoom_event: Some(123),
+            ..Track::default()
+        };
+        assert!(!needs_refresh(&t, Some(123), Duration::ZERO));
+        assert!(needs_refresh(&t, Some(124), Duration::ZERO));
+        assert!(!needs_refresh(&t, None, Duration::ZERO));
+    }
+    #[test]
+    fn scheduled_sweep_needs_fresh_closed_idle_sample() {
+        let r = Report::default();
+        assert!(!r.ready("101"));
+        for (age, index, home, idle, expected) in [
+            (0, 1, true, true, true),
+            (9, 1, true, true, false),
+            (0, 2, true, true, false),
+            (0, 1, false, true, false),
+            (0, 1, true, false, false),
+        ] {
+            r.0.lock().unwrap().insert(
+                "101".into(),
+                (
+                    Instant::now() - Duration::from_secs(age),
+                    json!({"idle":idle,"atTarget":home,"targetIndex":index}),
+                ),
+            );
+            assert_eq!(r.ready("101"), expected);
+            assert!(!r.ready("102"));
+        }
+    }
+}

@@ -80,7 +80,7 @@ impl Operations {
                 let result = tokio::select! {
                     biased;
                     _ = sleep_until(deadline) => return "unknown",
-                    reply = active.writer.calibrate_camera(camera, camera.did(), true) => reply,
+                    reply = active.writer.scheduled_calibration(camera) => reply,
                 };
                 return match result {
                     Ok(v) if v["status"] == "sent" => "sent",
@@ -266,9 +266,12 @@ mod tests {
 
     struct Port(Arc<Fake>);
     impl CalibrationPort for Port {
-        fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status> {
+        fn request<'a>(&'a self, _: &'a str, _: bool) -> Operation<'a, Status> {
+            panic!("timer used the manual calibration entry point")
+        }
+
+        fn scheduled_request<'a>(&'a self, did: &'a str) -> Operation<'a, Status> {
             assert_eq!(did, "101");
-            assert!(execute);
             self.0.attempts.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 match self.0.case {
@@ -280,6 +283,19 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn default_timer_adaptor_requests_execution_on_the_same_camera() {
+        struct Legacy;
+        impl CalibrationPort for Legacy {
+            fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status> {
+                assert_eq!(did, "101");
+                assert!(execute);
+                Box::pin(async { Ok(Status::Sent) })
+            }
+        }
+        assert_eq!(Legacy.scheduled_request("101").await.unwrap(), Status::Sent);
     }
 
     fn fixture(case: &'static str, wall: u64) -> (Arc<Operations>, Arc<Fake>) {

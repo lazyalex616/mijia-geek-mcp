@@ -4182,7 +4182,7 @@
     },
     {
       "name": "mijia_calibrate_camera",
-      "title": "校准小米智能摄像机 3 Pro 云台",
+      "title": "云台校准",
       "description": "仅允许服务端绑定的 chuangmi.camera.061a01，默认禁用。每次重新读取网关设备清单，核对完整 DID、型号和在线状态。省略 execute 或传 false 只向小米云核对设备并建立局域网摄像机会话，不转动云台。明确执行校准时传 true，要求可信网关，会使云台转动。ready 表示预检就绪，sent 只表示已下发，需查看实时画面确认到位。若返回 unknown，请核对画面，切勿自动重试。rejected 表示拒绝，cooldown 表示五分钟冷却中。",
       "inputSchema": {
         "type": "object",
@@ -4242,8 +4242,8 @@
     },
     {
       "name": "mijia_camera_ptz",
-      "title": "读取云台坐标或点动一次",
-      "description": "仅限绑定的 3 Pro。position 读取相机报告的水平和俯仰坐标，数值是设备内部刻度。nudge 指定 left、right、up 或 down，默认预览，execute=true 时仅发一次短按并尝试读回坐标。sent 不保证物理到位，unknown 时勿自动重发。不会编辑常看位。 alignment 只读检查当前关门位视觉偏差，输出 2960×1666 标尺下的 dx、dy，正值代表画面标记向右或向下。此操作不触发校准。",
+      "title": "云台坐标、归位状态与点动",
+      "description": "仅限显式绑定的 3 Pro、4 变焦版和 4 Max AI。activity 查看最近一次采样、归位目标和静默时间，无法判断谁在观看。nudge 和 alignment 限 3 Pro。position 读取相机报告的水平和俯仰坐标，数值是设备内部刻度。nudge 指定 left、right、up 或 down，默认预览，execute=true 时仅发一次短按并尝试读回坐标。sent 不保证物理到位，unknown 时勿自动重发。不会编辑常看位。 alignment 只读检查当前关门位视觉偏差，输出 2960×1666 标尺下的 dx、dy，正值代表画面标记向右或向下。此操作不触发校准。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4259,7 +4259,8 @@
             "enum": [
               "position",
               "nudge",
-              "alignment"
+              "alignment",
+              "activity"
             ]
           },
           "direction": {
@@ -4311,6 +4312,20 @@
             "properties": {
               "op": {
                 "const": "alignment"
+              },
+              "direction": false,
+              "execute": {
+                "const": false
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "activity"
               },
               "direction": false,
               "execute": {
@@ -4402,8 +4417,8 @@
     },
     {
       "name": "mijia_camera_presets",
-      "title": "读取、新增或切换相机常看位置",
-      "description": "仅限绑定的 3 Pro。list 读取米家常看位编号、名称和设备坐标。goto 按 index 切换。add 根据 name、angle、elevation 追加常看位，最多 6 个，拒绝重名、重复坐标和覆盖。写入前请先预览，仅 execute=true 执行。verified 表示已回读设备属性，仍需看画面确认物理位置。unknown 时先重新读表，不自动重发。",
+      "title": "管理摄像机常看位",
+      "description": "支持绑定的 3 Pro、4 变焦版和 4 Max AI。list 读取米家常看位编号、名称、设备坐标和表版本 baseHash。update 和 delete 需同时传 index 及 baseHash。更新可改名或同时改两个坐标，保留倍率。禁止删除 1 号位及 3 Pro 的 2 号位。goto 按 index 切换。add 根据 name、angle、elevation 追加常看位，最多 6 个，拒绝重名、重复坐标和覆盖。写入前请先预览，仅 execute=true 执行。verified 表示已回读设备属性，仍需看画面确认物理位置。unknown 时先重新读表，不自动重发。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4419,7 +4434,9 @@
             "enum": [
               "list",
               "goto",
-              "add"
+              "add",
+              "update",
+              "delete"
             ]
           },
           "index": {
@@ -4446,6 +4463,10 @@
             "type": "boolean",
             "default": false,
             "description": "默认仅预览。实际移动或写入需显式传 true。"
+          },
+          "baseHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
           }
         },
         "required": [
@@ -4464,7 +4485,8 @@
               "elevation": false,
               "execute": {
                 "const": false
-              }
+              },
+              "baseHash": false
             },
             "required": [
               "op"
@@ -4477,7 +4499,8 @@
               },
               "name": false,
               "angle": false,
-              "elevation": false
+              "elevation": false,
+              "baseHash": false
             },
             "required": [
               "op",
@@ -4489,13 +4512,62 @@
               "op": {
                 "const": "add"
               },
-              "index": false
+              "index": false,
+              "baseHash": false
             },
             "required": [
               "op",
               "name",
               "angle",
               "elevation"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "update"
+              }
+            },
+            "required": [
+              "op",
+              "index",
+              "baseHash"
+            ],
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "angle",
+                  "elevation"
+                ]
+              }
+            ],
+            "dependencies": {
+              "angle": [
+                "elevation"
+              ],
+              "elevation": [
+                "angle"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "delete"
+              },
+              "name": false,
+              "angle": false,
+              "elevation": false
+            },
+            "required": [
+              "op",
+              "index",
+              "baseHash"
             ]
           }
         ],

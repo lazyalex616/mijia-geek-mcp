@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 use mijia_service::commit::camera::MODEL;
 use mijia_service::{Error, ports::LoginCode};
 
+pub mod activity;
 pub mod presets;
 
 const LOGIN: &str = "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio";
@@ -151,6 +152,15 @@ struct Device {
 }
 
 fn verify_device(devices: &Devices, did: &str, mac: &str, ip: Ipv4Addr) -> CloudResult<()> {
+    verify_bound(devices, did, MODEL, mac, ip)
+}
+fn verify_bound(
+    devices: &Devices,
+    did: &str,
+    model: &str,
+    mac: &str,
+    ip: Ipv4Addr,
+) -> CloudResult<()> {
     let expected = parse_mac(mac).ok_or(DEVICE)?;
     let mut found = devices
         .list
@@ -158,7 +168,7 @@ fn verify_device(devices: &Devices, did: &str, mac: &str, ip: Ipv4Addr) -> Cloud
         .filter(|d| d.did.as_deref() == Some(did));
     let device = found.next().ok_or(DEVICE)?;
     if found.next().is_some()
-        || device.model.as_deref() != Some(MODEL)
+        || device.model.as_deref() != Some(model)
         || device.mac.as_deref().and_then(parse_mac) != Some(expected)
         || device.localip.as_deref().and_then(|s| s.parse().ok()) != Some(ip)
     {
