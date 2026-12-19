@@ -83,15 +83,38 @@ pub struct Watch {
 struct Track {
     quiet: Quiet,
     traffic: Guard,
+    relay: crate::relay_guard::RelayGuard,
     wan: State,
     session: Option<Arc<Channel>>,
+    last_pose: Option<PoseRead>,
     zoom_event: Option<u64>,
     defer_until: Option<Instant>,
     retry: Option<Instant>,
     failures: u32,
 }
 
+#[derive(Clone, Copy)]
+struct PoseRead {
+    time: Instant,
+    index: u8,
+    target: (i32, i32, u8),
+    position: (i32, i32),
+}
 impl Track {
+    fn recent(&self, now: Instant, target: (i32, i32, u8), index: u8) -> Option<PoseRead> {
+        let last = self.last_pose?;
+        let interval = if self.quiet.home() {
+            REFRESH
+        } else if self.quiet.remaining(now) > 8 {
+            Duration::from_secs(8)
+        } else {
+            TICK
+        };
+        (last.target == target
+            && last.index == index
+            && now.checked_duration_since(last.time)? < interval)
+            .then_some(last)
+    }
     fn traffic_hold(&mut self, state: State, now: Instant) -> bool {
         let held = matches!(state, State::Viewing | State::Unknown);
         // Count ninety seconds from the first clear reading after the hold.
@@ -104,7 +127,12 @@ impl Track {
     async fn check_traffic(&mut self, feed: &Viewers, did: &str) -> bool {
         let snapshot = feed.read().await;
         let now = Instant::now();
-        let state = self.traffic.update(&snapshot, did, now);
+        let raw = self.traffic.update(&snapshot, did, now);
+        let state = if snapshot.relay_enabled() {
+            self.relay.update(snapshot.pair(did), raw, now)
+        } else {
+            raw
+        };
         self.traffic_hold(state, now)
     }
     async fn position(&mut self, io: &Reader, did: &str) -> Option<(i32, i32)> {
@@ -219,10 +247,36 @@ impl Watch {
                     continue;
                 };
                 let event = zoom_event(did);
+                // The primary camera refused phone video with two active video
+                // paths plus our idle motor connection. Do not reserve a slot.
+                let shared = pro && self.viewers.relay_enabled();
+                if shared {
+                    track.quiet.share_slot();
+                    if let Some(last) = track.recent(Instant::now(), target, index) {
+                        track.check_traffic(&self.viewers, did).await;
+                        self.report.save(
+                            did,
+                            track,
+                            report(track, last.position, target, index, s),
+                        );
+                        continue;
+                    }
+                }
                 let Some(pos) = track.position(io, did).await else {
+                    track.last_pose = None;
+                    track.check_traffic(&self.viewers, did).await;
                     continue;
                 };
+                if shared {
+                    track.session = None;
+                }
                 let now = Instant::now();
+                track.last_pose = Some(PoseRead {
+                    time: now,
+                    index,
+                    target,
+                    position: pos,
+                });
                 track.quiet.observe(now, pos, s.zoom, target, index);
                 if event.is_some() && track.zoom_event != event {
                     // Even a quick zoom and reversal between two reads reprimes the timer.
@@ -263,7 +317,11 @@ impl Watch {
                 let Some(final_pos) = track.position(io, did).await else {
                     continue;
                 };
+                if shared {
+                    track.session = None;
+                }
                 if final_pos != pos {
+                    track.last_pose = None;
                     track
                         .quiet
                         .observe(Instant::now(), final_pos, s.zoom, target, index);
@@ -300,7 +358,7 @@ impl Watch {
                     }
                 );
             }
-            if !online && tracks.iter().all(|t| t.session.is_some()) {
+            if !online && tracks.iter().all(|t| t.last_pose.is_some()) {
                 online = true;
                 eprintln!("camera return: observing {} cameras", ids.len());
             }
@@ -315,7 +373,7 @@ fn needs_refresh(track: &Track, hint: Option<u64>, age: Duration) -> bool {
     let now = Instant::now();
     let about_to_return = track.quiet.due(now + Duration::from_secs(3));
     !track.quiet.home()
-        && track.session.is_some()
+        && track.last_pose.is_some()
         && track.defer_until.is_none_or(|t| now >= t)
         && (about_to_return || age >= Duration::from_secs(10))
 }
@@ -328,7 +386,7 @@ fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: 
         State::Unknown => "unknown",
         State::Viewing => "likelyViewing",
     };
-    json!({"status":"ok","wanState":wan,"returnHeld":matches!(track.wan,State::Viewing|State::Unknown),"position":{"angle":pos.0,"elevation":pos.1},
+    json!({"status":"ok","positionAgeSeconds":track.last_pose.map(|l|l.time.elapsed().as_secs()),"wanState":wan,"wanBytesPerSecond":track.relay.rates.map(|v|v.0),"relayBytesPerSecond":track.relay.rates.map(|v|v.1),"returnHeld":matches!(track.wan,State::Viewing|State::Unknown),"position":{"angle":pos.0,"elevation":pos.1},
       "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
       "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
       "atTarget":track.quiet.home(),"idle":track.quiet.idle(now),"quietSeconds":90,
@@ -356,6 +414,38 @@ mod tests {
                 t.quiet.sent();
             }
         }
+    }
+    #[test]
+    fn a_changed_target_or_elapsed_interval_forces_a_fresh_read() {
+        let mut track = Track::default();
+        let now = Instant::now();
+        let target = (25, 46, 10);
+        track.quiet.share_slot();
+        track.quiet.observe(now, (25, 46), None, target, 1);
+        track.last_pose = Some(PoseRead {
+            time: now,
+            index: 1,
+            target,
+            position: (25, 46),
+        });
+        assert!(
+            track
+                .recent(now + Duration::from_secs(29), target, 1)
+                .is_some()
+        );
+        assert!(
+            track
+                .recent(now + Duration::from_secs(30), target, 1)
+                .is_none()
+        );
+        assert!(track.recent(now, (20, 46, 10), 1).is_none());
+        assert!(track.recent(now, target, 2).is_none());
+        track.quiet.observe(now, (35, 46), None, target, 1);
+        assert!(
+            track
+                .recent(now + Duration::from_secs(8), target, 1)
+                .is_none()
+        );
     }
     #[test]
     fn zoom_notifications_wake_only_the_affected_sampler() {

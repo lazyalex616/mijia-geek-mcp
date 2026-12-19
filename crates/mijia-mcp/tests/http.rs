@@ -280,6 +280,10 @@ async fn traffic_is_a_separate_opt_in_signed_meter_only() {
     for (req, expected) in [
         (send(path, "hub.invalid", &tag), StatusCode::NO_CONTENT),
         (
+            send("/internal/camera-relay", "hub.invalid", &tag),
+            StatusCode::NOT_FOUND,
+        ),
+        (
             send(path, "hub.invalid", "missing"),
             StatusCode::UNAUTHORIZED,
         ),

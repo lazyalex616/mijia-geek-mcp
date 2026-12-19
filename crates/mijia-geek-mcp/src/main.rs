@@ -7,6 +7,7 @@ mod files;
 mod prewarm;
 mod profile;
 mod quiet;
+mod relay_guard;
 mod returns;
 mod viewers;
 mod vision;

@@ -398,3 +398,7 @@ deploy/       常驻服务脚本与 Docker，见 deploy/README.md
 ## 致谢
 
 [Model Context Protocol](https://modelcontextprotocol.io/)
+
+### 摄像机预览与外网观看保护
+
+可选的电视预览预热和独立的外网、远端分析流量计量见[部署说明](deploy/camera.md)。0.5.3 可在归位前扣除已登记远端分析流。流量只提供推测性保护，不能据此统计观看人数或判断 Wi-Fi 直连已经结束。

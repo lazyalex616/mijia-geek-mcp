@@ -172,3 +172,9 @@ MCP 每七秒读取一次信号。仅处理已绑定网关、相机和启用规�
 | `samples` | 2 至 12 个模板，至少一项是基准归位画面，一项是开门画面作为排除对照 |
 
 每个模板取自同一张缩放到 1480×833 的灰度图。选两处互不重合、稳定且对比明显的固定细节，避开活动门、人物、时间水印和屏幕。`home` 为布尔值，指明是否为关门视角。`anchor` 与 `check` 分别为两个图块中心。主标记 `mark` 为 42×50，辅助标记 `seal` 为 42×58，均按行存为一维灰度字节数组。不同光照或不同偏移的模板记录相同物理标记在样本中的实际位置。若移动相机或改变预设，先关闭自动模式，重新选取基准并验证。
+
+## Remote video workers (0.5.3)
+
+A second optional [signed meter](camera_traffic/README.md#remote-relay-accounting) accounts for a known remote relay, separately per camera. Check `wanBytesPerSecond` and `relayBytesPerSecond` on activity responses. Both are estimates averaged over a recent interval. Relay accounting uses an extra read-only transport key, with no Go or camera account required on the receiver for this extra input.
+
+When this extra relay is configured, the 3 Pro releases the control connection after each query to leave space for a phone. While parked it samples at intervals up to 30 seconds. After it notices movement it samples about every eight seconds, increasing frequency for the final check. A change of target forces a new read. Activity responses expose `positionAgeSeconds`. An explicit position query still requests a live read. Missing control samples suspend return until the camera is accessible again. Scheduled calibration still compares a new live motor position before dispatch.

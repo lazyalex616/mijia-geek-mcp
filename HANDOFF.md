@@ -24,3 +24,5 @@ Saved nodes may retain special characters. Edits preserve original IDs. A graph 
 Pending operations belong to one hub and one operation ID. Read back the affected resources before deciding the outcome. A removed graph with an already empty scope can settle through reads. A nonempty scope is reported and retained. A dormant draft lock is eligible for cleanup only when the matching record is absent, the file is empty, and the store and file locks establish exclusive ownership. The stable document and writer locks are intentional.
 
 For rollback use a verified prior Rust image, preserve the volume, settle pending writes on the original hub and keep one writer. Never roll back by mutating live rules or variables.
+
+Camera update 0.5.3 adds two independently signed, opt-in traffic meters and releases the primary control session between samples when the remote meter is enabled. The server never receives the router administration token. Preserve both private mounts and the existing local reader. See [camera deployment](deploy/camera.md) for limits, diagnostics and rollback.

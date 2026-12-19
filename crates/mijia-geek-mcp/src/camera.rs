@@ -143,6 +143,10 @@ pub fn configured(
         }
     }
     let key_path = env("MIJIA_CAMERA_TRAFFIC_KEY").filter(|s| !s.is_empty());
+    let relay_key = env("MIJIA_CAMERA_RELAY_KEY").filter(|s| !s.is_empty());
+    if relay_key.is_some() && key_path.is_none() {
+        return Err("camera relay requires a WAN meter");
+    }
     let prewarm = env("MIJIA_CAMERA_PREWARM").filter(|s| !s.is_empty());
     if let Some(name) = &prewarm {
         crate::prewarm::validate(name)?;
@@ -176,7 +180,12 @@ pub fn configured(
         let viewers = if let Some(key) = key_path {
             let mut allowed = vec![did.clone()];
             allowed.extend(peers.iter().map(|(d, _)| d.clone()));
-            crate::viewers::Viewers::configured(Path::new(&key), &allowed)?
+            let feed = crate::viewers::Viewers::configured(Path::new(&key), &allowed)?;
+            if let Some(path) = relay_key {
+                feed.with_relay(Path::new(&path), &allowed)?
+            } else {
+                feed
+            }
         } else {
             crate::viewers::Viewers::default()
         };
@@ -511,6 +520,7 @@ mod tests {
                     "MIJIA_CAMERA_CALIBRATION"
                         | "MIJIA_CAMERA_ZOOM_DID"
                         | "MIJIA_CAMERA_MAX_DID"
+                        | "MIJIA_CAMERA_RELAY_KEY"
                         | "MIJIA_CAMERA_TRAFFIC_KEY"
                         | "MIJIA_CAMERA_PREWARM"
                         | "MIJIA_CAMERA_RETURN_GRAPH"

@@ -19,3 +19,8 @@
 
 先查 `mijia capabilities 设备 --json` 的授权、list、范围和编号。不同型号的夜视开关枚举方向可能相反。3 Pro 的两个 HDR 端口和门铃的两个铃声端口都需要精确服务与属性编号。人形追踪仅支持单项授权，可能转动镜头。不要尝试录像、隐私、摄像头电源、麦克风或重置操作。原有云台归位和校准走独立通道。
 - 0.5.2 可接收签名的外网上行计数。activity 返回 wanState 和 returnHeld。likelyViewing 表示疑似观看，quiet 只表示外网信号安静。未知或过期暂停普通归位，恢复后重新计时。门磁和原生定时校准仍独立执行。已有电视转码流可选预热，不影响原始画质路径。
+
+## 0.5.3 远端分析流量
+
+- 有独立远端视频任务时，先核对 activity 中的 wanBytesPerSecond、relayBytesPerSecond 和 returnHeld。上行余量只能提示可能在看。计数重置、失联或采样过期时等待有效样本，不手工触发归位。
+- 启用远端转发计量时，3 Pro 空闲不占用控制连接。读取 positionAgeSeconds 确认坐标的采样时间，需要实时值用 position。

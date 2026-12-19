@@ -58,7 +58,11 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let prewarm = camera.as_ref().and_then(|cfg| cfg.prewarm.clone());
     let monitor = camera.as_ref().and_then(|cfg| cfg.watch.clone());
     let options = match (options, monitor.as_ref().filter(|w| w.viewers.enabled())) {
-        (Some(options), Some(w)) => Some(options.with_traffic(Arc::new(w.viewers.clone()))),
+        (Some(options), Some(w)) => Some(
+            options
+                .with_traffic(Arc::new(w.viewers.clone()))
+                .with_camera_relay(w.viewers.relay()),
+        ),
         (None, Some(_)) => return Err(std::io::Error::other("camera traffic requires HTTP")),
         (options, None) => options,
     };

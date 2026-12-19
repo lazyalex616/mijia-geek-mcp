@@ -141,6 +141,7 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MIJIA_CAMERA_CALIBRATION"
                 | "MIJIA_CAMERA_ZOOM_DID"
                 | "MIJIA_CAMERA_MAX_DID"
+                | "MIJIA_CAMERA_RELAY_KEY"
                 | "MIJIA_CAMERA_TRAFFIC_KEY"
                 | "MIJIA_CAMERA_PREWARM"
                 | "MIJIA_CAMERA_RETURN_GRAPH"
@@ -237,6 +238,7 @@ mod tests {
                 "MIJIA_TRUSTED_HUB_DID" => None,
                 "MIJIA_CAMERA_ZOOM_DID"
                 | "MIJIA_CAMERA_MAX_DID"
+                | "MIJIA_CAMERA_RELAY_KEY"
                 | "MIJIA_CAMERA_TRAFFIC_KEY"
                 | "MIJIA_CAMERA_PREWARM"
                 | "MIJIA_CAMERA_RETURN_GRAPH"

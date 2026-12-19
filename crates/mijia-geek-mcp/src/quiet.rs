@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_secs(90);
 const MAX_GAP: Duration = Duration::from_secs(15);
+const REFRESH_HOME: Duration = Duration::from_secs(31);
 const FRESH: Duration = Duration::from_secs(8);
 
 #[derive(PartialEq, Eq)]
@@ -24,10 +25,23 @@ struct Observation {
 
 #[derive(Default)]
 pub(crate) struct Quiet {
+    shared: bool,
     observation: Option<Observation>,
 }
 
 impl Quiet {
+    pub(crate) fn share_slot(&mut self) {
+        self.shared = true;
+    }
+    // A cached home observation can never trigger a preset return. A
+    // scheduled calibration separately reads and compares the live position.
+    fn max_gap(&self) -> Duration {
+        if self.shared && self.home() {
+            Duration::from_secs(39)
+        } else {
+            MAX_GAP
+        }
+    }
     pub(crate) fn observe(
         &mut self,
         now: Instant,
@@ -36,6 +50,7 @@ impl Quiet {
         target: (i32, i32, u8),
         index: u8,
     ) {
+        let allowed = self.max_gap();
         let pose = Pose {
             position,
             zoom,
@@ -47,7 +62,7 @@ impl Quiet {
         {
             // A gap invalidates continuity, but cannot prove that the camera
             // moved. Preserve the dispatch latch for this unchanged pose.
-            if now < o.last_event || now.saturating_duration_since(o.sampled) > MAX_GAP {
+            if now < o.last_event || now.saturating_duration_since(o.sampled) > allowed {
                 o.since = now;
             }
             o.sampled = now;
@@ -80,7 +95,7 @@ impl Quiet {
         let Some(o) = &self.observation else {
             return QUIET.as_secs();
         };
-        if now < o.last_event || now.saturating_duration_since(o.sampled) > MAX_GAP {
+        if now < o.last_event || now.saturating_duration_since(o.sampled) > self.max_gap() {
             return QUIET.as_secs();
         }
         // Round the time left up so a fractional second cannot fire early.
@@ -91,9 +106,9 @@ impl Quiet {
 
     pub(crate) fn idle(&self, now: Instant) -> bool {
         self.observation.as_ref().is_some_and(|o| {
-            now.checked_duration_since(o.sampled)
-                .is_some_and(|age| age <= FRESH)
-                && self.remaining(now) == 0
+            now.checked_duration_since(o.sampled).is_some_and(|age| {
+                age <= FRESH || (self.shared && self.home() && age <= REFRESH_HOME)
+            }) && self.remaining(now) == 0
         })
     }
 
@@ -174,6 +189,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sharing_a_slot_does_not_weaken_away_pose_freshness() {
+        let mut q = Quiet::default();
+        q.share_slot();
+        let t = Instant::now();
+        for step in 0..=3 {
+            q.observe(
+                t + Duration::from_secs(30 * step),
+                (40, 45),
+                None,
+                TARGET,
+                1,
+            );
+        }
+        assert!(q.idle(t + Duration::from_secs(101)));
+        assert!(!q.due(t + Duration::from_secs(101)));
+        let moved = t + Duration::from_secs(120);
+        hold(&mut q, moved);
+        assert!(q.due(moved + QUIET));
+        assert!(!q.due(moved + QUIET + Duration::from_secs(9)));
+        tick(&mut q, moved + QUIET + Duration::from_secs(16));
+        assert!(!q.due(moved + QUIET + Duration::from_secs(16)));
+    }
     #[test]
     fn every_pose_or_target_change_restarts_the_timer() {
         let t = Instant::now();

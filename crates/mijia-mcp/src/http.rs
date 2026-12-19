@@ -55,6 +55,7 @@ pub trait CameraTraffic: Send + Sync {
 
 pub struct Options {
     traffic: Option<Arc<dyn CameraTraffic>>,
+    relay: Option<Arc<dyn CameraTraffic>>,
     host: String,
     port: u16,
     hosts: Vec<String>,
@@ -178,6 +179,7 @@ impl Options {
         }
         Ok(Self {
             traffic: None,
+            relay: None,
             host,
             port,
             hosts,
@@ -188,6 +190,11 @@ impl Options {
 
     pub fn with_traffic(mut self, traffic: Arc<dyn CameraTraffic>) -> Self {
         self.traffic = Some(traffic);
+        self
+    }
+
+    pub fn with_camera_relay(mut self, relay: Option<Arc<dyn CameraTraffic>>) -> Self {
+        self.relay = relay;
         self
     }
 
@@ -337,7 +344,12 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 }
 
 async fn traffic_sample(State(shared): State<Arc<Shared>>, req: Request) -> StatusCode {
-    let Some(traffic) = &shared.options.traffic else {
+    let feed = match req.uri().path() {
+        "/internal/camera-traffic" => &shared.options.traffic,
+        "/internal/camera-relay" => &shared.options.relay,
+        _ => return StatusCode::NOT_FOUND,
+    };
+    let Some(traffic) = feed else {
         return StatusCode::NOT_FOUND;
     };
     if !shared.options.allowed(req.headers())
@@ -383,6 +395,12 @@ pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Ro
     if options.traffic.is_some() {
         routes = routes.route(
             "/internal/camera-traffic",
+            axum::routing::post(traffic_sample),
+        );
+    }
+    if options.traffic.is_some() && options.relay.is_some() {
+        routes = routes.route(
+            "/internal/camera-relay",
             axum::routing::post(traffic_sample),
         );
     }
