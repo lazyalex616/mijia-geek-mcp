@@ -4,13 +4,13 @@
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![MCP](https://img.shields.io/badge/MCP-38_tools-6366f1)](#mcp-工具列表)
+[![MCP](https://img.shields.io/badge/MCP-44_tools-6366f1)](#mcp-工具列表)
 [![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-本分支使用 Rust 实现全部 38 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
+本分支使用 Rust 实现全部 44 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -51,6 +51,22 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.4.0 本地属性、快照与轨迹
+
+新工具只读，不执行卡片。配置[可选的本地会话适配器](deploy/home_assistant/README.md)之后，NAS 可以通过已经获授权的局域网中枢连接读取设备属性和接收变更。自动化规则、日志、变量和设备清单继续走极客版连接。普通查询默认只接受本地中枢读数和本地推送，不自动调用小米云属性 API。
+
+| 想了解什么 | 调用示例 |
+|---|---|
+| 哪些设备有本地读取或推送资格 | `mijia_get_data_sources {}` |
+| 主卧主灯的开关和亮度 | `mijia_get_properties {"device":"主卧/主灯","properties":["开关","亮度"]}` |
+| 按设备电量排序的低电量列表 | `mijia_snapshot {"capability":"read:电量","properties":["电量"],"batteryBelow":20,"onlyIssues":true}` |
+| 一条规则当前关联的属性和变量 | `mijia_snapshot {"id":"<规则 ID>"}` |
+| 哪条分支没有满足条件 | `mijia_trace {"id":"<规则 ID>","minutes":60}` |
+| 本次连接期间采集的温湿度趋势 | `mijia_get_history {"did":"<设备 ID>","minutes":60}` |
+| 两次采集之间变化了什么 | `mijia_compare_snapshot {"before":"<快照 ID>","after":"<另一快照 ID>"}` |
+
+名称需在当前网关内唯一。`complete=false` 时检查逐项错误、过期标记及数据来源。当前条件不能替代历史执行证据。没有读取权限、没有持久属性或只有事件的设备可能没有当前值。历史与快照在内存中有上限，服务重启或网关会话切换后清空。完整参数和时效规则见[读取说明](deploy/README.md#状态读取和诊断)。
+
 ## 0.3.0 设备目录和健康检查
 
 | 你想知道什么 | 对应调用 |
@@ -87,7 +103,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## MCP 工具列表
 
-共 38 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
+共 44 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
 
 <details>
 <summary><b>展开完整工具列表</b></summary>
@@ -146,6 +162,31 @@ off set 客厅吸顶灯 2/1 = false
     <tr>
       <td><code>mijia_camera_presets</code></td>
       <td>查询、切换、新增、修改和删除米家常看位。写入默认预览，修改及删除校验整表版本，保护自动归位编号。</td>
+    </tr>
+    <tr>
+      <td rowspan="6">状态</td>
+      <td><code>mijia_get_properties</code></td>
+      <td>按设备、房间、分组或多设备清单读取属性，逐项返回来源和时效</td>
+    </tr>
+    <tr>
+      <td><code>mijia_snapshot</code></td>
+      <td>保存设备及变量状态，可只显示异常</td>
+    </tr>
+    <tr>
+      <td><code>mijia_get_data_sources</code></td>
+      <td>查看中枢读写隔离后的本地读取、推送及可用实体映射</td>
+    </tr>
+    <tr>
+      <td><code>mijia_trace</code></td>
+      <td>对照执行日志和当前条件，定位阻塞卡片和证据缺口</td>
+    </tr>
+    <tr>
+      <td><code>mijia_get_history</code></td>
+      <td>查询会话观测记录、变化次数、覆盖时间与分属性统计</td>
+    </tr>
+    <tr>
+      <td><code>mijia_compare_snapshot</code></td>
+      <td>按设备、服务、属性和变量标识比较快照</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

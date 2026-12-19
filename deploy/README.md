@@ -218,3 +218,30 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 ## 可选的 3 Pro 云台与常看位
 
 0.3.5 支持三台相机独立静默归位及常看位管理。0.3.1 新增 `mijia_calibrate_camera`。0.3.4 支持按归位后的视觉偏移触发校准。0.3.3 增加 `mijia_camera_ptz`、`mijia_camera_presets` 和规则触发的定时校准。详见[摄像机直连设置](camera.md)。未启用的安装无需修改，已有的 MIoT 常看位置规则继续照常运行。
+
+## 状态读取和诊断
+
+0.4.0 新增六个只读工具。NAS 二进制仍可独立提供原有工具。读取设备值需另行[配置本地读取适配器](home_assistant/README.md)。未配置时设备目录、变量、规则及已记录日志仍可使用。属性结果会标明读取器不可用。
+
+### 查询范围
+
+- `mijia_get_properties` 和 `mijia_snapshot` 接受 `room`、`category`、`group`、`query`、`online`、`capability`，筛选规则与设备目录一致。`capability` 过滤设备，`properties` 选择属性，不传则选择规格声明可读的项。可指定 `device` 或 `devices`，两者互斥。未指定范围会查询全部设备，建议先选择房间或少量感兴趣的属性。
+- `devices` 最多 256 项，每项是 `{"device":"主卧/灯","properties":["开关","亮度"]}`。内层 `properties` 优先于外层默认值，每组最多 128 项。服务最多展开 512 台设备和 2048 个属性。按设备、服务、属性三元组去重，结果仍保留输入顺序。同名、无权限、离线、超时均可逐项返回。
+- `mijia_snapshot` 支持 `id` 限定规则当前引用的设备、属性和变量。只读取引用值，不执行规则。未指定规则时可传 `variableScope` 选择 `global` 或一个规则作用域。`onlyIssues=true` 只过滤向调用者展示的设备，快照仍保留比较所需记录。
+- `mijia_get_devices`、`mijia_get_device`、`mijia_health_check` 可显式加 `withReadings=true` 附加状态或诊断。原有查询默认不触发设备读数。健康检查的 `enabledOnly` 等参数限定规则扫描，附加的读数诊断针对设备清单。
+
+### 来源、时效和失败
+
+`mijia_get_data_sources` 列出本地路由、推送资格、订阅数及映射数量。它不逐项验证可读性。中枢路由没有返回值时保留具体错误。`hub` 表示本地请求，`hub_event` 表示本地属性推送。`readAt` 和 `observedAt` 以 Unix 毫秒表示。推送时间是接收时间，不能保证是设备的测量时间。没有来源时间时，`ageMs` 只能衡量距上次读取的时间。
+
+默认复用最近 30 秒的读数。`maxAgeSeconds=0` 不复用缓存。`refresh=true` 还会刷新网关清单。`staleSeconds` 默认 300 秒。`allowHa=true` 只在中枢不能给出读数时允许使用同一设备的 HA 实体缓存。`ha_cache` 来源可能混合，更新时间取实体最后更新；它不用于推断规则条件。新工具不会主动请求小米云属性值。原有的账号授权、证书续期、型号规格及摄像机功能仍有各自的联网要求。
+
+诊断阈值为 `batteryBelow`（默认 20%）、`staleMinutes`（默认 60 分钟）和 `unchangedMinutes`（默认 1440 分钟）。关注 `complete`、`errors`、`diagnostics.issues` 和 `diagnostics.lowBattery`。连续观察不足时不能确定传感器卡住。事件和超时统计覆盖当前进程实际观察到的时间段。
+
+### 历史、差异和轨迹
+
+`mijia_get_history` 接受 `did`（支持唯一别名）、可选 `siid`、`piid`、`minutes` 和 `limit`。当前会话最多保留 16384 个观测点和 12 份快照。历史默认回看 24 小时，可选 1 至 10080 分钟，明细默认 100 条，最多 500 条。没有接入 HA Recorder，也不回填启动前的数据。只在相同来源、单位和有效相邻样本之间估算状态时长，间隔超过 5 分钟时保留缺口。用量统计只针对设备提供的量值，不能从亮度推算实际电费。
+
+`mijia_compare_snapshot` 按 `before` 与 `after` 两个快照 ID 比较。默认仅展示确认变化项，不能比较的字段另列。`onlyChanges=false` 还列出未变字段。不同网关会话不能混用快照 ID。
+
+`mijia_trace` 接收 `id`，默认查看最近 60 分钟、最多 100 条日志。`history.events` 按已记录的输入、连线和回执展示。`current.conditions`、`blockingCards`、`unknownCards` 和 `comparisons` 只解释当前状态。规则版本在读取中变更会中止拼接。不能仅凭当前条件还原完整历史、判断设备执行失败或触发补偿动作。

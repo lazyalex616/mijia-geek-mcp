@@ -1,5 +1,11 @@
 # Native offline verification
 
+## 0.4.0 local observations
+
+[Native checks](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50519525650) exercise [088bf09](https://github.com/lazyalex616/mijia-geek-mcp/commit/088bf09). Local tests passed on Windows with 310 Rust cases. Both Linux architectures passed 311 Rust cases. The process helper listed as ignored runs from its parent. The separate [reader tests](../tests/reader) cover synthetic bindings, partial failures, opt-in fallback, queue provenance, duplicate protection and identifier formats. [MCP tests](../crates/mijia-mcp/tests/observations.rs) verify selection, cache sharing, snapshots, comparison, history, trace, compatibility and unbound sessions.
+
+The private Linux deployment image passed a disconnected non-root container replacement with a synthetic draft and pending write. Its extracted executable passed four transport checks, a temporary systemd installation, authenticated disconnected status, and uninstall. The local pairing mount was separately tested in a network-disabled temporary container without automatic login or camera configuration. No real user data is included in these fixtures.
+
 ## 0.3.4 visual alignment
 
 The Windows suite passed 254 tests and Linux passed 255. Windows, Linux and the packaged container executable passed all four protocol combinations. The test source uses local synthetic frames and controlled timestamps. Never supply household images or live device bindings to CI. See [camera configuration](../deploy/camera.md) for the opt-in runtime.
@@ -124,7 +130,7 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.5
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.4.0
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 

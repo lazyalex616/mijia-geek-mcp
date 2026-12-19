@@ -287,3 +287,10 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - 启用规则定时校准时，核对服务端 `MIJIA_CAMERA_CALIBRATION` 的规则编号和时间，网关定时卡片写本规则数字变量 `cameraCalAt=now()`。时间戳并非校准完成证据。按实际耗时设置延迟，再读门磁并调用常看位，不要补发错过的动作。
 
 - 视觉复核模式只使用指定归位规则写的全局 `cameraHomeAt`。关门确认后写 `now()`，开门清零。不要手动改写这个时间戳来模拟事件。查询 `mijia_camera_ptz` 的 `alignment` 仅读取当前画面偏差。以标记辨识、门磁、规则状态和校准后复测共同确认，失配时不自动补发校准。
+
+## 0.4.0 只读状态查询
+
+- 看到 `mijia_get_data_sources` 和 `mijia_get_properties` 后，先复用已有会话，按指定房间、别名、设备或组筛选。只请求需要的属性，区分设备在线、可读资格和已成功读取的值。不要把 `false`、`0` 或空字符串误认为缺失。
+- 默认仅接受本地中枢结果。除非用户希望补充缓存，不要启用 `allowHa`。明确区分 `hub`、`hub_event`、`ha_cache`、`cached`、`stale` 和错误。HA 缓存可能来自其他路径。读不到值时禁止临时建规则、写变量或发设备动作来探测。
+- `mijia_snapshot` 适合房间、设备组和规则快照。`mijia_compare_snapshot` 用返回的两个快照 ID 对照。`mijia_get_history` 只有本次会话的有限记录，要交代观测时间与缺口。不能把相邻观测估算出的时长说成精确运行时长。
+- 分析自动化优先 `mijia_trace`。过去发生的事以 `history` 为准，`current` 仅说明此刻条件和分支。遇到状态不明、缺少回执、旧图或节假日条件，明确说明限制。
