@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { GatewayManager, GatewayVerifyResult } from '../../src/core/gateway/manager';
@@ -11,6 +11,16 @@ import { defaultAllowedHosts, resolveHttpOptions, startHttpServer, type RunningH
 import { GraphDraftStore } from '../../src/mcp/tools/graphDraft';
 
 const TOKEN = 'test-token-123';
+
+function isolatedState(t: TestContext) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mijia-geek-http-'));
+    const drafts = new GraphDraftStore(path.join(dir, 'drafts.json'));
+    t.after(() => {
+        drafts.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    return { drafts, userConfig: { gatewayUrl: 'http://gw.example' } };
+}
 
 /** 不会真正连接网关的替身：只暴露可切换的连接状态 */
 function stubManager(): GatewayManager & { connected: boolean; verifyResult: GatewayVerifyResult } {
@@ -26,13 +36,13 @@ function stubManager(): GatewayManager & { connected: boolean; verifyResult: Gat
     };
 }
 
-function rawRequest(port: number, options: http.RequestOptions, body?: string): Promise<{ status: number; text: string }> {
+function rawRequest(port: number, options: http.RequestOptions, body?: string): Promise<{ status: number; text: string; headers: http.IncomingHttpHeaders }> {
     return new Promise((resolve, reject) => {
         const req = http.request({ host: '127.0.0.1', port, ...options }, (res) => {
             let text = '';
             res.setEncoding('utf8');
             res.on('data', (chunk) => { text += chunk; });
-            res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, text, headers: res.headers }));
         });
         req.on('error', reject);
         if (body) req.write(body);
@@ -59,14 +69,13 @@ const INIT_BODY = JSON.stringify({
 });
 
 test('HTTP 传输：健康检查、认证、Host 校验、并发与共享网关状态', async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-my-sage-http-'));
     const manager = stubManager();
     const server = await startHttpServer({
         host: '127.0.0.1',
         port: 0,
         authToken: TOKEN,
         gatewayManager: manager,
-        drafts: new GraphDraftStore(path.join(dir, 'drafts.json')),
+        ...isolatedState(t),
     });
     const clients: Client[] = [];
     try {
@@ -80,6 +89,7 @@ test('HTTP 传输：健康检查、认证、Host 校验、并发与共享网关�
             const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
             const missing = await rawRequest(server.port, { method: 'POST', path: '/mcp', headers }, INIT_BODY);
             assert.equal(missing.status, 401);
+            assert.equal(missing.headers['www-authenticate'], 'Bearer realm="mijia-geek"');
             const wrong = await rawRequest(server.port, { method: 'POST', path: '/mcp', headers: { ...headers, Authorization: 'Bearer nope' } }, INIT_BODY);
             assert.equal(wrong.status, 401);
         });
@@ -116,6 +126,9 @@ test('HTTP 传输：健康检查、认证、Host 校验、并发与共享网关�
             // Clients providing their own Code Mode can request the original MCP tools.
             const client = await connectClient(server, '?codemode=false');
             clients.push(client);
+            const version = JSON.parse(fs.readFileSync(path.join(__dirname, '../../package.json'), 'utf8')).version;
+            assert.equal(client.getServerVersion()?.name, 'mijia-geek');
+            assert.equal(client.getServerVersion()?.version, version);
             const { tools } = await client.listTools();
             assert.equal(tools.length, 32);
             const status = tools.find((tool) => tool.name === 'mijia_status');
@@ -173,13 +186,12 @@ test('HTTP 传输：健康检查、认证、Host 校验、并发与共享网关�
     } finally {
         await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
         await server.close();
-        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test('非回环地址未配置 token 时拒绝启动', async () => {
+test('非回环地址未配置 token 时拒绝启动', async (t) => {
     await assert.rejects(
-        startHttpServer({ host: '0.0.0.0', port: 0, gatewayManager: stubManager() }),
+        startHttpServer({ host: '0.0.0.0', port: 0, gatewayManager: stubManager(), ...isolatedState(t) }),
         /MCP_AUTH_TOKEN/
     );
 });
@@ -217,14 +229,13 @@ function bigRequest(port: number, totalBytes: number, declareLength: boolean): P
     });
 }
 
-test('请求体超过 8 MB 时返回 413 JSON-RPC 错误和 Connection: close，而不是直接断开', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-my-sage-http-'));
+test('请求体超过 8 MB 时返回 413 JSON-RPC 错误和 Connection: close，而不是直接断开', async (t) => {
     const server = await startHttpServer({
         host: '127.0.0.1',
         port: 0,
         authToken: TOKEN,
         gatewayManager: stubManager(),
-        drafts: new GraphDraftStore(path.join(dir, 'drafts.json')),
+        ...isolatedState(t),
     });
     try {
         for (const declareLength of [true, false]) {
@@ -240,18 +251,16 @@ test('请求体超过 8 MB 时返回 413 JSON-RPC 错误和 Connection: close，
         assert.equal(health.status, 200);
     } finally {
         await server.close();
-        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test('空闲会话超过 TTL 后被回收', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-my-sage-http-'));
+test('空闲会话超过 TTL 后被回收', async (t) => {
     const server = await startHttpServer({
         host: '127.0.0.1',
         port: 0,
         authToken: TOKEN,
         gatewayManager: stubManager(),
-        drafts: new GraphDraftStore(path.join(dir, 'drafts.json')),
+        ...isolatedState(t),
         sessionTtlMs: 50,
         sweepIntervalMs: 20,
     });
@@ -268,7 +277,6 @@ test('空闲会话超过 TTL 后被回收', async () => {
         assert.equal(server.sessionCount(), 0);
     } finally {
         await server.close();
-        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
@@ -289,4 +297,13 @@ test('环境变量解析与默认允许 Host', () => {
     assert.ok(defaultAllowedHosts('192.168.1.10').includes('192.168.1.10'));
     assert.ok(!defaultAllowedHosts('0.0.0.0').includes('0.0.0.0'));
     assert.throws(() => resolveHttpOptions({ MCP_HTTP_PORT: 'abc' }), /MCP_HTTP_PORT/);
+});
+
+test('MCP_ALLOWED_HOSTS 条目可带端口，按主机名比较', () => {
+    const { allowedHosts } = resolveHttpOptions({ MCP_ALLOWED_HOSTS: 'NAS.local:3790, [::1]:3790, fe80::1, 192.168.1.10:80, [fd00::2]' });
+    for (const host of ['nas.local', '[::1]', '[fe80::1]', '192.168.1.10', '[fd00::2]']) assert.ok(allowedHosts.includes(host), host);
+    assert.ok(!allowedHosts.some((host) => host.includes('3790')));
+    for (const bad of ['nas.local:abc', 'http://nas.local', '[::1]:x']) {
+        assert.throws(() => resolveHttpOptions({ MCP_ALLOWED_HOSTS: bad }), /MCP_ALLOWED_HOSTS/);
+    }
 });

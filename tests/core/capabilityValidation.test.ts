@@ -20,6 +20,23 @@ test('枚举字段比较必须用 include', () => {
     assert.equal(valid.valid, true);
 });
 
+test('integer include checks each value; between and operator checks do not require a range', () => {
+    const check = (dtype: string, operator: string, v1: unknown, v2?: unknown) => {
+        const property = { siid: 2, piid: 1, desc: 'Reading', dtype, access: ['read'],
+            ...(dtype === 'uint8' ? { range: { min: 0, max: 10, step: 2 } } : {}) };
+        const node = { id: 'r', type: 'deviceGet', cfg: { urn: 'test' }, inputs: {}, outputs: {},
+            props: { did: 'sensor', siid: 2, piid: 1, operator, v1, v2 } };
+        return validateGraphCapabilities([node], new Map([['sensor', { urn: 'test', properties: [property], events: [], actions: [] }]])).valid;
+    };
+    assert.equal(check('uint8', 'include', [2, 8]), true);
+    assert.equal(check('uint8', 'include', [2, 3]), false);
+    assert.equal(check('uint8', 'include', 2), false);
+    assert.equal(check('float', '=', 1.5), false);
+    assert.equal(check('float', 'between', 1.5), false);
+    assert.equal(check('float', 'between', 1.5, 2), true);
+    assert.equal(check('bool', '>', true), false);
+});
+
 test('动作输入按参数类型校验常量与变量', () => {
     const speaker = {
         urn: 'urn:test:speaker',
@@ -29,6 +46,8 @@ test('动作输入按参数类型校验常量与变量', () => {
     };
     const playText = { id: 'tts', type: 'deviceOutput', cfg: { urn: 'urn:test:speaker' }, props: { did: 'speaker', siid: 7, aiid: 3, ins: [{ piid: 1, value: 'Close the fridge door.' }] }, inputs: { trigger: null }, outputs: { output: [] } };
     assert.equal(validateGraphCapabilities([playText], new Map([['speaker', speaker]])).valid, true);
+    const duplicate = { ...playText, props: { ...playText.props, ins: [...playText.props.ins, ...playText.props.ins] } };
+    assert.equal(validateGraphCapabilities([duplicate], new Map([['speaker', speaker]])).errors[0].type, 'duplicate_action_input');
     assert.equal(validateGraphCapabilities([{ ...playText, props: { ...playText.props, aiid: 99 } }], new Map([['speaker', speaker]])).valid, false);
     assert.equal(validateGraphCapabilities([{ ...playText, props: { ...playText.props, ins: [{ piid: 1, value: 123 }] } }], new Map([['speaker', speaker]])).valid, false);
     assert.equal(validateGraphCapabilities([{ ...playText, props: { ...playText.props, ins: [{ piid: 1, id: 'messageVar', scope: 'R1', dtype: 'string' }] } }], new Map([['speaker', speaker]])).valid, true);

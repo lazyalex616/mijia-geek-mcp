@@ -1,4 +1,4 @@
-# oh-my-sage MCP Server - Docker Compose 示例（私有服务器 / NAS）
+# mijia-geek（原 oh-my-sage）MCP Server - Docker Compose 示例（私有服务器 / NAS）
 #
 # 1. 复制 deploy/.env.example 为 deploy/.env 并修改（不要提交 .env），需要设置：
 #      GATEWAY_URL、MCP_AUTH_TOKEN、MCP_ALLOWED_HOSTS，可选 MCP_PORT（默认 3790）
@@ -15,12 +15,19 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: oh-my-sage-mcp:local
+      target: ${MCP_BUILD_TARGET:-legacy}
+    # 默认标签跟随构建目标：未设置时仍是 oh-my-sage-mcp:local，native 为 oh-my-sage-mcp:native，互不覆盖。
+    # 固定容器名与已安装服务共享。单独改项目名不能避免冲突，隔离演练使用 tests/container 下的脚本。
+    image: ${MCP_LOCAL_IMAGE:-oh-my-sage-mcp:${MCP_BUILD_TARGET:-local}}
     container_name: oh-my-sage-mcp
     restart: unless-stopped
+    stop_grace_period: 20s
     ports:
       - "${MCP_PORT:-3790}:3790"
+    volumes:
+      - mijia-state:/var/lib/mijia-geek-mcp
     environment:
+      OH_MY_SAGE_STATE_DIR: /var/lib/mijia-geek-mcp
       GATEWAY_URL: ${GATEWAY_URL:-}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?请在 .env 中设置 MCP_AUTH_TOKEN}
       MCP_HTTP_HOST: 0.0.0.0
@@ -32,3 +39,6 @@ services:
     labels:
       # 镜像在本地构建，禁止 Watchtower 尝试从镜像仓库拉取更新
       com.centurylinklabs.watchtower.enable: "false"
+
+volumes:
+  mijia-state:

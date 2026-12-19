@@ -1,0 +1,135 @@
+name: Check and package a native development build
+description: Check the locked workspace and stage the disconnected binary without publishing
+inputs:
+  target:
+    description: Expected native Rust host triple for this runner
+    required: true
+outputs:
+  name:
+    description: Name including version and target triple
+    value: ${{ steps.stage.outputs.name }}
+runs:
+  using: composite
+  steps:
+    - name: Prepare the migration-only reference client
+      uses: actions/setup-node@v7
+      with:
+        node-version: 22
+        cache: npm
+    - name: Verify the native toolchain and build the offline service
+      shell: bash
+      env:
+        EXPECTED_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+        actual=$(rustc +1.99.1 -vV | tr -d '\r' | awk '/^host:/ {print $2}')
+        test "$actual" = "$EXPECTED_TARGET"
+        cargo +1.99.1 fmt --all -- --check
+        cargo +1.99.1 check --workspace --locked --all-targets
+        cargo +1.99.1 clippy --workspace --locked --all-targets -- -D warnings
+        unset GATEWAY_URL MCP_AUTH_TOKEN OH_MY_SAGE_TOKEN OH_MY_SAGE_URL
+        export OH_MY_SAGE_STATE_DIR
+        OH_MY_SAGE_STATE_DIR=$(mktemp -d)
+        cargo +1.99.1 test --workspace --locked
+        cargo +1.99.1 build --locked --release -p mijia-geek-mcp
+    - id: stage
+      shell: bash
+      env:
+        EXPECTED_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        target=$EXPECTED_TARGET
+        case "$target" in
+          x86_64-pc-windows-msvc) exe=mijia-geek-mcp.exe ;;
+          x86_64-apple-darwin|aarch64-apple-darwin|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) exe=mijia-geek-mcp ;;
+          *) echo "Unrecognized target: $target" >&2; exit 1 ;;
+        esac
+        version=$(cargo +1.99.1 metadata --locked --no-deps --format-version 1 | node -e '
+          const ws = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          process.stdout.write(ws.packages.find(p => p.name === "mijia-geek-mcp").version);
+        ')
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
+        test "$("target/release/$exe" --version | tr -d '\r')" = "$version"
+        name="mijia-geek-mcp-$version-$target"
+        printf 'name=%s\nversion=%s\nexe=%s\n' "$name" "$version" "$exe" >> "$GITHUB_OUTPUT"
+        mkdir target/rehearsal target/package target/unpacked
+        cp "target/release/$exe" LICENSE target/rehearsal/
+        if command -v sha256sum >/dev/null; then
+          sha=(sha256sum)
+        else
+          sha=(shasum -a 256)
+        fi
+        (cd target/rehearsal && "${sha[@]}" "$exe" LICENSE > SHA256SUMS)
+        tar -czf "target/package/$name.tar.gz" -C target/rehearsal "$exe" LICENSE SHA256SUMS
+        (
+          cd target/package
+          "${sha[@]}" "$name.tar.gz" > "$name.tar.gz.sha256"
+          "${sha[@]}" -c "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256" >> "$GITHUB_STEP_SUMMARY"
+        )
+        tar -xzf "target/package/$name.tar.gz" -C target/unpacked
+        cd target/unpacked
+        "${sha[@]}" -c SHA256SUMS
+        test "$("./$exe" --version | tr -d '\r')" = "$version"
+        "./$exe" --help >/dev/null
+    - name: Check private workspace members and dependency boundaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo +1.99.1 metadata --locked --no-deps --format-version 1 | node --input-type=module -e '
+          import { readFileSync } from "node:fs";
+          import assert from "node:assert/strict";
+          const { packages, workspace_members: members } = JSON.parse(readFileSync(0, "utf8"));
+          const allowed = {
+            "mijia-rules": [],
+            "mijia-service": ["mijia-rules"],
+            "mijia-gateway": ["mijia-rules", "mijia-service"],
+            "mijia-state": ["mijia-rules", "mijia-service"],
+            "mijia-mcp": ["mijia-rules", "mijia-service"],
+            "mijia-geek-mcp": ["mijia-gateway", "mijia-mcp", "mijia-service", "mijia-state"],
+          };
+          assert.equal(members.length, 6);
+          assert.deepEqual(packages.map(p => p.name).sort(), Object.keys(allowed).sort());
+          for (const p of packages) {
+            assert.deepEqual(p.publish, []);
+            const deps = p.dependencies.map(d => d.name);
+            for (const dep of deps.filter(name => Object.hasOwn(allowed, name))) assert.ok(allowed[p.name].includes(dep), p.name + " -> " + dep);
+            if (p.name === "mijia-rules") assert.deepEqual(deps.sort(), ["ryu-js", "serde", "serde_json", "sha2", "thiserror"]);
+          }
+        '
+    - name: Verify both transports against the previous MCP SDK
+      shell: bash
+      env:
+        EXE: ${{ steps.stage.outputs.exe }}
+        VERSION: ${{ steps.stage.outputs.version }}
+      run: |
+        set -euo pipefail
+        npm ci --ignore-scripts --no-fund --no-audit
+        node tests/fixtures/mcp/generate.mjs
+        node tests/fixtures/hub/verify-wire.mjs
+        node tests/fixtures/mcp/legacy-client.mjs "target/unpacked/$EXE" "$VERSION"
+    - name: Exercise Windows state isolation and mocked installer paths
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory -Path work -Force | Out-Null
+        foreach ($shell in 'powershell.exe', 'pwsh.exe') {
+          foreach ($file in 'tests/install/windows.ps1', 'tests/rehearsal/windows-access.ps1') {
+            & $shell -NoProfile -NonInteractive -File $file
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed on $file" }
+          }
+        }
+    - name: Exercise both mocked Unix service managers in Git Bash
+      if: runner.os == 'Windows'
+      shell: bash
+      run: bash --noprofile --norc tests/install/unix.sh
+    - name: Retain the tested archive and digest for three days
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.stage.outputs.name }}
+        path: target/package/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 3

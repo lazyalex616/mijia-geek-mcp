@@ -145,6 +145,15 @@ test('callApi 收到响应后清理超时计时器', async () => {
     const pending = client.callApi<number>('ping', {}, 60000);
     const entry = state.pendingRequests.get(0);
     assert.ok(entry?.timer);
+    for (const packet of [
+        { id: 0, method: 'push', result: 7 },
+        { id: 0, error: {} },
+        { id: 0, error: { message: 'missing code' } },
+        { id: 0, result: 8, error: { code: -1, message: 'ambiguous' } },
+    ]) {
+        state.handleMessage(frame(packet));
+        assert.equal(state.pendingRequests.get(0), entry);
+    }
     state.handleMessage(frame({ id: 0, result: 42 }));
     assert.equal(await pending, 42);
     assert.equal(state.pendingRequests.size, 0);

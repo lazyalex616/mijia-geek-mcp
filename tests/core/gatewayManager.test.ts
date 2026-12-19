@@ -171,7 +171,8 @@ test('skipIfConnected：排队轮到时已连接则不再登录，不消耗登�
     const manager = managerWithFakes([30, 0]);
     const first = manager.connect('111111', 'http://gw-a');
     const second = manager.connect('222222', 'http://gw-b', { skipIfConnected: true });
-    await Promise.all([first, second]);
+    const [, outcome] = await Promise.all([first, second]);
+    assert.equal(outcome, 'skipped');
     assert.equal(FakeClient.created.length, 1);
     assert.equal((manager.gateway as unknown as FakeClient).url, 'http://gw-a');
     await manager.connect('333333', 'http://gw-c', { skipIfConnected: false });

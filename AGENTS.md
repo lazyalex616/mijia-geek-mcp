@@ -1,4 +1,4 @@
-# AGENTS.md - oh-my-sage
+# AGENTS.md - mijia-geek-mcp
 
 ## Project Overview
 
@@ -6,23 +6,33 @@ This Model Context Protocol (MCP) server connects AI assistants to a Xiaomi Miji
 
 - `src/core/` contains the gateway client, rule operations, validators and types.
 - `src/mcp/` defines the CLI, transports and tool schemas.
-- `tests/core/` and `tests/mcp/` cover the corresponding modules.
+- `tests/core/`, `tests/mcp/` and `tests/cli/` cover the core, transports, tools and file workflow.
 
-## Key Commands
+## Native migration
+
+Work on `refactor/remove-web` in the personal fork only. Follow `openspec/changes/rewrite-mijia-in-rust/` and `HANDOFF.md`. Keep the upstream repository and published npm package unchanged. Rust 1.99.1 is the initial stable compiler baseline. Use resolver 3, edition 2024 and the workspace lockfile. All workspace crates are private.
+
+The binary selects the gateway, private state, MCP and service adapters. Each adapter may depend on `mijia-service` and `mijia-rules`, never on another adapter. The service depends only on the rules crate within the workspace. Rules contain pure code without networking, files, clocks or an async runtime. Place transport-independent test contracts under `tests/fixtures/` and keep private exports outside the repository.
+
+During this migration agents run only static checks: `cargo metadata --locked --no-deps --format-version 1`, `cargo fmt --all -- --check`, `cargo check --workspace --locked --all-targets` and `cargo clippy --workspace --locked --all-targets -- -D warnings`. Executable tests, packaging, service starts, hardware use and publication require separate operator gates. Keep `baseHash` mandatory on every existing-rule change. Require the layout revision for moves. Resolve missing write responses by reading the original hub, never by replaying mutations or removing unconfirmed resources.
+
+The development binary is `mijia-geek-mcp`; `--http` selects the shared transport. `rules pull`, `rules status`, `rules push`, `rules check` and `rules call` are client operations against `OH_MY_SAGE_URL`, never static validation commands. Keep the `.rule` ID and `# base:` header, and forward `# layout:` when present. Follow the [migration guide](deploy/README.md#native-file-commands-and-installation-inspection).
+
+## Legacy TypeScript Commands
 
 ```bash
 # MCP development
 npm run build            # Runs build:mcp and writes to dist/mcp
 npm link                 # Link oh-my-sage-mcp globally to test a local build (users install from npm)
-npm run build:npm        # Assemble the publishable oh-my-sage-mcp package in dist/npm
+npm run build:npm        # Assemble the oh-my-sage-mcp package in dist/npm ("private": true unless --publishable is passed to the builder; publication is a separate owner decision)
 
 # Quality checks
-npm run lint             # ESLint for TypeScript sources and tests
+npm run lint             # ESLint for source, scripts and tests
 npx tsc --noEmit         # Check sources and tests with the MCP compiler options
 npx tsc --noEmit -p tsconfig.mcp.json   # MCP build type check
 
 # Testing
-npm run test:unit        # node:test via tsx, runs tests/**/*.test.ts
+npm run test:unit        # node:test via tsx, runs .test.ts and .test.mjs files
 npx tsx --test <file>    # Run a single test file
 ```
 
@@ -47,13 +57,15 @@ npx tsx --test <file>    # Run a single test file
 
 **User-specific values in docs**: never write a concrete gateway IP, server IP, token, API key or passcode into anything a user copies (config blocks, commands, prompts to paste into an AI Agent, `.env.example`). Use placeholders such as `http://<网关 IP>`, `<服务器 IP>`, `<访问密码>`, `<登录码>`; a concrete value may appear only in prose as "例如 …". `.env.example` files leave required values empty so a forgotten field fails loudly instead of pointing at someone else's network.
 
-**npm package**: keep the root `package.json` private. `scripts/build-npm-package.mjs` assembles `dist/npm/` as the standalone `oh-my-sage-mcp` package: version from the root `package.json`, dependencies limited to what `dist/mcp` actually requires (shared with the Docker image via `deploy/mcp-runtime-package.mjs`), plus `deploy/install-local.*`, README with absolute image URLs, and LICENSE. `scripts/smoke-npm-package.mjs` installs-and-runs the packed tarball (stdio handshake with 32 tools, HTTP `/healthz` + initialize). CI (`.github/workflows/ci.yml`) runs lint, both typechecks, unit tests, that smoke test on ubuntu/windows × Node 20/22/24, and a Docker build. The smoke test lives in the reusable `.github/workflows/package-smoke.yml` (builds and packs once on ubuntu, uploads the tarball as an artifact, then installs and runs it on each OS × Node without a repo `npm ci`); the install-and-run steps are the composite action `.github/actions/package-smoke`, which `release.yml` also uses. macOS is deliberately not in the PR/main CI: hosted macOS runners are often never acquired and the job is cancelled after 15 minutes, failing the run with no code fault. `.github/workflows/macos.yml` runs the same smoke test on macOS × Node 20/22/24 daily (03:00 Beijing) and on manual dispatch; trigger it before a release. Release: bump `version` in the root `package.json`, merge, push tag `v<version>`; `.github/workflows/release.yml` publishes via npm trusted publishing (OIDC, no token) and creates the GitHub release. The MCP server reports the package version (`SERVER_VERSION` reads `package.json`), so never hard-code it.
+Keep `package.json` private. The TypeScript package builder, smoke action and Node CI remain for legacy compatibility only. The server version comes from the package or workspace manifest. The fork's `release.yml` is a manual, read-only native build rehearsal with optional macOS checks. It must never publish to npm or create releases. Native publication is a separate decision targeting the personal fork exclusively. The fork default branch still has the previous tag-triggered release workflow. Never push or mirror `v*` tags to the fork. Keep macOS checks manual only.
+
+**Naming**: the MCP server reports `serverInfo.name` `mijia-geek` (formerly `oh-my-sage`), and client examples use `mijia-geek` as the entry key and `add-mcp -n`. The repository, Rust workspace and native executable keep the name `mijia-geek-mcp`. For compatibility the npm package and bin `oh-my-sage-mcp`, the `OH_MY_SAGE_URL` / `OH_MY_SAGE_TOKEN` / `OH_MY_SAGE_STATE_DIR` variables, the `oh-my-sage` state directory, the installers' default task/unit names and `com.oh-my-sage.*` launchd labels, and the Compose service/container/image names stay unchanged.
 
 **Configuration** (stdio; users run the published npm package through `npx`):
 ```json
 {
   "mcpServers": {
-    "oh-my-sage": {
+    "mijia-geek": {
       "command": "npx",
       "args": ["-y", "oh-my-sage-mcp"],
       "env": { "GATEWAY_URL": "http://<网关 IP>" }
@@ -62,7 +74,7 @@ npx tsx --test <file>    # Run a single test file
 }
 ```
 
-Client config shapes differ. `mcpServers` (`command` string + `env`) is the primary form shown in the docs; HTTP clients take `{"url": "http://127.0.0.1:3790/mcp", "headers": {"Authorization": "Bearer <token>"}}`. Some clients nest under their own key instead — for example OpenCode uses `mcp` with `"type": "local"`/`"command": [...]`/`"environment"`, and `"type": "remote"` with `"oauth": false` for HTTP.
+Client config shapes differ. `mcpServers` (`command` string + `env`) is the primary form shown in the docs; HTTP clients take `{"url": "http://127.0.0.1:3790/mcp", "headers": {"Authorization": "Bearer <token>"}}`. Some clients nest under their own key instead — for example OpenCode 2 uses `"mcp": { "servers": { "<name>": { ... } } }` with `"type": "local"`/`"command": [...]`/`"environment"`, and `"type": "remote"` with `"oauth": false` for HTTP (the installers print this shape).
 
 **Client-agnostic docs**: this project targets any MCP host, not one client. Never make a single client the default voice or assume its config schema; a concrete client is fine only as a short labelled example alongside the generic form.
 

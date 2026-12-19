@@ -13,6 +13,7 @@ export interface ToolResult<T = unknown> {
 export interface ToolError {
     success: false;
     error: string;
+    outcome?: 'unknown' | 'partial' | 'reconciled';
 }
 
 /** 工具响应类型 */

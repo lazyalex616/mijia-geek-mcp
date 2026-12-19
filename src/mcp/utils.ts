@@ -42,7 +42,8 @@ export function capText(text: string, hint: string = DEFAULT_TRUNCATION_HINT, ma
 
   const buildNote = (shown: number): string => `\n[已截断：原始 ${total} 字节，仅显示前 ${shown} 字节。${hint}]`;
   // 用上限值估算说明行长度（位数只会更少），保证总长不超限
-  const budget = Math.max(0, limit - byteLength(buildNote(limit)));
+  const budget = limit - byteLength(buildNote(limit));
+  if (budget < 0) return '';
 
   // 按码点累加，天然不会拆开代理对
   let bytes = 0;
@@ -72,23 +73,24 @@ export interface TextResultOptions {
 // A tool with an outputSchema must return structuredContent on success. A truncated
 // string is not a usable substitute for a list or a graph in a client program.
 export function textResult(
-  text: string,
+  text: string | undefined,
   structured?: Record<string, unknown>,
   isError?: boolean,
   options: TextResultOptions = {}
 ): CallToolResult {
-  if (!isError && structured !== undefined && byteLength(formatJson(structured)) > MAX_STRUCTURED_BYTES) {
+  const json = !isError && structured !== undefined ? formatJson(structured) : undefined;
+  if (json !== undefined && byteLength(json) > MAX_STRUCTURED_BYTES) {
     const message = `Error: 结构化结果超过 ${MAX_STRUCTURED_BYTES} 字节。${options.hint ?? DEFAULT_TRUNCATION_HINT}`;
     return { isError: true, content: [{ type: "text", text: capText(message, options.hint, options.maxBytes) }] };
   }
-  const content = [{ type: "text" as const, text: capText(text, options.hint, options.maxBytes) }];
+  const content = [{ type: "text" as const, text: capText(text ?? json ?? '', options.hint, options.maxBytes) }];
   if (isError) return { content, isError: true };
   return structured === undefined ? { content } : { content, structuredContent: structured };
 }
 
 /** 紧凑 JSON 结果 */
 export function jsonResult(data: Record<string, unknown>, options: TextResultOptions = {}): CallToolResult {
-  return textResult(formatJson(data), data, false, options);
+  return textResult(undefined, data, false, options);
 }
 
 // A write may already have taken effect. Never turn a large diff, rule text or
@@ -122,6 +124,7 @@ export function errorResult(error: unknown, context: string): CallToolResult {
  */
 export function handleError(error: unknown, context: string): string {
   const msg = error instanceof Error ? error.message : String(error);
+  if (msg.includes("状态未知") || msg.includes("不要重复")) return `Error: ${msg} (${context})`;
   if (msg.includes("timeout")) {
     return `Error: 请求超时。请检查网关连接或网络状态。原始错误: ${msg} (${context})`;
   }
@@ -304,6 +307,7 @@ export function formatDeviceDetailsMarkdown(devices: Array<{
   online?: boolean;
   roomName?: string;
   urn?: string;
+  specError?: string;
   properties?: MiotPropertyCapability[];
   events?: MiotEventCapability[];
   triggers?: Array<{
@@ -333,6 +337,7 @@ export function formatDeviceDetailsMarkdown(devices: Array<{
     lines.push(`- 状态: ${onlineTag(device.online)}`);
     lines.push(`- 房间: ${device.roomName || "未分组"}`);
     lines.push(`- URN: ${device.urn || "未知"}`);
+    if (device.specError) lines.push(`- [注意] Spec 读取失败: ${device.specError}`);
     lines.push("");
 
     if (device.properties && device.properties.length > 0) {
@@ -421,7 +426,7 @@ export function formatGraphListMarkdown(graphs: Array<{
 /**
  * mijia_get_graph 输出整形（纯函数）。
  * - node_ids 非空：规则头 + 指定节点完整 JSON（missingIds 列出不存在的节点）
- * - detail=full：{hash, graph}
+ * - detail=full: {hash, layoutHash, graph}
  * - 默认 summary：summarizeGraph 紧凑摘要
  */
 export function shapeGraphOutput(graph: Graph, options: { detail?: "summary" | "full"; nodeIds?: string[] } = {}): Record<string, unknown> {
@@ -472,7 +477,7 @@ export function formatDeviceUsageMarkdown(report: {
   for (const device of report.devices) {
     lines.push(`### ${device.name} (${device.did})${device.found ? "" : " [注意] 该设备已不在网关设备表中"}`);
     if (device.graphs.length === 0) {
-      lines.push("- 没有任何规则引用此设备");
+      lines.push(report.unreadableGraphs.length ? "- 已读取的规则中没有发现引用，部分规则读取失败" : "- 没有任何规则引用此设备");
       continue;
     }
     lines.push(`- 命中 ${device.graphs.length} 条规则，共 ${device.nodeCount} 个节点`);

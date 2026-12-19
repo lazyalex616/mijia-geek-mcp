@@ -9,6 +9,7 @@ coverage/
 # Production
 build/
 dist/
+/target/
 
 # Misc
 .DS_Store
@@ -37,4 +38,6 @@ yarn-error.log*
 Thumbs.db
 
 # Local rule files exported by scripts/rules.mjs (contain device IDs)
-rules/
+/rules/
+*.rule
+!tests/fixtures/rules/*.rule

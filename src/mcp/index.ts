@@ -1,5 +1,5 @@
 /**
- * oh-my-sage MCP Server
+ * mijia-geek MCP Server
  * 米家自动化极客版 MCP 服务：编程使用的导出入口
  *
  * 导入本文件不会启动任何服务；命令行入口见 cli.ts。

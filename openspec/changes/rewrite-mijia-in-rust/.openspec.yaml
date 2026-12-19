@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-18
+goal: Replace the TypeScript service and rule CLI with a native Rust
+  implementation that preserves existing MCP and gateway behavior and requires
+  no Node runtime for native use.

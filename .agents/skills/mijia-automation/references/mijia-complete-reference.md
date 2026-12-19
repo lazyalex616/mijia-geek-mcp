@@ -63,8 +63,10 @@
 ### outputs 连接格式
 
 ```json
-"outputs": {
-  "output": ["node2.trigger"]
+{
+  "outputs": {
+    "output": ["node2.trigger"]
+  }
 }
 ```
 
@@ -643,7 +645,7 @@ MIOT Spec 使用的 format 值与网关要求的 dtype 不同，需要转换：
 
 **⚠️ deviceGet 的 outputs 必须同时有 `output` 和 `output2`**。✅ 已验证
 **⚠️ inputs 必须使用 `"input": null`，不能用 `"trigger": null`**。✅ 已验证
-**⚠️ `output` 和 `output2` 都应连接到 event 节点的 trigger 端口**（如 condition.trigger, deviceOutput.trigger）
+`output` 和 `output2` 连接到下游节点声明的事件输入端口，如 `condition.trigger`、`deviceOutput.trigger`、`delay.input`。
 **❌ 禁止**将 output2 连到 state 节点（如 timeRange），state 节点不能被触发
 
 ---

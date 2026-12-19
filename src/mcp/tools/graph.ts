@@ -37,7 +37,10 @@ import {
   shapeGraphOutput,
   compactIssues,
 } from "../utils.js";
-import { GraphDraftStore } from "./graphDraft.js";
+import type { GraphDraftStore } from "./graphDraft.js";
+
+const baseHash = z.string().regex(/^[0-9a-f]{16}$/).describe("必填：先读 mijia_get_graph，原样传回 hash；过期请重新读取");
+const baseLayoutHash = z.string().regex(/^[0-9a-f]{16}$/).optional().describe("挪动已有卡片或全图重排还须传入读取时的 layoutHash");
 
 const GraphVariableSchema = z.discriminatedUnion("type", [
   z.object({ id: z.string().regex(/^[a-zA-Z0-9]+$/, "id 必须是纯字母数字"), type: z.literal("number"), value: z.number(), name: z.string().trim().min(1).optional() }),
@@ -117,13 +120,14 @@ export function registerGraphTools(
   server: McpServer,
   gatewayManager: GatewayManager,
   // HTTP 模式下多个会话共享同一个草稿库，避免草稿和清理定时器随会话数倍增
-  drafts: GraphDraftStore = new GraphDraftStore()
+  drafts: GraphDraftStore
 ): void {
-  const restoreDraftError = (draftId: string, commitToken: string | undefined, error: unknown): string => {
+  const restoreDraftError = (draftId: string, commitToken: string | undefined, error: unknown, hold = false): string => {
     const original = handleError(error, "graph_draft_commit");
     if (!commitToken) return original;
     try {
-      drafts.failCommit(draftId, commitToken);
+      if (hold) drafts.holdCommit(draftId, commitToken);
+      else drafts.failCommit(draftId, commitToken);
       return original;
     } catch (restoreError) {
       return `${original}；草稿状态恢复失败: ${String(restoreError)}`;
@@ -134,9 +138,7 @@ export function registerGraphTools(
   const loadGraph = async (id: string): Promise<{ graph?: Graph; error?: string }> => {
     const result = await getGraph(gatewayManager.gateway!, id);
     if (!result.success) return { error: result.error };
-    const graph = result.data!;
-    graph.nodes = graph.nodes || [];
-    return { graph };
+    return { graph: result.data! };
   };
 
   // ==================== mijia_validate_graph_capabilities ====================
@@ -162,8 +164,9 @@ export function registerGraphTools(
     },
     async ({ id, graph, variables }) => {
       try {
-        if (!graph && !id) return textResult("Error: 必须提供 id 或 graph 之一 (validate_graph_capabilities)", undefined, true);
+        if ((graph === undefined) === (id === undefined) || id === '') return textResult("Error: 必须提供 id 或 graph 之一 (validate_graph_capabilities)", undefined, true);
         gatewayManager.ensureConnected();
+        const gateway = gatewayManager.gateway!;
         let target: Graph;
         if (graph) {
           target = withDefaultCfg(graph);
@@ -173,7 +176,7 @@ export function registerGraphTools(
           target = loaded.graph;
         }
         const ruleVariables = variables?.map((variable) => ({ id: variable.id, type: variable.type }));
-        const report = await validateGraphCapabilitiesWithGateway(gatewayManager.gateway!, target, ruleVariables ? { ruleVariables } : undefined);
+        const report = await validateGraphCapabilitiesWithGateway(gateway, target, ruleVariables ? { ruleVariables } : undefined);
         const output = {
           valid: report.valid,
           errorCount: report.errors.length,
@@ -272,6 +275,7 @@ export function registerGraphTools(
     async ({ id, format = "json", focus, depth = 1, ifNoneMatch, detail = "summary", node_ids }) => {
       try {
         gatewayManager.ensureConnected();
+        const gateway = gatewayManager.gateway!;
         let preloaded: Graph | undefined;
         if (ifNoneMatch) {
           const loaded = await loadGraph(id);
@@ -282,7 +286,7 @@ export function registerGraphTools(
           preloaded = loaded.graph;
         }
         if (format === "text" || (focus && focus.length > 0)) {
-          const result = await getGraphText(gatewayManager.gateway!, id, { focus, depth, graph: preloaded });
+          const result = await getGraphText(gateway, id, { focus, depth, graph: preloaded });
           if (!result.success) return errorResult(new Error(result.error), "get_graph");
           return jsonResult({ ...result.data! }, { hint: "请改用 focus 只看相关节点" });
         }
@@ -303,9 +307,9 @@ export function registerGraphTools(
     {
       title: "增量修改自动化规则",
       outputSchema: ChangeOutput,
-      description: `修改已有规则的首选方式：一次调用完成建变量、改节点、改备注、结构与能力校验和写入（写入后不再回读，verifyLayout=true 时回读确认坐标）。
+      description: `修改已有规则的首选方式：一次调用完成建变量、改节点、改备注、结构与能力校验和写入。响应丢失后先回读，状态未知时不要重复提交。verifyLayout=true 时另行确认坐标。
 
-  - baseHash: mijia_get_graph 返回的 hash，规则已被他人修改时拒绝写入
+  - baseHash: 必填，传 mijia_get_graph 返回的 hash，防止覆盖他人修改的逻辑
   - add: 新增节点（紧凑文本，可多行，可含 var 声明和 @tts/@pulse 宏）；节点 ID 已存在时拒绝，避免误覆盖
   - replace: 整行替换已有节点（紧凑文本）；ID 不存在时拒绝
   - merge: [{id, props?, cfg?, inputs?, outputs?}] 浅合并；值为 null 删除该键；outputs 按端口替换
@@ -314,7 +318,7 @@ export function registerGraphTools(
   - variables: [{id, scope, type, value, name?}] 需要的变量，不存在才创建；scope 写 "rule" 表示本规则
   - upsert: 完整 JSON 节点（兼容旧用法）
   - positions: {节点ID: {x, y, width?, height?}} 只改卡片位置（只写这几个字段）；只改位置也会保存
-  - baseLayoutHash: 读取时的 layoutHash；卡片在此期间被别人挪动过时拒绝写入（与 baseHash 互相独立）
+  - baseLayoutHash: 挪动已有卡片或重排时必填，传读取时的 layoutHash；与 baseHash 互相独立
   - layout: 默认只给没有坐标的新卡片找空位（靠近上下游、不与任何卡片重叠），已有卡片不动；{mode:"full", pinned?:[...]} 全图重排
   - verifyLayout: 写入后回读确认坐标已保存（多一次网关往返，默认不做）
   - dryRun: 只预览不写入；与正式写入做同样的结构、设备能力和变量校验（本次声明的变量视为已存在），校验不通过时同样返回错误
@@ -325,7 +329,7 @@ export function registerGraphTools(
 返回：{graphId, hash, layoutHash, added, changed, removed, moved, placed, noteChanged, createdVariables, diff（改动节点的文本）, warnings?（如定时/时间段的日期过滤被改掉、本次新出现的结构警告如一个输入接多条线；警告不阻止写入）, layout（重叠/可能重叠/穿卡连线/交叉估计）, message}。写入前已完成两项校验，无需再单独调用校验工具。`,
       inputSchema: z.object({
         id: z.string().describe("规则ID"),
-        baseHash: z.string().optional().describe("mijia_get_graph 返回的 hash，用于拒绝过期修改"),
+        baseHash,
         add: z.string().optional().describe("新增节点的紧凑文本"),
         replace: z.string().optional().describe("替换已有节点的紧凑文本"),
         merge: z.array(GraphMergeSchema).optional().describe("局部合并的节点字段"),
@@ -348,7 +352,7 @@ export function registerGraphTools(
         })).optional().describe("需要的变量；不存在时创建"),
         upsert: z.array(GraphNodeSchema).optional().describe("新增或整体替换的完整 JSON 节点（兼容）"),
         positions: PositionsSchema.optional().describe("只改卡片位置"),
-        baseLayoutHash: z.string().optional().describe("读取时的 layoutHash，用于拒绝覆盖他人挪动的位置"),
+        baseLayoutHash,
         layout: LayoutOptionsSchema.optional().describe("布局方式，默认只摆放新卡片"),
         verifyLayout: z.boolean().optional().describe("写入后回读确认坐标已保存（多一次网关往返，默认不做）"),
         dryRun: z.boolean().optional().describe("只预览不写入；校验与正式写入相同"),
@@ -368,8 +372,6 @@ export function registerGraphTools(
         for (const variable of variables || []) {
           if (typeof variable.value !== variable.type) return textResult(`Error: 变量 ${variable.id} 的初始值类型必须是 ${variable.type} (patch_graph)`, undefined, true);
         }
-        const hasChange = Boolean(add || replace || merge?.length || removeIds?.length || note?.length || variables?.length || upsert?.length || (positions && Object.keys(positions).length) || layout?.mode === "full" || name !== undefined || enable !== undefined);
-        if (!hasChange) return writeResult({ graphId: id, message: "无变化" });
         // 名称与启用状态随节点改动一起写入，只调用一次 setGraph
         const result = await patchGraphV2(gatewayManager.gateway!, id, {
           baseHash, baseLayoutHash, add, replace, merge, removeIds, note, noteId, upsert, positions, layout, verifyLayout, dryRun, name, enable,
@@ -394,8 +396,8 @@ export function registerGraphTools(
 服务端解析文本、按差异计算新增/修改/删除、创建 var 声明的变量、执行结构与能力校验、保留卡片坐标并给新卡片找空位后写入，返回改动明细、布局检查和写入后的规范文本。必须传 baseHash，网关上的规则在此期间被改过时拒绝写入。dryRun=true 只预览不写网关（不建变量），但结构、设备能力与变量校验和正式写入相同，本次 var 声明的变量视为已存在。`,
       inputSchema: z.object({
         id: z.string().describe("规则ID"),
-        baseHash: z.string().describe("拉取文本时的 hash"),
-        baseLayoutHash: z.string().optional().describe("拉取文本时的 layoutHash"),
+        baseHash,
+        baseLayoutHash,
         text: z.string().describe("完整紧凑文本"),
         layout: LayoutOptionsSchema.optional().describe("布局方式，默认只摆放新卡片"),
         dryRun: z.boolean().optional().describe("只预览不写入；校验与正式写入相同"),
@@ -422,6 +424,7 @@ export function registerGraphTools(
       title: "跨规则查询节点",
       outputSchema: z.object({
         scanned: z.number(),
+        unreadableGraphs: z.array(z.string()).optional(),
         hits: z.array(z.object({ graphId: z.string(), name: z.string(), enable: z.boolean(), lines: z.string() })),
       }),
       description: `在服务端扫描全部规则，只返回命中的节点（紧凑文本），不把整张规则传回对话。
@@ -432,7 +435,7 @@ export function registerGraphTools(
   - nodeType: 节点类型，如 varChange
   - contains: 节点文本包含的字符串
   - graphs: 只查这些规则
-返回：{scanned, hits:[{graphId, name, enable, lines}]}`,
+返回：{scanned, hits:[{graphId, name, enable, lines}], unreadableGraphs?}。unreadableGraphs 列出的规则读取失败，不能据此排除引用。`,
       inputSchema: z.object({
         variable: z.string().optional(),
         device: z.string().optional(),
@@ -538,11 +541,12 @@ export function registerGraphTools(
     async ({ name, nodes, text, variables, enable }) => {
       try {
         gatewayManager.ensureConnected();
-        if (!nodes === !text) return textResult("Error: nodes 与 text 必须且只能提供一个 (create_graph)", undefined, true);
+        const gateway = gatewayManager.gateway!;
+        if ((nodes === undefined) === (text === undefined)) return textResult("Error: nodes 与 text 必须且只能提供一个 (create_graph)", undefined, true);
         let createNodes = nodes as GraphNode[] | undefined;
         let createVariables = variables;
-        if (text) {
-          const ctx = await buildTextContext(gatewayManager.gateway!, "rule", [], text);
+        if (text !== undefined) {
+          const ctx = await buildTextContext(gateway, "rule", [], text);
           ctx.scope = "rule";
           const parsed = textToNodes(text, ctx);
           const foreign = parsed.variables.filter((variable) => variable.scope !== "rule");
@@ -550,7 +554,8 @@ export function registerGraphTools(
           createNodes = parsed.nodes;
           createVariables = [...(variables || []), ...parsed.variables.map(({ id, type, value, name: label }) => ({ id, type, value, ...(label ? { name: label } : {}) }))] as typeof variables;
         }
-        const result = await createGraph(gatewayManager.gateway!, { name, nodes: createNodes!, variables: createVariables, enable });
+        if (!createNodes?.length) return textResult("Error: 规则至少需要一个节点 (create_graph)", undefined, true);
+        const result = await createGraph(gateway, { name, nodes: createNodes, variables: createVariables, enable });
         if (!result.success) return errorResult(new Error(result.error), "create_graph");
 
         return writeResult({ graphId: result.data?.graphId, message: result.message, ...(result.data?.warnings ? { warnings: result.data.warnings } : {}) });
@@ -653,7 +658,7 @@ export function registerGraphTools(
     {
       title: "校验并提交复杂规则草稿",
       outputSchema: CreatedOutput.extend({ nodeCount: z.number().optional(), note: z.string().optional() }),
-      description: "仅传 draftId，服务端会对完整草稿执行结构校验、真实设备能力校验、自动布局和规则创建。成功后保留提交结果供幂等重试，失败时恢复为可编辑状态。",
+      description: "仅传 draftId，校验并创建规则。成功后保留规则 ID，校验失败可编辑。提交结果未知时保留原 ID，再次提交只回读核对，不重复创建。",
       inputSchema: z.object({ draftId: z.string().uuid().describe("草稿 ID") }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -668,7 +673,7 @@ export function registerGraphTools(
         }
         const result = await createGraph(gatewayManager.gateway!, commit.input!);
         if (!result.success) {
-          return textResult(restoreDraftError(draftId, commitToken, new Error(result.error)), undefined, true);
+          return textResult(restoreDraftError(draftId, commitToken, new Error(result.error), !!result.outcome || !!commit.input?.confirmOnly), undefined, true);
         }
         // 规则已经建好：此后更新草稿状态失败（草稿在提交期间被丢弃或过期、草稿文件写不进去）只作提示，不能把成功报成失败
         const graphId = result.data!.graphId;
@@ -683,7 +688,7 @@ export function registerGraphTools(
         }
         return writeResult({ graphId, nodeCount: summary?.nodeCount ?? commit.input!.nodes.length, message: result.message, ...warnings, ...(note ? { note } : {}) });
       } catch (error) {
-        return textResult(restoreDraftError(draftId, commitToken, error), undefined, true);
+        return textResult(restoreDraftError(draftId, commitToken, error, true), undefined, true);
       }
     }
   );
@@ -713,7 +718,7 @@ export function registerGraphTools(
     {
       title: "更新自动化规则",
       outputSchema: z.object({ success: z.literal(true) }),
-      description: `更新现有自动化规则（兼容保留）。修改节点请优先使用 mijia_patch_graph，只发送变化的节点；本工具的 nodes 必须是完整节点列表，会整体替换。
+      description: `更新现有自动化规则。先读 mijia_get_graph，必须传 baseHash，移动已有卡片还需 baseLayoutHash。修改节点请优先使用 mijia_patch_graph；本工具的 nodes 必须是完整节点列表，会整体替换。
 
 注意：如果更新 nodes 节点列表，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。只更新名称或启用状态时无需加载 Skill。
 
@@ -726,6 +731,8 @@ export function registerGraphTools(
 更新 nodes 时会自动进行节点布局（保留原有位置信息）、连接完整性校验与设备能力校验。`,
       inputSchema: z.object({
         id: z.string().describe("规则ID"),
+        baseHash,
+        baseLayoutHash,
         name: z.string().optional().describe("新规则名称"),
         nodes: z.array(z.record(z.unknown())).optional().describe("完整的新节点列表"),
         enable: z.boolean().optional().describe("是否启用"),
@@ -737,10 +744,10 @@ export function registerGraphTools(
         openWorldHint: true,
       },
     },
-    async ({ id, name, nodes, enable }) => {
+    async ({ id, baseHash, baseLayoutHash, name, nodes, enable }) => {
       try {
         gatewayManager.ensureConnected();
-        const result = await updateGraph(gatewayManager.gateway!, id, { name, nodes: nodes as GraphNode[] | undefined, enable });
+        const result = await updateGraph(gatewayManager.gateway!, id, { baseHash, baseLayoutHash, name, nodes: nodes as GraphNode[] | undefined, enable });
         if (!result.success) return errorResult(new Error(result.error), "update_graph");
 
         return textResult(result.message || "更新成功", { success: true });
@@ -756,7 +763,7 @@ export function registerGraphTools(
     {
       title: "删除自动化规则",
       outputSchema: WriteReceiptSchema.extend({ success: z.literal(true), id: z.string().optional() }),
-      description: `删除指定的自动化规则，并清理对应的本规则变量作用域。
+      description: `删除指定的自动化规则，并清理对应的本规则变量作用域。必须传读取规则时的 baseHash。
 
 此操作不可恢复，请确认后再执行。
 
@@ -764,6 +771,8 @@ export function registerGraphTools(
   - id (string): 规则ID`,
       inputSchema: z.object({
         id: z.string().describe("规则ID"),
+        baseHash,
+        baseLayoutHash,
       }),
       annotations: {
         readOnlyHint: false,
@@ -772,10 +781,10 @@ export function registerGraphTools(
         openWorldHint: true,
       },
     },
-    async ({ id }) => {
+    async ({ id, baseHash, baseLayoutHash }) => {
       try {
         gatewayManager.ensureConnected();
-        const result = await deleteGraph(gatewayManager.gateway!, id);
+        const result = await deleteGraph(gatewayManager.gateway!, id, { baseHash, baseLayoutHash });
         if (!result.success) return errorResult(new Error(result.error), "delete_graph");
 
         return writeResult({ success: true, id }, result.message || "删除成功");
@@ -791,13 +800,15 @@ export function registerGraphTools(
     {
       title: "切换规则状态",
       outputSchema: WriteReceiptSchema.extend({ success: z.literal(true), id: z.string().optional(), enable: z.boolean() }),
-      description: `启用或禁用指定的自动化规则。
+      description: `启用或禁用指定的自动化规则。必须传读取规则时的 baseHash。
 
 参数：
   - id (string): 规则ID
   - enable (boolean): 是否启用`,
       inputSchema: z.object({
         id: z.string().describe("规则ID"),
+        baseHash,
+        baseLayoutHash,
         enable: z.boolean().describe("是否启用"),
       }),
       annotations: {
@@ -807,10 +818,10 @@ export function registerGraphTools(
         openWorldHint: true,
       },
     },
-    async ({ id, enable }) => {
+    async ({ id, baseHash, baseLayoutHash, enable }) => {
       try {
         gatewayManager.ensureConnected();
-        const result = await toggleGraph(gatewayManager.gateway!, id, enable);
+        const result = await toggleGraph(gatewayManager.gateway!, id, enable, { baseHash, baseLayoutHash });
         if (!result.success) return errorResult(new Error(result.error), "toggle_graph");
 
         return writeResult({ success: true, id, enable }, result.message || (enable ? "规则已启用 [启用]" : "规则已禁用 [禁用]"));
@@ -862,7 +873,7 @@ export function registerGraphTools(
     },
     async ({ id, graph }) => {
       try {
-        if (!graph && !id) return textResult("Error: 必须提供 id 或 graph 之一 (validate_graph)", undefined, true);
+        if ((graph === undefined) === (id === undefined) || id === '') return textResult("Error: 必须提供 id 或 graph 之一 (validate_graph)", undefined, true);
         let target: Graph;
         if (graph) {
           target = withDefaultCfg(graph);

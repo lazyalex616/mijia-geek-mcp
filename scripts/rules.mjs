@@ -11,23 +11,21 @@
  *   OH_MY_SAGE_TOKEN  Bearer token（服务端设置了 MCP_AUTH_TOKEN 时必填）
  *
  * 用法：
- *   node scripts/rules.mjs pull [规则ID...] [--dir rules]   拉取规则（缺省为全部）
+ *   node scripts/rules.mjs pull [规则ID...] [--dir rules]   拉取规则（缺省为全部）；本地正文与网关不同时不覆盖
  *   node scripts/rules.mjs push <文件...> [--dry-run]       推送修改；--dry-run 只预览差异
  *   node scripts/rules.mjs status [--dir rules]              对比本地文件与网关是否一致
- *   node scripts/rules.mjs call <工具名> [JSON参数]          直接调用任意 MCP 工具
+ *   node scripts/rules.mjs call <工具名> [JSON参数]          直接调用 MCP 工具（mijia_auth、mijia_disconnect 除外）
  */
 
-import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
+import { randomUUID } from 'node:crypto';
+import { link, lstat, open, readFile, rename, unlink, mkdir, readdir } from 'node:fs/promises';
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-
-const HEADER_ID = /^# id: (.+)$/m;
-const HEADER_BASE = /^# base: ([0-9a-f]{16})$/m;
+import { formatRuleFile, parseRuleFile, pulledRuleFile, requireCallable, requireRevision, validFileId, validHash } from './rule-file.mjs';
 
 function fail(message) {
-  console.error(message);
-  process.exit(1);
+  throw new Error(message);
 }
 
 function parseArgs(argv) {
@@ -35,8 +33,12 @@ function parseArgs(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--dir") flags.dir = argv[++i];
+    if (arg === "--dir") {
+      if (!argv[i + 1] || argv[i + 1].startsWith('--')) fail('--dir 需要目录');
+      flags.dir = argv[++i];
+    }
     else if (arg === "--dry-run") flags.dryRun = true;
+    else if (arg.startsWith('--')) fail(`未知选项：${arg}`);
     else positional.push(arg);
   }
   return { positional, flags };
@@ -49,13 +51,14 @@ async function connect() {
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
   });
-  const client = new Client({ name: "oh-my-sage-rules", version: "1.0.0" });
+  const client = new Client({ name: "mijia-geek-rules", version: "1.0.0" });
   await client.connect(transport);
   return client;
 }
 
 /** 调用工具并返回结构化结果；工具报错时直接退出 */
 async function callTool(client, name, args) {
+  requireRevision(name, args);
   const result = await client.callTool({ name, arguments: args });
   const text = (result.content || []).map((item) => item.text || "").join("\n");
   if (result.isError) fail(text);
@@ -67,61 +70,94 @@ async function callTool(client, name, args) {
   }
 }
 
-function fileContent(data) {
-  return `# id: ${data.id}\n# name: ${data.name}\n# enable: ${data.enable}\n# base: ${data.hash}\n\n${data.text.trimEnd()}\n`;
+async function readRule(file, optional = false) {
+  const info = await lstat(file).catch((error) => {
+    if (optional && error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info) return undefined;
+  if (!info.isFile() || info.size > 8 * 1024 * 1024) fail(`${file} 需要是 8 MiB 以内的普通文件`);
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readFile(file));
 }
 
-function stripHeader(content) {
-  return content.split(/\r?\n/).filter((line) => !/^# (id|name|enable|base): /.test(line)).join("\n").trim();
+async function saveRule(file, before, content) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const output = await open(temp, 'wx', 0o600);
+  try {
+    try {
+      await output.writeFile(content);
+      await output.sync();
+    } finally { await output.close(); }
+    if (before === undefined) await link(temp, file);
+    else {
+      if (await readRule(file) !== before) fail(`${file} 在请求期间被修改，未覆盖本地文件，请先核对网关状态`);
+      await rename(temp, file);
+    }
+  } finally {
+    await unlink(temp).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  }
 }
 
 async function pull(client, ids, dir) {
-  await mkdir(dir, { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
   let targets = ids;
   if (targets.length === 0) {
     const list = await callTool(client, "mijia_get_graphs", { response_format: "json" });
     targets = list.graphs.map((graph) => graph.id);
   }
   for (const id of targets) {
+    if (!validFileId(id)) fail('规则 ID 不适合作为文件名');
+    const file = join(dir, `${id}.rule`);
+    const before = await readRule(file, true);
+    const previous = before === undefined ? { id } : parseRuleFile(before, file);
+    if (previous.id !== id) fail(`${file} 的规则 ID 不一致，未覆盖本地文件`);
     const data = await callTool(client, "mijia_get_graph", { id, format: "text" });
-    await writeFile(join(dir, `${id}.rule`), fileContent(data), "utf8");
+    await saveRule(file, before, pulledRuleFile(data, previous, file));
     console.log(`拉取 ${id} ${data.name}（${data.nodeCount} 个节点）`);
   }
 }
 
 async function push(client, files, dryRun) {
   for (const file of files) {
-    const content = await readFile(file, "utf8");
-    const id = HEADER_ID.exec(content)?.[1]?.trim();
-    const baseHash = HEADER_BASE.exec(content)?.[1];
-    if (!id || !baseHash) fail(`${file} 缺少 # id 或 # base 文件头，请先 pull`);
-    const data = await callTool(client, "mijia_put_graph_text", { id, baseHash, text: stripHeader(content), dryRun: Boolean(dryRun) });
+    const content = await readRule(file);
+    const previous = parseRuleFile(content, file);
+    const { id, baseHash, baseLayoutHash, text } = previous;
+    const data = await callTool(client, "mijia_put_graph_text", { id, baseHash, baseLayoutHash, text, dryRun: Boolean(dryRun) });
+    if (dryRun && (data.graphId !== id || !validHash(data.hash) || data.truncated)) fail(`${file} 的预览结果不完整或 ID 不一致`);
     console.log(`${file}: ${data.message}`);
     if (data.added?.length) console.log(`  新增: ${data.added.join(", ")}`);
     if (data.changed?.length) console.log(`  修改: ${data.changed.join(", ")}`);
     if (data.removed?.length) console.log(`  删除: ${data.removed.join(", ")}`);
     if (data.noteChanged) console.log("  备注已更新");
-    if (!dryRun && data.text) await writeFile(file, fileContent(data), "utf8");
+    for (const warning of data.warnings ?? []) console.warn(`${file}: ${warning}`);
+    if (data.truncated) console.warn(`${file}: 回执已截断，本地文件未覆盖，请先核对状态，不要重复提交`);
+    else if (!dryRun) {
+      try { await saveRule(file, content, formatRuleFile(data, previous)); }
+      catch (error) { fail(`${file}: 网关已返回结果，本地文件更新失败，请先核对状态，不要重复提交：${error.message}`); }
+    }
   }
 }
 
 async function status(client, dir) {
   const files = (await readdir(dir)).filter((name) => name.endsWith(".rule"));
   for (const name of files) {
-    const content = await readFile(join(dir, name), "utf8");
-    const id = HEADER_ID.exec(content)?.[1]?.trim();
-    const baseHash = HEADER_BASE.exec(content)?.[1];
-    if (!id) continue;
-    const data = await callTool(client, "mijia_get_graph", { id, ifNoneMatch: baseHash });
-    console.log(`${data.unchanged ? "一致" : "网关已变化"}  ${name}`);
+    const content = await readRule(join(dir, name));
+    const { id, baseHash, baseLayoutHash } = parseRuleFile(content, name);
+    const data = await callTool(client, "mijia_get_graph", baseLayoutHash ? { id, detail: 'summary' } : { id, ifNoneMatch: baseHash });
+    if (data.id !== id || data.truncated || !validHash(data.hash) || (baseLayoutHash && !validHash(data.layoutHash))) fail(`${name} 的版本回执不完整`);
+    const same = data.hash === baseHash && (!baseLayoutHash || data.layoutHash === baseLayoutHash);
+    console.log(`${same ? "网关版本未变" : "网关已变化"}  ${name}`);
   }
 }
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { positional, flags } = parseArgs(rest);
+  if (flags.dryRun && command !== 'push') fail('--dry-run 只适用于 push');
   const dir = resolve(flags.dir || "rules");
   if (!command) fail("用法见文件头注释：pull | push | status | call");
+  // 连接前拒绝，不把登录码或断开请求发给服务端
+  if (command === "call" && positional[0]) requireCallable(positional[0]);
   const client = await connect();
   try {
     if (command === "pull") await pull(client, positional, dir);
@@ -132,7 +168,9 @@ async function main() {
     else if (command === "call") {
       const [name, json] = positional;
       if (!name) fail("call 需要工具名");
-      const result = await client.callTool({ name, arguments: json ? JSON.parse(json) : {} });
+      const args = json ? JSON.parse(json) : {};
+      requireRevision(name, args);
+      const result = await client.callTool({ name, arguments: args });
       process.stdout.write(`${(result.content || []).map((item) => item.text || "").join("\n")}\n`);
       if (result.isError) process.exitCode = 1;
     } else fail(`未知命令 ${command}`);
@@ -141,4 +179,7 @@ async function main() {
   }
 }
 
-main().catch((error) => fail(String(error?.stack || error)));
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});

@@ -255,8 +255,8 @@ function layoutRegion(ids: string[], edges: Edge[], nodeById: Map<string, GraphN
         up.get(to)!.push(from);
     }
     const position = new Map<string, number>();
-    const refresh = () => layers.forEach((layer) => layer.forEach((item, index) => position.set(item.id, index)));
-    refresh();
+    const refresh = (layer: LayerNode[]) => layer.forEach((item, index) => position.set(item.id, index));
+    layers.forEach(refresh);
     const crossingsOf = (): number => {
         let total = 0;
         for (let l = 0; l + 1 < layers.length; l++) {
@@ -276,17 +276,17 @@ function layoutRegion(ids: string[], edges: Edge[], nodeById: Map<string, GraphN
         });
         keyed.sort((a, b) => a.key - b.key || a.index - b.index);
         layer.splice(0, layer.length, ...keyed.map((entry) => entry.item));
+        refresh(layer);
     };
     let best = layers.map((layer) => [...layer]);
     let bestCrossings = crossingsOf();
     for (let sweep = 0; sweep < 8 && bestCrossings > 0; sweep++) {
-        if (sweep % 2 === 0) for (let l = 1; l < layers.length; l++) { sortLayer(layers[l], up); refresh(); }
-        else for (let l = layers.length - 2; l >= 0; l--) { sortLayer(layers[l], down); refresh(); }
+        if (sweep % 2 === 0) for (let l = 1; l < layers.length; l++) sortLayer(layers[l], up);
+        else for (let l = layers.length - 2; l >= 0; l--) sortLayer(layers[l], down);
         const current = crossingsOf();
         if (current < bestCrossings) { bestCrossings = current; best = layers.map((layer) => [...layer]); }
     }
     layers.splice(0, layers.length, ...best);
-    refresh();
 
     // 坐标：x 按列宽累加；y 先按顺序紧排，再向上下游中心对齐（保持顺序与间距）
     const xs: number[] = [];
@@ -340,8 +340,8 @@ function topoOrder(ids: string[], forward: Array<[string, string]>): string[] {
     for (const [from, to] of forward) { indeg.set(to, indeg.get(to)! + 1); out.get(from)!.push(to); }
     const queue = ids.filter((id) => indeg.get(id) === 0);
     const order: string[] = [];
-    while (queue.length) {
-        const id = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+        const id = queue[head];
         order.push(id);
         for (const next of out.get(id)!) { indeg.set(next, indeg.get(next)! - 1); if (indeg.get(next) === 0) queue.push(next); }
     }
@@ -545,8 +545,9 @@ function segmentsCross(a: [number, number], b: [number, number], c: [number, num
 /** 只读布局质量检查：确定重叠、可能重叠、穿卡连线、交叉估计、回连、分区 */
 export function layoutReport(nodes: GraphNode[]): LayoutReport {
     const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const missingPositions = nodes.filter((node) => !storedBox(node)).map((node) => node.id);
     const boxes = new Map(nodes.flatMap((node) => { const box = storedBox(node); return box ? [[node.id, box] as const] : []; }));
+    const missingPositions = nodes.filter((node) => !boxes.has(node.id)).map((node) => node.id);
+    const safe = new Map([...boxes].map(([id, box]) => [id, safeBox(nodeById.get(id)!, box)]));
     const ids = [...boxes.keys()];
     const overlaps: Array<[string, string]> = [];
     const possibleOverlaps: Array<[string, string]> = [];
@@ -554,12 +555,13 @@ export function layoutReport(nodes: GraphNode[]): LayoutReport {
         for (let j = i + 1; j < ids.length; j++) {
             const a = boxes.get(ids[i])!, b = boxes.get(ids[j])!;
             if (intersects(a, b)) overlaps.push([ids[i], ids[j]]);
-            else if (intersects(safeBox(nodeById.get(ids[i])!, a), safeBox(nodeById.get(ids[j])!, b), MIN_SPACING)) possibleOverlaps.push([ids[i], ids[j]]);
+            else if (intersects(safe.get(ids[i])!, safe.get(ids[j])!, MIN_SPACING)) possibleOverlaps.push([ids[i], ids[j]]);
         }
     }
 
     const flowNodes = nodes.filter((node) => !ANNOTATION_TYPES.has(node.type));
-    const edges = collectEdges(flowNodes).filter((edge) => boxes.has(edge.from) && boxes.has(edge.to));
+    const allEdges = collectEdges(flowNodes);
+    const edges = allEdges.filter((edge) => boxes.has(edge.from) && boxes.has(edge.to));
     const routes = edges.map((edge) => {
         const from = nodeById.get(edge.from)!, to = nodeById.get(edge.to)!;
         const outPorts = Object.keys(from.outputs || {});
@@ -604,7 +606,7 @@ export function layoutReport(nodes: GraphNode[]): LayoutReport {
         }
     }
     const backEdges = edges.filter((edge) => boxes.get(edge.to)!.x < boxes.get(edge.from)!.x + boxes.get(edge.from)!.width / 2).length;
-    const regions = components(flowNodes.map((node) => node.id), collectEdges(flowNodes))
+    const regions = components(flowNodes.map((node) => node.id), allEdges)
         .map((group) => ({ ids: group, box: boundsOf(group.flatMap((id) => boxes.has(id) ? [boxes.get(id)!] : [])) }))
         .filter((region): region is { ids: string[]; box: Box } => region.box !== null);
 

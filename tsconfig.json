@@ -2,7 +2,8 @@
   "extends": "./tsconfig.mcp.json",
   "compilerOptions": {
     "rootDir": ".",
+    "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.mts"]
 }

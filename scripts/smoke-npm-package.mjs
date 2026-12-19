@@ -2,14 +2,23 @@
 // Runs against the installed package in the current directory; never connects to a gateway.
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { createInterface } from 'node:readline';
 import path from 'node:path';
 
 const require = createRequire(path.join(process.cwd(), 'x.js'));
 const entry = require.resolve('oh-my-sage-mcp/dist/mcp/mcp/cli.js');
-const fail = (msg) => { console.error('FAIL', msg); process.exit(1); };
+const fail = (msg) => { throw new Error(`FAIL: ${msg}`); };
+const env = { ...process.env, MCP_TRANSPORT: 'stdio', MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: '0', MCP_AUTH_TOKEN: '', GATEWAY_URL: '' };
+
+function checkServerInfo(info, transport) {
+  if (info?.name !== 'mijia-geek') fail(transport + ' server name mismatch');
+  if (info.version !== process.argv[2]) fail(transport + ' version mismatch');
+}
 
 // ---------- stdio ----------
-const child = spawn(process.execPath, [entry], { env: { ...process.env, GATEWAY_URL: 'http://192.0.2.1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+const child = spawn(process.execPath, [entry], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+process.once('exit', () => child.kill());
+child.stdout.setEncoding('utf8');
 let buf = '';
 const pending = new Map();
 child.stdout.on('data', (d) => {
@@ -35,28 +44,43 @@ const status = await rpc(3, 'tools/call', { name: 'mijia_status', arguments: {} 
 child.kill();
 const names = tools.result.tools.map((t) => t.name);
 console.log('stdio server', init.result.serverInfo, 'tools', names.length);
-if (init.result.serverInfo.version !== process.argv[2]) fail('version mismatch');
-if (names.length !== 32) fail('expected 32 tools');
+checkServerInfo(init.result.serverInfo, 'stdio');
+if (names.length !== 32 || new Set(names).size !== 32) fail('expected 32 distinct tools');
 if (!tools.result.tools.every(tool => tool.outputSchema?.type === 'object')) fail('missing output schema');
 if (status.result?.structuredContent?.connected !== false) fail('expected disconnected structured status');
 console.log('mijia_status', JSON.stringify(status.result.content?.[0]?.text ?? status.result).slice(0, 120));
 
 // ---------- http ----------
-const port = 38790;
-const srv = spawn(process.execPath, [entry, '--http'], { env: { ...process.env, MCP_HTTP_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
-let ok = false;
-for (let i = 0; i < 40 && !ok; i++) {
-  await new Promise((r) => setTimeout(r, 250));
-  try { const r = await fetch(`http://127.0.0.1:${port}/healthz`); ok = r.ok; if (ok) console.log('healthz', await r.text()); } catch {}
+const srv = spawn(process.execPath, [entry, '--http'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+const stderr = createInterface({ input: srv.stderr });
+const timeout = setTimeout(() => srv.kill(), 15_000);
+try {
+  let url;
+  for await (const line of stderr) {
+    url = /running on (http:\/\/127\.0\.0\.1:\d+\/mcp)$/.exec(line)?.[1];
+    if (url) break;
+  }
+  if (!url) fail('server did not announce a local endpoint');
+  const health = await fetch(new URL('/healthz', url), { signal: AbortSignal.timeout(5000) });
+  const state = await health.json();
+  if (!health.ok || !state.ok || state.connected !== false) fail('healthz');
+  const r = await fetch(url, {
+    method: 'POST', signal: AbortSignal.timeout(5000),
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } } }),
+  });
+  const body = await r.text();
+  if (!r.ok || !r.headers.get('mcp-session-id')) fail('http initialize ' + r.status);
+  // SDK 的 SSE 流每条 data 行承载一个 JSON 对象，也兼容直接返回 JSON 的传输。
+  const messages = r.headers.get('content-type')?.startsWith('text/event-stream')
+    ? body.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).filter(Boolean)
+    : [body];
+  const reply = messages.map(line => JSON.parse(line)).find(msg => msg.id === 1);
+  checkServerInfo(reply?.result?.serverInfo, 'http');
+  console.log('http initialize', r.status, 'session yes');
+} finally {
+  clearTimeout(timeout);
+  stderr.close();
+  srv.kill();
 }
-if (!ok) { srv.kill(); fail('healthz'); }
-const r = await fetch(`http://127.0.0.1:${port}/mcp`, {
-  method: 'POST',
-  headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } } }),
-});
-const body = await r.text();
-srv.kill();
-if (!r.ok || !body.includes('oh-my-sage')) fail('http initialize ' + r.status + ' ' + body.slice(0, 200));
-console.log('http initialize', r.status, 'session', r.headers.get('mcp-session-id') ? 'yes' : 'no');
 console.log('ALL OK');

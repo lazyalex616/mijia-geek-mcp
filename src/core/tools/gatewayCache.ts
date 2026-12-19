@@ -26,10 +26,21 @@ export interface GraphListEntry {
     createTime?: number;
 }
 
+/** An incomplete inventory cannot establish that an ID or a variable is unused. */
+export async function readGraphList(gateway: GatewayClient): Promise<GraphListEntry[]> {
+    const list = await gateway.callApi<GraphListEntry[]>('getGraphList', {}, 10000);
+    if (!Array.isArray(list) || list.some((item) => typeof item?.id !== 'string' || !item.id.trim())
+        || new Set(list.map((item) => item.id)).size !== list.length) {
+        throw new Error('网关未返回有效的规则列表');
+    }
+    return list;
+}
+
 interface GatewayCache {
     devList?: { at: number; promise: Promise<DeviceListResponse['devList']> };
     /** 最近一次强制刷新设备表的时间；成功前失败会清除 */
     forcedAt?: number;
+    revision: number;
     graphs: Map<string, { version: number; at: number; nodes: GraphNode[] }>;
 }
 
@@ -38,7 +49,7 @@ const caches = new WeakMap<object, GatewayCache>();
 function cacheOf(gateway: GatewayClient): GatewayCache {
     let cache = caches.get(gateway);
     if (!cache) {
-        cache = { graphs: new Map() };
+        cache = { graphs: new Map(), revision: 0 };
         caches.set(gateway, cache);
     }
     return cache;
@@ -49,7 +60,14 @@ export async function getDeviceList(gateway: GatewayClient, options: { force?: b
     const cache = cacheOf(gateway);
     const now = Date.now();
     if (!options.force && cache.devList && now - cache.devList.at < DEVICE_LIST_TTL_MS) return cache.devList.promise;
-    const promise = gateway.callApi<DeviceListResponse>('getDevList', {}, 10000).then((response) => response?.devList || {});
+    const promise = gateway.callApi<DeviceListResponse>('getDevList', {}, 10000).then((response) => {
+        const devices = response?.devList;
+        if (!devices || typeof devices !== 'object' || Array.isArray(devices)
+            || Object.entries(devices).some(([id, item]) => !id.trim() || !item || typeof item !== 'object' || Array.isArray(item))) {
+            throw new Error('网关未返回有效的设备列表');
+        }
+        return devices;
+    });
     cache.devList = { at: now, promise };
     if (options.force) cache.forcedAt = now;
     promise.catch(() => {
@@ -76,7 +94,9 @@ export async function getDeviceListFor(gateway: GatewayClient, tokens: string[],
 
 /** 规则内容变化后（写入、删除）调用 */
 export function invalidateGraph(gateway: GatewayClient, id: string): void {
-    cacheOf(gateway).graphs.delete(id);
+    const cache = cacheOf(gateway);
+    cache.revision++;
+    cache.graphs.delete(id);
 }
 
 /** 有界并发 map，结果按输入顺序返回；单项失败返回 null 而不是整体失败 */
@@ -109,19 +129,28 @@ export interface ScannedGraph {
  */
 export async function scanGraphs(gateway: GatewayClient, options: { ids?: string[]; fresh?: boolean } = {}): Promise<ScannedGraph[]> {
     const cache = cacheOf(gateway);
-    const list = await gateway.callApi<GraphListEntry[]>('getGraphList', {}, 10000);
-    const summaries = (Array.isArray(list) ? list : []).filter((item) => !options.ids || options.ids.includes(item.id));
-    const live = new Set((Array.isArray(list) ? list : []).map((item) => item.id));
-    for (const id of cache.graphs.keys()) if (!live.has(id)) cache.graphs.delete(id);
+    const revision = cache.revision;
+    const list = await readGraphList(gateway);
+    const ids = options.ids && new Set(options.ids);
+    const summaries = ids ? list.filter((item) => ids.has(item.id)) : list;
+    const live = new Set(list.map((item) => item.id));
+    if (revision === cache.revision) for (const id of cache.graphs.keys()) if (!live.has(id)) cache.graphs.delete(id);
     const now = Date.now();
     const nodes = await settleLimit(summaries, SCAN_CONCURRENCY, async (summary) => {
         const version = summary.userData?.lastUpdateTime ?? -1;
         const hit = cache.graphs.get(summary.id);
-        if (!options.fresh && hit && hit.version === version && version !== -1 && now - hit.at < GRAPH_CACHE_MAX_AGE_MS) return hit.nodes;
-        const graph = await gateway.callApi<{ nodes?: GraphNode[] }>('getGraph', { id: summary.id }, 10000);
-        const result = graph?.nodes || [];
-        cache.graphs.set(summary.id, { version, at: Date.now(), nodes: result });
-        return result;
+        if (revision === cache.revision && !options.fresh && hit && hit.version === version && version !== -1 && now - hit.at < GRAPH_CACHE_MAX_AGE_MS) return hit.nodes;
+        if (revision === cache.revision) cache.graphs.delete(summary.id);
+        const graph = await gateway.callApi<{ id?: string; cfg?: { id?: string }; nodes?: GraphNode[] }>('getGraph', { id: summary.id }, 10000);
+        if (!Array.isArray(graph?.nodes) || (graph.id !== undefined && graph.id !== summary.id)
+            || (graph.cfg?.id !== undefined && graph.cfg.id !== summary.id)
+            || graph.nodes.some((node) => typeof node?.id !== 'string' || !node.id.trim() || typeof node.type !== 'string' || !node.type || !node.props || typeof node.props !== 'object' || Array.isArray(node.props))
+            || new Set(graph.nodes.map((node) => node.id)).size !== graph.nodes.length) {
+            return null;
+        }
+        // A scan started before a save must not put the old snapshot back.
+        if (revision === cache.revision) cache.graphs.set(summary.id, { version, at: Date.now(), nodes: graph.nodes });
+        return graph.nodes;
     });
     return summaries.map((summary, index) => ({ summary, nodes: nodes[index] }));
 }

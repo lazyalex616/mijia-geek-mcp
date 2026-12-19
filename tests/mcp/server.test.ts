@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { GatewayClient } from '../../src/core/gateway/client';
 import type { GatewayConnectOptions, GatewayManager } from '../../src/core/gateway/manager';
 import { createServer } from '../../src/mcp/server';
+import { GraphDraftStore } from '../../src/mcp/tools/graphDraft';
 import { MAX_STRUCTURED_BYTES } from '../../src/mcp/utils';
+
+// 内存传输仍会初始化草稿存储。每个用例使用独立目录，避免读取或清理用户的草稿。
+function isolatedServer(t: TestContext, manager: GatewayManager) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mijia-geek-server-'));
+    const drafts = new GraphDraftStore(path.join(directory, 'drafts.json'));
+    t.after(() => {
+        drafts.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+    });
+    return createServer({ gatewayUrl: 'http://gw.example' }, manager, drafts);
+}
 
 /** 只记录登录参数的替身管理器，不连接真实网关 */
 function recordingManager(): GatewayManager & { calls: Array<{ url?: string; options?: GatewayConnectOptions }> } {
@@ -19,11 +34,11 @@ function recordingManager(): GatewayManager & { calls: Array<{ url?: string; opt
     };
 }
 
-test('createServer 的 userConfig.gatewayUrl 传给 mijia_auth，且 reconnect 缺省时带 skipIfConnected', async () => {
+test('createServer 的 userConfig.gatewayUrl 传给 mijia_auth，且 reconnect 缺省时带 skipIfConnected', async (t) => {
     const saved = process.env.GATEWAY_URL;
     delete process.env.GATEWAY_URL;
     const manager = recordingManager();
-    const server = createServer({ gatewayUrl: 'http://gw.example' }, manager);
+    const server = isolatedServer(t, manager);
     const client = new Client({ name: 'server-test', version: '0.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     try {
@@ -31,6 +46,12 @@ test('createServer 的 userConfig.gatewayUrl 传给 mijia_auth，且 reconnect �
         const result = await client.callTool({ name: 'mijia_auth', arguments: { passcode: '123456' } });
         assert.notEqual(result.isError, true, JSON.stringify(result));
         assert.deepEqual(manager.calls, [{ url: 'http://gw.example', options: { skipIfConnected: true } }]);
+
+        manager.connect = async () => 'skipped' as const;
+        const skipped = await client.callTool({ name: 'mijia_auth', arguments: { passcode: '123456', gateway_url: 'http://other.example' } });
+        assert.equal(skipped.isError, true);
+        assert.match(JSON.stringify(skipped.content), /排队期间网关已连接/);
+        assert.doesNotMatch(JSON.stringify(skipped), /other\.example|123456/);
 
         // mijia_call_api 的 timeout 上限 120000 毫秒
         const tooLong = await client.callTool({ name: 'mijia_call_api', arguments: { method: 'getDevList', timeout: 120001 } });
@@ -56,18 +77,27 @@ function arraysWithoutItems(schema: unknown, path: string, out: string[]): void 
     for (const [key, value] of Object.entries(record)) arraysWithoutItems(value, `${path}.${key}`, out);
 }
 
-test('the MCP catalog describes structured results and all array items', async () => {
-    const server = createServer({}, recordingManager());
+test('the MCP catalog describes structured results and all array items', async (t) => {
+    const server = isolatedServer(t, recordingManager());
     const client = new Client({ name: 'schema-test', version: '0.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     try {
         await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
         const { tools } = await client.listTools();
         assert.equal(tools.length, 32);
+        assert.equal(client.getServerVersion()?.name, 'mijia-geek');
         assert.match(client.getInstructions() ?? '', /mijia_status/);
         const missing: string[] = [];
         for (const tool of tools) {
             arraysWithoutItems(tool.inputSchema, `${tool.name}.input`, missing);
+            if (['mijia_patch_graph', 'mijia_put_graph_text', 'mijia_update_graph', 'mijia_toggle_graph', 'mijia_delete_graph'].includes(tool.name)) {
+                assert.ok(tool.inputSchema.required?.includes('baseHash'), tool.name);
+                for (const baseHash of [undefined, '', 'bad', '0123456789abcdef0']) {
+                    const rejected = await client.callTool({ name: tool.name, arguments: { id: 'demo', baseHash, enable: true, text: 'a onLoad' } });
+                    assert.equal(rejected.isError, true, tool.name);
+                    assert.match(JSON.stringify(rejected.content), /baseHash/);
+                }
+            }
             assert.equal(tool.outputSchema?.type, 'object', tool.name);
             assert.ok(Object.keys(tool.outputSchema?.properties ?? {}).length > 0, tool.name);
             arraysWithoutItems(tool.outputSchema, `${tool.name}.output`, missing);
@@ -79,7 +109,7 @@ test('the MCP catalog describes structured results and all array items', async (
     }
 });
 
-test('a client can chain list, detail and conditional reads without parsing display text', async () => {
+test('a client can chain list, detail and conditional reads without parsing display text', async (t) => {
     const manager = recordingManager();
     manager.ensureConnected = () => {};
     manager.isConnected = () => true;
@@ -92,7 +122,7 @@ test('a client can chain list, detail and conditional reads without parsing disp
             throw new Error(`Unexpected method: ${method}`);
         },
     } as unknown as GatewayClient;
-    const server = createServer({}, manager);
+    const server = isolatedServer(t, manager);
     const client = new Client({ name: 'structured-test', version: '0.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     try {
@@ -120,6 +150,15 @@ test('a client can chain list, detail and conditional reads without parsing disp
         assert.ok(Array.isArray(invalid.errors) && invalid.errors.length > 0);
         assert.ok(invalid.errors.some(issue => issue.nodeId === '2'));
         assert.ok(invalid.errors.some(issue => issue.nodeId === '(empty)'));
+        for (const name of ['mijia_validate_graph', 'mijia_validate_graph_capabilities']) {
+            const ambiguous = await client.callTool({ name, arguments: { id, graph: { id, nodes: [] } } });
+            assert.equal(ambiguous.isError, true);
+        }
+        for (const input of [{ nodes: [] }, { text: '# no nodes' }]) {
+            const empty = await client.callTool({ name: 'mijia_create_graph', arguments: { name: 'Empty', ...input } });
+            assert.equal(empty.isError, true);
+            assert.match(JSON.stringify(empty.content), /至少需要一个节点/);
+        }
         const tooBig = await client.callTool({ name: 'mijia_call_api', arguments: { method: 'getLog' } });
         assert.equal(tooBig.isError, true);
         assert.equal(tooBig.structuredContent, undefined);

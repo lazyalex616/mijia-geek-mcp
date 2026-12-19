@@ -5,10 +5,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { GraphNode } from '../types/graph';
+import type { GraphBase, GraphNode } from '../types/graph';
 
 /** 递归排序对象键，数组保持原顺序 */
-function canonicalize(value: unknown): unknown {
+export function canonicalize(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(canonicalize);
     if (!value || typeof value !== 'object') return value;
     const record = value as Record<string, unknown>;
@@ -16,7 +16,7 @@ function canonicalize(value: unknown): unknown {
 }
 
 /** 去掉 cfg.pos（卡片坐标不影响规则语义） */
-function withoutPos(node: GraphNode): unknown {
+export function withoutPos(node: GraphNode): GraphNode {
     const { pos: _pos, ...cfg } = (node.cfg || {}) as Record<string, unknown>;
     return { ...node, cfg };
 }
@@ -43,6 +43,21 @@ export function positionKey(node: GraphNode | undefined): string {
 export function layoutHash(nodes: GraphNode[]): string {
     const entries = (nodes || []).map((node) => [node.id, positionKey(node)]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     return createHash('sha256').update(JSON.stringify(entries)).digest('hex').slice(0, 16);
+}
+
+/** Core callers include plain JS clients that bypass MCP argument validation. */
+export function staleError(nodes: GraphNode[], input: GraphBase, moving = false): string | null {
+    if (typeof input?.baseHash !== 'string' || !/^[0-9a-f]{16}$/.test(input.baseHash)) {
+        return '修改已有规则必须传入 mijia_get_graph 返回的 hash 作为 baseHash';
+    }
+    const hash = graphHash(nodes);
+    if (input.baseHash !== hash) return `规则已被修改（hash 不一致），请重新读取后再改；当前 hash=${hash}`;
+    if (moving && input.baseLayoutHash === undefined) return '移动已有卡片或重排必须同时传入 baseLayoutHash';
+    if (input.baseLayoutHash !== undefined) {
+        const current = layoutHash(nodes);
+        if (input.baseLayoutHash !== current) return `卡片位置已被修改（layoutHash 不一致），请重新读取后再改；当前 layoutHash=${current}`;
+    }
+    return null;
 }
 
 /** 两组节点中都存在、且坐标或尺寸不同的节点 ID */

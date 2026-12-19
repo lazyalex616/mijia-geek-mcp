@@ -31,9 +31,34 @@ jobs:
         run: npx tsc --noEmit -p tsconfig.mcp.json
       - run: npm run test:unit
 
+  native:
+    # 只做静态检查：MCP 工具目录与 TypeScript 声明是否一致，以及 Rust 工作区的格式、编译和 clippy；不运行 cargo test，也不构建发布产物
+    name: catalog · rust static checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check the frozen MCP catalog
+        run: node tests/fixtures/mcp/generate.mjs
+      - name: Install Rust 1.99.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+      - run: cargo +1.99.1 metadata --locked --no-deps --format-version 1 >/dev/null
+      - run: cargo +1.99.1 fmt --all -- --check
+      - run: cargo +1.99.1 check --workspace --locked --all-targets
+      - run: cargo +1.99.1 clippy --workspace --locked --all-targets -- -D warnings
+
   package:
     # 打包一次，在 ubuntu / windows × Node 20/22/24 上安装并真实启动（详见 package-smoke.yml）。
-    # macOS 托管机器经常排不上队（排队 15 分钟后取消），不放在日常 CI；改由 macos.yml 每天定时跑。
+    # macOS 只在维护者手动选择时运行。
     uses: ./.github/workflows/package-smoke.yml
     with:
       os: '["ubuntu-latest", "windows-latest"]'

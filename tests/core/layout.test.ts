@@ -72,7 +72,7 @@ test('#29 patchGraph 仅改坐标时实际写入，其余字段不变；真正�
     assert.deepEqual(result.data!.layoutChangedIds, ['n1']);
     assert.equal(result.data!.hash, graphHash(graph.nodes), '逻辑 hash 不变');
 
-    const again = await patchGraph(gateway, graph.id, { merge });
+    const again = await patchGraph(gateway, graph.id, { baseHash: graphHash(stored().nodes), baseLayoutHash: layoutHash(stored().nodes), merge });
     assert.equal(again.success && again.message, '无变化');
     assert.equal(writes.length, 1);
 });
@@ -82,7 +82,7 @@ test('#29 upsert 只改坐标同样会保存', async () => {
     const { gateway, writes } = fakeGateway(graph);
     const moved = structuredClone(graph.nodes[0]);
     (moved.cfg as Record<string, unknown>).pos = { x: 100, y: 700, width: 528, height: 164 };
-    const result = await patchGraph(gateway, graph.id, { upsert: [moved] });
+    const result = await patchGraph(gateway, graph.id, { baseHash: graphHash(graph.nodes), baseLayoutHash: layoutHash(graph.nodes), upsert: [moved] });
     assert.equal(result.success, true);
     assert.equal(writes.length, 1);
     assert.equal(pos(writes[0].nodes[0]).y, 700);
@@ -92,7 +92,7 @@ test('#29 布局并发冲突：baseLayoutHash 过期时拒绝，即使逻辑 has
     const graph = graphOf([source('n1', { x: 100, y: 100, width: 528, height: 164 })]);
     const { gateway, writes } = fakeGateway(graph);
     const staleLayout = layoutHash(graph.nodes);
-    await patchGraph(gateway, graph.id, { merge: [{ id: 'n1', cfg: { pos: { x: 300 } } }] });
+    await patchGraph(gateway, graph.id, { baseHash: graphHash(graph.nodes), baseLayoutHash: staleLayout, merge: [{ id: 'n1', cfg: { pos: { x: 300 } } }] });
     const result = await patchGraph(gateway, graph.id, { baseHash: graphHash(graph.nodes), baseLayoutHash: staleLayout, merge: [{ id: 'n1', cfg: { pos: { x: 900 } } }] });
     assert.equal(result.success, false);
     assert.match(result.success ? '' : result.error, /layoutHash/);
@@ -105,13 +105,13 @@ test('#29 patchGraphV2 positions 只改位置并返回 moved 与 layoutHash；�
         n('b', 'delay', { output: [] }, { x: 800, y: 100, width: 528, height: 164 }),
     ]);
     const { gateway, writes } = fakeGateway(graph);
-    const ok = await patchGraphV2(gateway, graph.id, { baseLayoutHash: layoutHash(graph.nodes), positions: { b: { x: 800, y: 500 } }, verifyLayout: true });
+    const ok = await patchGraphV2(gateway, graph.id, { baseHash: graphHash(graph.nodes), baseLayoutHash: layoutHash(graph.nodes), positions: { b: { x: 800, y: 500 } }, verifyLayout: true });
     assert.equal(ok.success, true, ok.success ? '' : ok.error);
     assert.deepEqual(ok.data!.moved, ['b']);
     assert.deepEqual(ok.data!.changed, []);
     assert.equal(writes.length, 1);
     assert.equal(ok.data!.layout?.savedPositionsVerified, true);
-    const bad = await patchGraphV2(gateway, graph.id, { positions: { b: { x: 150, y: 120 } } });
+    const bad = await patchGraphV2(gateway, graph.id, { baseHash: ok.data!.hash, baseLayoutHash: ok.data!.layoutHash, positions: { b: { x: 150, y: 120 } } });
     assert.equal(bad.success, false);
     assert.match(bad.success ? '' : bad.error, /重叠/);
     assert.equal(writes.length, 1);
@@ -145,7 +145,7 @@ test('checkGraphLayout 只读：预览位置修改报告重叠与 moved，不写
 test('#30 issue 复现：已移动的卡片加一张新卡片，保存前不再重叠', async () => {
     const graph = graphOf([source('a', { x: 100, y: 384, width: 528, height: 164 })]);
     const { gateway, writes } = fakeGateway(graph);
-    const result = await writeGraphNodes(gateway, graph.id, graph, { nodes: [...graph.nodes, source('b')] });
+    const result = await writeGraphNodes(gateway, graph.id, graph, { baseHash: graphHash(graph.nodes), nodes: [...graph.nodes, source('b')] });
     assert.equal(result.success, true);
     assert.equal(writes.length, 1);
     const [a, b] = writes[0].nodes;

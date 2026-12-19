@@ -18,9 +18,11 @@ function node(id: string, type = 'onLoad'): GraphNode {
 function withStore(run: (store: GraphDraftStore, file: string) => void): void {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-my-sage-draft-'));
     const file = path.join(directory, 'drafts.json');
+    const store = new GraphDraftStore(file);
     try {
-        run(new GraphDraftStore(file), file);
+        run(store, file);
     } finally {
+        store.close();
         fs.rmSync(directory, { recursive: true, force: true });
     }
 }
@@ -44,6 +46,37 @@ test('并发进程共用草稿文件时不会互相覆盖', () => withStore((fir
     assert.deepEqual(restored.status(secondId).nodeIds, ['b']);
 }));
 
+test('a stale process re-reads a shared draft before editing, committing or discarding it', () => withStore((first, file) => {
+    const second = new GraphDraftStore(file);
+    try {
+        const id = first.begin({ name: 'shared' });
+        first.append(id, [node('a')]);
+        assert.deepEqual(second.status(id).nodeIds, ['a']);
+        // Each process sees the other's appends instead of writing its old copy back.
+        second.append(id, [node('b')]);
+        first.append(id, [node('c')]);
+        assert.deepEqual(second.status(id).nodeIds, ['a', 'b', 'c']);
+
+        const reservation = first.beginCommit(id);
+        first.holdCommit(id, reservation.commitToken);
+        // The stale copy said building; it must neither edit nor reserve a second graph ID.
+        assert.throws(() => second.edit(id, [node('d')]), /committing/);
+        const retry = second.beginCommit(id);
+        assert.equal(retry.input?.graphId, reservation.input?.graphId);
+        assert.equal(retry.input?.confirmOnly, true);
+        second.holdCommit(id, retry.commitToken);
+        assert.equal(first.status(id).status, 'committing');
+
+        assert.equal(second.delete(id), true);
+        assert.throws(() => first.status(id), /不存在或已过期/);
+        assert.throws(() => first.beginCommit(id), /不存在或已过期/);
+        const other = first.begin({ name: 'other' });
+        const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+        assert.equal(stored[id], undefined);
+        assert.ok(stored[other]);
+    } finally { second.close(); }
+}));
+
 test('相同节点重试幂等，内容变化时要求编辑', () => withStore((drafts) => {
     const id = drafts.begin({ name: 'test' });
     drafts.append(id, [node('same')]);
@@ -58,6 +91,29 @@ test('复杂规则草稿支持替换、删除和新增节点', () => withStore((
     assert.deepEqual(result.nodeIds, ['a', 'c']);
     const commit = drafts.beginCommit(id);
     assert.deepEqual(commit.input?.nodes.map((item) => item.type), ['delay', 'onLoad']);
+}));
+
+test('draft edits reject duplicate IDs and retries ignore key order', () => withStore((drafts) => {
+    const id = drafts.begin({ name: 'test' });
+    const input = node('a');
+    assert.throws(() => drafts.edit(id, [input, input]));
+    assert.equal(drafts.status(id).nodeCount, 0);
+    drafts.edit(id, [input]);
+    input.id = 'other';
+    assert.deepEqual(drafts.status(id).nodeIds, ['a']);
+    assert.equal(drafts.append(id, [{ type: 'onLoad', id: 'a', outputs: { output: [] }, cfg: {}, inputs: {}, props: {} }]).appended, 0);
+}));
+
+test('unreadable storage is not overwritten and failed edits do not mutate the live draft', () => withStore((store, file) => {
+    const id = store.begin({ name: 'Draft' });
+    store.append(id, [node('a')]);
+    fs.writeFileSync(file, '{');
+    assert.throws(() => store.append(id, [node('b')]));
+    assert.throws(() => store.beginCommit(id));
+    assert.throws(() => store.delete(id));
+    assert.deepEqual(store.status(id).nodeIds, ['a']);
+    assert.equal(store.status(id).status, 'building');
+    assert.equal(fs.readFileSync(file, 'utf8'), '{');
 }));
 
 test('重复删除已不存在节点保持幂等', () => withStore((drafts) => {
@@ -82,6 +138,35 @@ test('提交完成后重复提交返回同一规则 ID', () => withStore((drafts
     const commit = drafts.beginCommit(id);
     drafts.completeCommit(id, '1234567890123', commit.commitToken);
     assert.deepEqual(drafts.beginCommit(id), { committedGraphId: '1234567890123' });
+}));
+
+test('a lost acknowledgment retains the reserved graph ID and allows confirmation only', () => withStore((drafts, file) => {
+    const id = drafts.begin({ name: 'Lost reply' });
+    drafts.append(id, [node('start')]);
+    const commit = drafts.beginCommit(id);
+    drafts.holdCommit(id, commit.commitToken);
+    assert.throws(() => drafts.edit(id, [node('other')]));
+    const restored = new GraphDraftStore(file);
+    try {
+        const retry = restored.beginCommit(id);
+        assert.equal(retry.input?.graphId, commit.input?.graphId);
+        assert.equal(retry.input?.confirmOnly, true);
+    } finally { restored.close(); }
+}));
+
+test('a legacy committing record without a flag can only confirm its reserved graph', () => withStore((drafts, file) => {
+    const id = drafts.begin({ name: 'Before upgrade' });
+    drafts.append(id, [node('start')]);
+    const reservation = drafts.beginCommit(id);
+    const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete legacy[id].confirmOnly;
+    fs.writeFileSync(file, JSON.stringify(legacy));
+    const restored = new GraphDraftStore(file);
+    try {
+        const retry = restored.beginCommit(id);
+        assert.equal(retry.input?.graphId, reservation.input?.graphId);
+        assert.equal(retry.input?.confirmOnly, true);
+    } finally { restored.close(); }
 }));
 
 test('提交失败后草稿恢复为可编辑', () => withStore((drafts) => {
@@ -231,6 +316,7 @@ test('mijia_graph_draft_commit：提交期间草稿被丢弃仍返回已创建�
     } finally {
         await client.close();
         await server.close();
+        drafts.close();
         fs.rmSync(directory, { recursive: true, force: true });
     }
 });

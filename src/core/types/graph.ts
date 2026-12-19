@@ -20,7 +20,8 @@ export interface GraphConfig {
     userData: {
         name: string;
         lastUpdateTime: number;
-        transform: {
+        /** 画布平移缩放；网关没有返回时保持缺省，不补默认值 */
+        transform?: {
             x: number;
             y: number;
             scale: number;
@@ -48,6 +49,8 @@ export interface GraphSummary {
 /** 创建规则输入 */
 export interface CreateGraphInput {
     graphId?: string;
+    /** An interrupted draft with an unresolved write may only confirm its original ID. */
+    confirmOnly?: boolean;
     name: string;
     nodes: GraphNode[];
     enable?: boolean;
@@ -59,7 +62,12 @@ export interface CreateGraphInput {
     }>;
 }
 
-export type UpdateGraphInput = Partial<Pick<CreateGraphInput, 'name' | 'nodes' | 'enable'>>;
+export interface GraphBase {
+    baseHash: string;
+    baseLayoutHash?: string;
+}
+
+export type UpdateGraphInput = GraphBase & Partial<Pick<CreateGraphInput, 'name' | 'nodes' | 'enable'>>;
 
 /** 校验错误 */
 export interface ValidationError {

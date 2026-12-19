@@ -8,6 +8,8 @@ metadata:
 
 # 米家自动化规则创建
 
+本分支的 Rust 开发版以 `mijia-geek` 注册全部 32 个工具，但尚未启用真实网关连接。可以离线校验内联规则结构、编辑本地草稿。工具列表不能证明已连接网关。使用开发版时不要向用户索取真实登录码，也不要把草稿回执当作网关保存成功。
+
 ## 设计新自动化时的知识检索
 
 不要一开始就堆节点。先把需求拆成：触发、状态、变换、条件、动作、退出、恢复，再读取 [知识索引](references/index.md) 中最相关的一至三个模式文件。
@@ -190,7 +192,7 @@ on2  set <灯组>   2/1 = true
 4. `mijia_graph_draft_commit` 只传 `draftId`；服务端一次完成结构校验、设备能力校验、布局和创建，不再调用两个独立校验工具。
 5. 放弃方案时调用 `mijia_graph_draft_discard`；草稿保存在 MCP 所在机器当前用户的状态目录里（Windows 为 `%LOCALAPPDATA%\oh-my-sage`，其他系统为 `$XDG_STATE_HOME/oh-my-sage` 或 `~/.local/state/oh-my-sage`，可用环境变量 `OH_MY_SAGE_STATE_DIR` 指定；不只在内存中，MCP 重启后仍在），30 分钟未改动自动过期。
 
-小规则继续使用双校验流程。草稿工具缺失时不要虚构调用，改用双校验流程。复杂规则草稿提交失败时会保留；成功响应丢失或重复提交时返回同一个规则 ID。
+Use both validators for small graphs or if draft tools are unavailable. If a commit is uncertain, retain its draft and reserved graph ID. Read `mijia_graph_draft_status` and `mijia_get_graph` on the original hub. A confirmation attempt must keep the same draft ID. Do not create a replacement draft, resubmit the rule, or delete variables while the outcome is unknown.
 
 ### 修改已有规则：用紧凑文本，一条规则一读一写
 
@@ -203,7 +205,7 @@ on2  set <灯组>   2/1 = true
    - `replace`：整行替换已有节点；ID 不存在会拒绝。
    - `merge`：只改个别字段或连线（`outputs` 按端口整体替换），`removeIds`：删除节点并清理连线。
    - `note`：`{section, append}`、`{replace, with}`、`{changelog}` 修改备注，不用手工拼富文本，高度自动调整。
-   - `variables`：需要的变量，不存在才创建，写入失败自动删除。
+   - `variables`: declare only missing variables. On a lost reply, the server checks the hub before reporting success or an unknown outcome. Cleanup requires an acknowledged creation, unchanged ownership and no references.
    - `positions`：`{节点ID: {x, y}}` 只挪卡片；只挪位置也会保存。
    - `layout`：默认只给新卡片找空位；整理乱掉的规则用 `{mode:"full"}` 全图重排，`pinned` 指定不动的卡片。
    - `baseHash` 必传；挪卡片或重排时同时传 `baseLayoutHash`（读取时返回的 `layoutHash`），防止覆盖别人在 App 里挪过的位置。`dryRun:true` 只预览不写网关，但结构、布局、设备能力和变量校验与正式写入相同（本次声明的变量视为已存在），不通过时同样报错。
@@ -211,8 +213,9 @@ on2  set <灯组>   2/1 = true
 4. **不必再单独校验和回读**：写入前已做结构与设备能力两项校验；返回值里的 `diff` 就是改动节点写入后的文本，`warnings` 列出本次新出现的结构警告（如一个输入接了多条线）和日期过滤变化，警告不阻止写入，但应向用户说明。
 5. **交付前看布局**：返回值的 `layout` 列出重叠、可能重叠、穿卡连线数和交叉估计；需要确认坐标确实存进网关时传 `verifyLayout:true`（多一次网关往返），结果在 `savedPositionsVerified`。有问题先修再交付，修不了就如实报告。也可随时用只读的 `mijia_check_layout {id}` 检查，或带上 `positions` / `layout` 预览效果。穿卡和交叉是估计值，不代表原生网页实际显示，只用来判断是否好维护。保存会整条重写规则，网关可能重新加载规则，进行中的延时不保证延续，挪卡片也一样。
 6. **改动很大**：用 `scripts/rules.mjs pull` 把规则拉成本地文件，用普通文件编辑只改需要的行，再 `push`（服务端为 `mijia_put_graph_text`）。
+   The unreleased native equivalent is `mijia-geek-mcp rules pull <id>` followed by `mijia-geek-mcp rules push <file> --dry-run`. Keep the original `.rule` ID, base and layout headers. Confirm the selected HTTP server exposes the corresponding tools before use. A real push needs an approved change.
 7. **看执行情况**：`mijia_get_log {graph, minutes}`；先用 `summary:true` 看各节点执行次数，找出执行链断在哪一步。
-8. `mijia_update_graph` 是整图替换，仅兼容保留，只在补丁无法表达时使用。
+8. `mijia_patch_graph`, `mijia_put_graph_text`, `mijia_update_graph` (full replacement), `mijia_toggle_graph` and `mijia_delete_graph` all require `baseHash` from a fresh `mijia_get_graph` read, including previews. On conflict, reread and reconsider the intended edit. Never substitute a hash from an error. The content revision excludes positions, name and enabled state; check metadata explicitly and include `baseLayoutHash` for moves and full layout.
 
 **⚠️ `mijia_create_graph` / `mijia_patch_graph` / `mijia_put_graph_text` / `mijia_update_graph` 内置了校验逻辑。如果节点连接有 error 级别的问题，工具会返回错误并拒绝调用 setGraph。修复后重新调用即可。**
 

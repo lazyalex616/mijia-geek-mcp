@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * 组装发布到 npm 的 oh-my-sage-mcp 包。
+ * 组装 oh-my-sage-mcp npm 包（旧版 TypeScript 实现，包名保持不变以兼容已有安装）。
  *
  * 本脚本在 dist/npm/ 下生成一个只含 MCP Server 的独立包：
- *   - package.json：名称 oh-my-sage-mcp，版本取根 package.json，依赖只含编译产物实际引用的包
+ *   - package.json：名称 oh-my-sage-mcp，版本取根 package.json，依赖只含编译产物实际引用的包；
+ *     默认带 "private": true，npm 会拒绝发布，只用于 npm pack 和冒烟测试
  *   - dist/mcp/：MCP 编译产物（不含 source map，源码不随包发布）
  *   - deploy/：本机常驻安装脚本
  *   - README.md：根 README，图片改为 GitHub 绝对地址（npm 页面无法解析相对路径）
  *   - LICENSE
  *
- * 用法：npm run build:mcp && node scripts/build-npm-package.mjs
- * 发布：npm publish ./dist/npm --access public（必须带 ./，否则 npm 会把 dist/npm 当成 GitHub 仓库）
+ * 用法：npm run build:mcp && node scripts/build-npm-package.mjs [--publishable]
+ * --publishable 只是去掉 "private"；是否发布、发布到哪里是仓库所有者单独的决定，本脚本和 CI 都不发布。
  */
 
 import fs from 'node:fs';
@@ -21,6 +22,7 @@ const root = process.cwd();
 const out = path.join(root, 'dist', 'npm');
 const mcpDist = path.join(root, 'dist', 'mcp');
 const rootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const publishable = process.argv.slice(2).includes('--publishable');
 
 if (!fs.existsSync(path.join(mcpDist, 'mcp', 'cli.js'))) {
     console.error('未找到 dist/mcp/mcp/cli.js，请先执行 npm run build:mcp');
@@ -58,6 +60,7 @@ const repoUrl = 'https://github.com/allocnode/oh-my-sage';
 const pkg = {
     name: 'oh-my-sage-mcp',
     version: rootPkg.version,
+    ...(publishable ? {} : { private: true }),
     description: '米家自动化极客版 MCP Server：在任意 AI Agent 里用说话的方式创建和修改米家中枢网关的自动化规则',
     keywords: ['mcp', 'mcp-server', 'model-context-protocol', 'mijia', 'xiaomi', 'smart-home', '米家', '极客版', '中枢网关'],
     homepage: `${repoUrl}#readme`,
@@ -82,4 +85,4 @@ const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8')
 fs.writeFileSync(path.join(out, 'README.md'), readme);
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(out, 'LICENSE'));
 
-console.log(`已生成 ${path.relative(root, out)}：${pkg.name}@${pkg.version}，依赖 ${Object.keys(dependencies).join(', ')}`);
+console.log(`已生成 ${path.relative(root, out)}：${pkg.name}@${pkg.version}${publishable ? '' : '（private）'}，依赖 ${Object.keys(dependencies).join(', ')}`);

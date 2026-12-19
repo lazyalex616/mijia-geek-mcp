@@ -4,6 +4,7 @@ import type { GatewayClient } from '../../src/core/gateway/client';
 import type { GraphNode } from '../../src/core/types/graph';
 import { clearMiotSpecCache } from '../../src/core/tools/device';
 import { patchGraphV2, putGraphText } from '../../src/core/tools/graphText';
+import { graphHash } from '../../src/core/tools/graphHash';
 
 // ==================== 替身网关 ====================
 
@@ -30,6 +31,7 @@ function fakeGateway(nodes: GraphNode[], options: FakeOptions = {}) {
             if (method === 'getGraph') return { id: '100', nodes: structuredClone(nodes), cfg: { id: '100', enable: true, uiType: 'graph', userData: { name: 'R', lastUpdateTime: 0, transform: { x: 0, y: 0, scale: 1, rotate: 0 } } } };
             if (method === 'getGraphList') return [{ id: '100', enable: true, userData: { name: 'R' } }];
             if (method === 'getDevList') return { devList };
+            if (method === 'getVarScopeList') return ['global'];
             if (method === 'getVarList') {
                 if (options.failScopes?.includes(params.scope)) throw new Error('API call timeout: getVarList');
                 return vars[params.scope] || {};
@@ -66,18 +68,19 @@ const base = (): GraphNode[] => [
 ];
 
 const errorOf = (result: { success: boolean; error?: string }): string => ('error' in result && result.error) || '';
+const baseHash = graphHash(base());
 
 // ==================== 设备能力 ====================
 
 test('dryRun 与真实写入一样做设备能力校验，错误信息格式一致且不写网关', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base(), { readOnly: true });
-        const preview = await patchGraphV2(gateway, '100', { add: 'dim set 客厅灯 2/2 = 500', dryRun: true });
+        const preview = await patchGraphV2(gateway, '100', { baseHash, add: 'dim set 客厅灯 2/2 = 500', dryRun: true });
         assert.equal(preview.success, false);
         assert.match(errorOf(preview), /^规则能力校验失败: .*超出范围/);
         assert.equal(calls.some((call) => WRITE_METHODS.has(call.method)), false);
 
-        const real = await patchGraphV2(fakeGateway(base()).gateway, '100', { add: 'dim set 客厅灯 2/2 = 500' });
+        const real = await patchGraphV2(fakeGateway(base()).gateway, '100', { baseHash, add: 'dim set 客厅灯 2/2 = 500' });
         assert.equal(real.success, false);
         assert.equal(errorOf(real), errorOf(preview));
     });
@@ -86,7 +89,7 @@ test('dryRun 与真实写入一样做设备能力校验，错误信息格式一�
 test('putGraphText dryRun 同样做设备能力校验', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base(), { readOnly: true });
-        const preview = await putGraphText(gateway, '100', { text: 'start onLoad -> on\non set lamp1 2/2 = 0', dryRun: true });
+        const preview = await putGraphText(gateway, '100', { baseHash, text: 'start onLoad -> on\non set lamp1 2/2 = 0', dryRun: true });
         assert.equal(preview.success, false);
         assert.match(errorOf(preview), /^规则能力校验失败: /);
         assert.equal(calls.some((call) => WRITE_METHODS.has(call.method)), false);
@@ -96,7 +99,7 @@ test('putGraphText dryRun 同样做设备能力校验', async () => {
 test('dryRun 能力校验通过时返回改动且不写网关', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base(), { readOnly: true });
-        const preview = await patchGraphV2(gateway, '100', { add: 'dim set 客厅灯 2/2 = 50', dryRun: true });
+        const preview = await patchGraphV2(gateway, '100', { baseHash, add: 'dim set 客厅灯 2/2 = 50', dryRun: true });
         assert.equal(preview.success, true, JSON.stringify(preview));
         assert.deepEqual(preview.success && preview.data!.added, ['dim']);
         assert.match(preview.success ? preview.data!.message : '', /预览，未写入/);
@@ -110,6 +113,7 @@ test('dryRun 把本次声明的变量视为已存在（var 行、variables 参�
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base(), { readOnly: true, failScopes: ['R100'] });
         const preview = await patchGraphV2(gateway, '100', {
+            baseHash,
             add: 'var $R.s string ""\nvar $g number 0\ns1 sset $R.s = "hi"\ng1 vget $g = 1\nn1 sset $R.n = "x"',
             variables: [{ id: 'n', scope: 'rule', type: 'string', value: '' }],
             dryRun: true,
@@ -124,6 +128,7 @@ test('同一次 patch 里 replace 的已有节点可以连到 add 的新节点�
     await withSpec(async () => {
         const { gateway } = fakeGateway(base(), { readOnly: true });
         const preview = await patchGraphV2(gateway, '100', {
+            baseHash,
             add: 'gap delay 10ms -> on',
             replace: 'start onLoad -> gap',
             dryRun: true,
@@ -131,7 +136,7 @@ test('同一次 patch 里 replace 的已有节点可以连到 add 的新节点�
         assert.equal(preview.success, true, JSON.stringify(preview));
         assert.deepEqual(preview.success && preview.data!.added, ['gap']);
         assert.deepEqual(preview.success && preview.data!.changed, ['start']);
-        const clash = await patchGraphV2(gateway, '100', { add: 'start onLoad', replace: 'start onLoad', dryRun: true });
+        const clash = await patchGraphV2(gateway, '100', { baseHash, add: 'start onLoad', replace: 'start onLoad', dryRun: true });
         assert.match(errorOf(clash), /同时出现在 add 和 replace 中/);
     });
 });
@@ -139,10 +144,10 @@ test('同一次 patch 里 replace 的已有节点可以连到 add 的新节点�
 test('dryRun 引用未声明也不存在的变量时报错，与真实写入一致', async () => {
     await withSpec(async () => {
         const { gateway } = fakeGateway(base(), { readOnly: true });
-        const preview = await patchGraphV2(gateway, '100', { add: 'g1 vget $missing = 1', dryRun: true });
+        const preview = await patchGraphV2(gateway, '100', { baseHash, add: 'g1 vget $missing = 1', dryRun: true });
         assert.equal(preview.success, false);
         assert.match(errorOf(preview), /^规则能力校验失败: 变量 global\/missing 不存在/);
-        const real = await patchGraphV2(fakeGateway(base()).gateway, '100', { add: 'g1 vget $missing = 1' });
+        const real = await patchGraphV2(fakeGateway(base()).gateway, '100', { baseHash, add: 'g1 vget $missing = 1' });
         assert.equal(errorOf(real), errorOf(preview));
     });
 });
@@ -150,18 +155,36 @@ test('dryRun 引用未声明也不存在的变量时报错，与真实写入一�
 test('dryRun 声明的变量与网关上已有变量类型冲突时报错，与真实写入一致', async () => {
     await withSpec(async () => {
         const vars = { global: { g: { type: 'string' } } };
-        const preview = await patchGraphV2(fakeGateway(base(), { readOnly: true, vars }).gateway, '100', { add: 'var $g number 0\ng1 vget $g = 1', dryRun: true });
+        const preview = await patchGraphV2(fakeGateway(base(), { readOnly: true, vars }).gateway, '100', { baseHash, add: 'var $g number 0\ng1 vget $g = 1', dryRun: true });
         assert.equal(preview.success, false);
         assert.match(errorOf(preview), /变量 global\/g 已存在且类型为 string，与声明的 number 不一致/);
-        const real = await patchGraphV2(fakeGateway(base(), { vars: { global: { g: { type: 'string' } } } }).gateway, '100', { add: 'var $g number 0\ng1 vget $g = 1' });
+        const real = await patchGraphV2(fakeGateway(base(), { vars: { global: { g: { type: 'string' } } } }).gateway, '100', { baseHash, add: 'var $g number 0\ng1 vget $g = 1' });
         assert.equal(errorOf(real), errorOf(preview));
     });
 });
 
 test('dryRun 读不到其他作用域变量表时报错，与真实写入一致', async () => {
     await withSpec(async () => {
-        const preview = await patchGraphV2(fakeGateway(base(), { readOnly: true, failScopes: ['global'] }).gateway, '100', { add: 'var $g number 0\ng1 vget $g = 1', dryRun: true });
+        const preview = await patchGraphV2(fakeGateway(base(), { readOnly: true, failScopes: ['global'] }).gateway, '100', { baseHash, add: 'var $g number 0\ng1 vget $g = 1', dryRun: true });
         assert.equal(preview.success, false);
         assert.match(errorOf(preview), /读取变量作用域 global 失败/);
+    });
+});
+
+test('preview and commit return the same hash and leave saved legacy cards untouched', async () => {
+    await withSpec(async () => {
+        const legacy = base();
+        legacy[0].cfg = { pos: { x: 0, y: 0 } };
+        const hash = graphHash(legacy);
+        const extra: GraphNode = { id: 'extra', type: 'onLoad', cfg: {}, props: {}, inputs: {}, outputs: { output: [] } };
+        const preview = await patchGraphV2(fakeGateway(legacy, { readOnly: true }).gateway, '100', { baseHash: hash, upsert: [structuredClone(extra)], dryRun: true });
+        const { gateway, calls } = fakeGateway(legacy);
+        const real = await patchGraphV2(gateway, '100', { baseHash: hash, upsert: [structuredClone(extra)] });
+        assert.ok(preview.success && real.success, JSON.stringify([preview, real]));
+        assert.equal(preview.data!.hash, real.data!.hash);
+        const saved: GraphNode[] = calls.find((call) => call.method === 'setGraph')!.params.nodes;
+        assert.deepEqual(saved.find((node) => node.id === 'start')!.cfg, { pos: { x: 0, y: 0 } });
+        const added = saved.find((node) => node.id === 'extra')!;
+        assert.deepEqual([added.cfg.name, added.cfg.version], ['onLoad', 1]);
     });
 });

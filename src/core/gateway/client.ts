@@ -263,6 +263,9 @@ class ECJPAKE {
 /** WebSocket 握手（TCP 连接 + HTTP Upgrade）超时，网关不可达时不至于无限等待 */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 
+/** Only an explicit response to the matching RPC establishes a rejection. */
+export class GatewayRejection extends Error {}
+
 export interface GatewayClientOptions {
     /** WebSocket 握手超时（毫秒），默认 DEFAULT_CONNECT_TIMEOUT_MS */
     connectTimeout?: number;
@@ -295,13 +298,12 @@ export class GatewayClient {
     }
 
     private static parseUrl(url: string): string {
-        const match = url.match(/^(https?):\/\/([^/:]+)(?::(\d+))?((?:\/.*)?)/);
-        if (!match) throw new Error('Invalid URL');
-        const [, protocol, host, port, path] = match;
-        const wsProtocol = protocol === 'https' ? 'wss' : 'ws';
-        const wsPort = port || (protocol === 'https' ? '443' : '80');
-        const wsPath = (path || '').replace(/\/$/, '');
-        return `${wsProtocol}://${host}:${wsPort}${wsPath}/centrallinkws/`;
+        const endpoint = new URL(url);
+        if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('Invalid gateway protocol');
+        endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+        endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, '')}/centrallinkws/`;
+        endpoint.hash = '';
+        return endpoint.href;
     }
 
     async connect(gatewayUrl: string): Promise<void> {
@@ -467,17 +469,19 @@ export class GatewayClient {
             const decompressed = decompress(decrypted);
             const response = JSON.parse(decompressed.toString('utf8'));
 
-            if ('id' in response) {
+            // 主动推送也可能带相同 ID。矛盾或残缺的响应不能作为写入被拒绝的凭据。
+            if ('id' in response && !('method' in response) && ('result' in response) !== ('error' in response)) {
                 const future = this.pendingRequests.get(response.id);
                 if (future) {
                     if ('result' in response) {
                         this.pendingRequests.delete(response.id);
                         clearTimeout(future.timer);
                         future.resolve(response.result);
-                    } else if ('error' in response) {
+                    } else if (Number.isSafeInteger(response.error?.code)
+                        && typeof response.error?.message === 'string' && response.error.message.length > 0) {
                         this.pendingRequests.delete(response.id);
                         clearTimeout(future.timer);
-                        future.reject(new Error(response.error?.message || 'Unknown error'));
+                        future.reject(new GatewayRejection(response.error.message));
                     }
                 }
             }

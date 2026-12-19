@@ -66,6 +66,22 @@ test('删除仍被规则引用的变量时拒绝调用 deleteVar', async () => {
     assert.equal(calls.includes('deleteVar'), false);
 });
 
+test('an incomplete inventory cannot authorize deleting a variable', async () => {
+    for (const [list, graph] of [
+        [null, undefined], [[{}], undefined], [[{ id: 'g' }], {}],
+        [[{ id: 'g' }], { nodes: null }], [[{ id: 'g' }], { id: 'other', nodes: [] }],
+        [[{ id: 'g' }], { nodes: [{ id: 'a', type: 'varGet' }] }],
+    ]) {
+        const calls: string[] = [];
+        const gateway = { async callApi(method: string) {
+            calls.push(method);
+            return method === 'getGraphList' ? list : graph;
+        } } as unknown as GatewayClient;
+        assert.equal((await deleteVariable(gateway, 'shared')).success, false);
+        assert.ok(!calls.includes('deleteVar'));
+    }
+});
+
 test('空白显示名称在 Core 层回退到变量 ID', async () => {
     let params: unknown;
     const gateway = {

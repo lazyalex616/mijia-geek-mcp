@@ -30,7 +30,7 @@
 
 - **紧凑文本作为读写的主格式**：一行一个节点，固定内容由服务端补全。
 - **无损是硬要求**：任何节点无法用简写完整表达时，退回「简写 + 差异」或原始 JSON 行，绝不丢字段。所有在线规则必须能通过往返测试。
-- **一次调用完成一次修改**：建变量、改节点、改备注、两项校验、写入、回读合并为一个事务，失败时回滚本次新建的变量。
+- **One client call per edit**: validate planned variables and nodes, then recheck the source and submit once. A missing receipt requires reconciliation with the original hub. Only compensate acknowledged, unchanged, unreferenced creations after a definitive rejection.
 - **不重复传已知内容**：只读需要的节点；内容没变时只回 hash。
 - **能在服务端做的筛选就在服务端做**：跨规则查询、日志过滤都只返回命中部分。
 

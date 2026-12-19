@@ -3,13 +3,24 @@
  */
 
 import { GatewayClient } from '../gateway/client';
-import { randomInt } from 'node:crypto';
-import type { Graph, GraphNode, GraphSummary, CreateGraphInput, UpdateGraphInput, DeviceUsageNode, DeviceUsageReport, DeviceUsage } from '../types/graph';
-import type { ToolResponse } from '../types';
+import { createHash, randomInt } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type { Graph, GraphBase, GraphNode, GraphSummary, CreateGraphInput, UpdateGraphInput, DeviceUsageNode, DeviceUsageReport, DeviceUsage } from '../types/graph';
+import type { ToolResponse, Variable } from '../types';
 import { validateGraph } from './base';
-import { arrangeNodes, type LayoutMode, type LayoutReport } from './layout';
-import { validateGraphCapabilitiesWithGateway, validateGraphVariablesWithGateway } from './capabilityValidation';
-import { getDeviceList, getDeviceListFor, invalidateGraph, scanGraphs } from './gatewayCache';
+import { arrangeNodes, type LayoutMode, type LayoutReport, type LayoutResult } from './layout';
+import { validateGraphCapabilitiesWithGateway, validateGraphVariablesWithGateway, variableReferences } from './capabilityValidation';
+import { getDeviceList, getDeviceListFor, invalidateGraph, readGraphList, scanGraphs } from './gatewayCache';
+import { canonicalize, positionChangedIds, staleError } from './graphHash';
+import { checkReferences, readScopes, readVariableMap, VariableBatch } from './variableWrite';
+import { graphKey, requireSettled, scopeKey, sendOnce, serializeWrite, UnknownWrite, variableKey, writeFailure } from './writeSafety';
+import type { RuleTextVariable } from './ruleText';
+
+export function serializeGraphWrite<Args extends unknown[], T>(
+    operation: (gateway: GatewayClient, id: string, ...args: Args) => Promise<ToolResponse<T>>
+): typeof operation {
+    return serializeWrite<[string, ...Args], T>(operation, (...[id]) => [graphKey(id), scopeKey(`R${id}`)]);
+}
 
 function nextGraphId(): string {
     return String(randomInt(1_000_000_000_000, 10_000_000_000_000));
@@ -21,15 +32,8 @@ function replaceRuleScope(value: unknown, scope: string): unknown {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, key === 'scope' && item === 'rule' ? scope : replaceRuleScope(item, scope)]));
 }
 
-function comparableNodes(nodes: Graph['nodes']): unknown {
-    return nodes.map((node) => {
-        const { pos: _pos, ...cfg } = node.cfg || {};
-        return { ...node, cfg };
-    });
-}
-
-function isSetupShell(graph: Graph): boolean {
-    if (graph.cfg.enable !== false || graph.nodes.length !== 1) return false;
+function isSetupShell(graph: Graph, listedEnable?: boolean): boolean {
+    if ((graph.cfg?.enable ?? listedEnable) !== false || listedEnable === true || graph.nodes.length !== 1) return false;
     const node = graph.nodes[0];
     return node.id === 'setup'
         && node.type === 'onLoad'
@@ -52,18 +56,18 @@ function validateVariableDefinitions(variables: NonNullable<CreateGraphInput['va
 }
 
 async function deleteGraphConfirmed(gateway: GatewayClient, id: string): Promise<void> {
+    invalidateGraph(gateway, id);
     try {
-        await gateway.callApi('deleteGraph', { id }, 10000);
-    } catch (deleteError) {
-        const graphList = await gateway.callApi<Array<{ id: string }>>('getGraphList', {}, 10000);
-        if (!Array.isArray(graphList) || graphList.some((graph) => graph.id === id)) throw deleteError;
-    }
+        await sendOnce(gateway, 'deleteGraph', { id }, {
+            keys: [graphKey(id), scopeKey(`R${id}`)], label: `删除规则 ${id}`,
+            confirm: async (client) => !(await readGraphList(client)).some((entry) => entry.id === id),
+        });
+    } finally { invalidateGraph(gateway, id); }
 }
 
 export async function getGraphs(gateway: GatewayClient): Promise<ToolResponse<GraphSummary[]>> {
     try {
-        const graphs = await gateway.callApi<Array<{ id: string; enable?: boolean; userData?: { name?: string; lastUpdateTime?: number }; createTime?: number }>>('getGraphList', {}, 10000);
-        const graphList = Array.isArray(graphs) ? graphs : [];
+        const graphList = await readGraphList(gateway);
         return {
             success: true,
             data: graphList.map((graph) => ({
@@ -84,47 +88,141 @@ export async function getGraph(gateway: GatewayClient, id: string): Promise<Tool
         // 网关的 getGraph 只返回 {id, nodes}，名称与启用状态在规则列表里；两次请求同时发
         const [graph, graphList] = await Promise.all([
             gateway.callApi<Graph>('getGraph', { id }, 10000),
-            gateway.callApi<Array<{
-                id: string;
-                enable?: boolean;
-                userData?: Graph['cfg']['userData'];
-            }>>('getGraphList', {}, 10000).catch(() => undefined),
+            readGraphList(gateway),
         ]);
-        if (!graph.cfg) {
-            const info = Array.isArray(graphList) ? graphList.find((item) => item.id === id) : undefined;
-            graph.cfg = {
-                id,
-                enable: info?.enable ?? false,
-                uiType: 'graph',
-                userData: {
-                    name: info?.userData?.name || id,
-                    lastUpdateTime: info?.userData?.lastUpdateTime || 0,
-                    transform: info?.userData?.transform || { x: 0, y: 0, scale: 1, rotate: 0 },
-                },
-            };
+        const info = graphList.find((item) => item.id === id);
+        if (!info) return { success: false, error: `规则列表中找不到规则 ${id}` };
+        if (!Array.isArray(graph?.nodes) || (graph.id !== undefined && graph.id !== id) || graph.nodes.some((node) => !node || typeof node.id !== 'string' || !node.id.trim())
+            || new Set(graph.nodes.map((node) => node.id)).size !== graph.nodes.length
+            || (graph.cfg !== undefined && (!graph.cfg || typeof graph.cfg !== 'object' || Array.isArray(graph.cfg)))
+            || (graph.cfg?.id !== undefined && graph.cfg.id !== id)
+            || (graph.cfg?.enable !== undefined && info.enable !== undefined && graph.cfg.enable !== info.enable)
+            || (graph.cfg?.uiType !== undefined && info.uiType !== undefined && graph.cfg.uiType !== info.uiType)
+            || [graph.cfg?.userData, info.userData].some((data) => data !== undefined && (!data || typeof data !== 'object' || Array.isArray(data)))) {
+            return { success: false, error: `规则 ${id} 的详情不完整` };
         }
-        return { success: true, data: graph };
+        const detail = graph.cfg?.userData;
+        if (detail && Object.entries(info.userData ?? {}).some(([key, value]) => Object.hasOwn(detail, key)
+            && !isDeepStrictEqual(value, Reflect.get(detail, key)))) {
+            return { success: false, error: `规则 ${id} 在读取期间发生变化，请重新读取` };
+        }
+        const userData = { ...info.userData, ...graph.cfg?.userData };
+        const enable = graph.cfg?.enable ?? info.enable;
+        if (typeof enable !== 'boolean') return { success: false, error: `无法确认规则 ${id} 的启用状态` };
+        // 网关没给的 transform 等元数据不补默认值，保存时原样写回
+        const cfg = {
+            ...graph.cfg, id,
+            enable,
+            uiType: graph.cfg?.uiType ?? info.uiType ?? 'graph',
+            userData: {
+                ...userData,
+                name: userData.name || id,
+                lastUpdateTime: userData.lastUpdateTime ?? 0,
+            },
+        };
+        return { success: true, data: { ...graph, id, cfg } };
     } catch (error) {
         return { success: false, error: `获取规则详情失败: ${error}` };
     }
 }
 
-export async function createGraph(gateway: GatewayClient, input: CreateGraphInput): Promise<ToolResponse<{ graphId: string; warnings?: string[] }>> {
-    let graphId = input.graphId || nextGraphId();
-    let variableScope = `R${graphId}`;
-    const variables = input.variables || [];
-    const createdVariables: string[] = [];
-    let shellCreatedHere = false;
-    let resumedExisting = false;
+function fingerprint(value: unknown): string {
+    return createHash('sha256').update(JSON.stringify(canonicalize(value))).digest('hex');
+}
+
+// Compare the entire candidate, including layout, title and enabled state. Only the
+// server-maintained timestamp may differ when confirming a lost acknowledgment.
+function savedFingerprint(graph: Graph): string {
+    const { lastUpdateTime: _time, ...userData } = graph.cfg.userData;
+    return fingerprint({ id: graph.id, nodes: graph.nodes, cfg: { ...graph.cfg, userData } });
+}
+
+/** Rule saves depend on the referenced variables, not on every variable in their scopes. */
+export function graphDependencies(nodes: GraphNode[]): string[] {
+    return variableReferences(nodes).map(variableKey);
+}
+
+/** Only cards absent from the saved rule get default metadata; saved cards are written back as read. */
+export function normalizeNewNodes(existing: GraphNode[], nodes: GraphNode[]): GraphNode[] {
+    const known = new Set(existing.map((node) => node.id));
+    return nodes.map((node) => known.has(node.id) ? node : {
+        ...node,
+        cfg: {
+            ...node.cfg,
+            name: node.cfg?.name || node.type,
+            version: node.cfg?.version ?? 1,
+        },
+        props: node.props || {},
+    });
+}
+
+/** Scope cleanup compares identities only; enabled rules may keep changing the values. */
+function variableIdentities(variables: Map<string, Variable>): string {
+    return fingerprint(Object.fromEntries([...variables].map(([id, v]) => [id, { type: v.type, name: v.userData?.name }])));
+}
+
+export async function checkSnapshot(gateway: GatewayClient, existing: Graph, placeholder = false): Promise<void> {
+    const current = await getGraph(gateway, existing.id);
+    if (!current.success) throw new Error(current.error);
+    const compare = placeholder ? savedFingerprint : fingerprint;
+    if (compare(current.data!) !== compare(existing)) throw new Error(`规则 ${existing.id} 在校验期间已变化，请重新读取后再改`);
+}
+
+async function confirmVariables(client: GatewayClient, nodes: GraphNode[], vars: RuleTextVariable[]): Promise<boolean> {
+    const groups = new Map<string, Map<string, string | undefined>>();
+    for (const { id, scope, expectedType } of [...variableReferences(nodes), ...vars.map((v) => ({ ...v, expectedType: v.type }))]) {
+        const group = groups.get(scope) ?? new Map<string, string | undefined>();
+        group.set(id, expectedType ?? group.get(id));
+        groups.set(scope, group);
+    }
+    const checks = await Promise.all([...groups].map(async ([scope, expected]) => {
+        const items = await readVariableMap(client, scope);
+        return [...expected].every(([id, type]) => items.has(id) && (!type || type === items.get(id)?.type));
+    }));
+    return checks.every(Boolean);
+}
+
+async function saveGraph(gateway: GatewayClient, graph: Graph, variables: RuleTextVariable[] = [], related: string[] = [], toggle = false): Promise<boolean> {
+    const { id, cfg } = graph;
+    const expected = savedFingerprint(graph);
+    const keys = [graphKey(id), ...related, ...graphDependencies(graph.nodes), ...variables.map(variableKey)];
+    await requireSettled(gateway, keys);
+    invalidateGraph(gateway, id);
     try {
-        const [existingGraphs, scopeResult] = await Promise.all([
-            gateway.callApi<Array<{ id: string }>>('getGraphList', {}, 10000),
-            gateway.callApi<{ scopes?: string[] } | string[]>('getVarScopeList', {}, 10000),
-        ]);
-        const existingIds = new Set((Array.isArray(existingGraphs) ? existingGraphs : []).map((graph) => graph.id));
-        const existingScopes = new Set(Array.isArray(scopeResult) ? scopeResult : scopeResult?.scopes || []);
+        return await sendOnce(gateway, toggle ? 'changeGraphConfig' : 'setGraph', toggle ? { id, enable: cfg.enable, userData: cfg.userData } : { ...graph }, {
+            label: `保存规则 ${id}`, keys,
+            confirm: async (client) => {
+                const result = await getGraph(client, id);
+                return result.success && savedFingerprint(result.data!) === expected && await confirmVariables(client, result.data!.nodes, variables);
+            },
+        });
+    } finally { invalidateGraph(gateway, id); }
+}
+
+function creationKey(input: CreateGraphInput): string {
+    return input.graphId ? graphKey(input.graphId) : `create:${fingerprint(input)}`;
+}
+
+async function requireFreeId(gateway: GatewayClient, id: string): Promise<void> {
+    const [graphs, scopes] = await Promise.all([readGraphList(gateway), readScopes(gateway)]);
+    if (graphs.some((graph) => graph.id === id) || scopes.has(`R${id}`)) throw new Error(`规则 ID ${id} 或其作用域已被占用`);
+}
+
+export const createGraph = serializeWrite(async (gateway: GatewayClient, input: CreateGraphInput): Promise<ToolResponse<{ graphId: string; warnings?: string[] }>> => {
+    let graphId = input.graphId || nextGraphId();
+    const variables = input.variables || [];
+    let ownedShell: Graph | undefined;
+    let observedShell = false;
+    let batch: VariableBatch | undefined;
+    try {
+        if (input.confirmOnly && !input.graphId) throw new UnknownWrite('未能确认草稿的原规则 ID，暂停提交');
+        const [existingGraphs, existingScopes] = await Promise.all([readGraphList(gateway), readScopes(gateway)]);
+        const existingIds = new Map(existingGraphs.map((graph) => [graph.id, graph]));
         while (!input.graphId && (existingIds.has(graphId) || existingScopes.has(`R${graphId}`))) graphId = nextGraphId();
-        variableScope = `R${graphId}`;
+        const variableScope = `R${graphId}`;
+        const related = [graphKey(graphId), creationKey(input)];
+        const declarations = variables.map((v) => ({ ...v, scope: variableScope }));
+        batch = new VariableBatch(gateway, related);
         const definitionError = validateVariableDefinitions(variables);
         if (definitionError) return { success: false, error: definitionError };
 
@@ -140,7 +238,7 @@ export async function createGraph(gateway: GatewayClient, input: CreateGraphInpu
 
         processedNodes.splice(0, processedNodes.length, ...arrangeNodes(processedNodes).nodes as typeof processedNodes);
 
-        const graph = {
+        const graph: Graph = {
             id: graphId,
             nodes: processedNodes,
             cfg: {
@@ -166,41 +264,41 @@ export async function createGraph(gateway: GatewayClient, input: CreateGraphInpu
         // 警告不阻止创建，随结果返回
         const warnings = errors.filter((e) => e.level === 'warn').map((item) => `[${item.nodeId}] ${item.message}`);
 
-        // 设备能力与变量无关，先于任何写入校验：设备不对时不创建占位规则和变量
-        const deviceReport = await validateGraphCapabilitiesWithGateway(gateway, graph, { skipVariables: true });
-        if (!deviceReport.valid) return { success: false, error: `创建规则失败: 规则能力校验失败: ${deviceReport.errors.map((item) => item.message).join('；')}` };
-
-        let resumedShell = false;
+        let resumed: Graph | undefined;
+        await requireSettled(gateway, [...related, scopeKey(variableScope), ...graphDependencies(graph.nodes)], !!input.confirmOnly);
         if (input.graphId && existingIds.has(graphId)) {
-            const existing = await gateway.callApi<Graph>('getGraph', { id: graphId }, 10000);
-            if (JSON.stringify(comparableNodes(existing.nodes)) === JSON.stringify(comparableNodes(graph.nodes))) {
-                resumedExisting = true;
-            } else {
-                resumedShell = isSetupShell(existing);
-                if (!resumedShell) return { success: false, error: `指定的规则 ID ${graphId} 已被其他规则占用` };
-                resumedExisting = true;
+            const existing = await getGraph(gateway, graphId);
+            if (!existing.success) throw new UnknownWrite(`规则 ${graphId} 状态未知：${existing.error}`);
+            resumed = existing.data!;
+            if (savedFingerprint(resumed) === savedFingerprint(graph)) {
+                if (!await confirmVariables(gateway, resumed.nodes, declarations)) throw new UnknownWrite(`规则 ${graphId} 已存在，变量状态未知，请先核对`);
+                return { success: true, data: { graphId }, message: `已确认规则 ${graphId} 保存成功，未重复写入` };
+            }
+            if (!isSetupShell(resumed, existingIds.get(graphId)?.enable) || resumed.cfg.userData.name !== input.name) {
+                return { success: false, error: `指定的规则 ID ${graphId} 已被其他规则占用` };
             }
         } else if (input.graphId && existingScopes.has(variableScope)) {
             return { success: false, error: `指定的规则作用域 ${variableScope} 已存在` };
         }
+        if (input.confirmOnly) throw new UnknownWrite(`草稿的规则 ${graphId} 状态未知，未重新提交，请先核对原网关`);
+        const deviceReport = await validateGraphCapabilitiesWithGateway(gateway, graph, { declaredVariables: declarations });
+        if (!deviceReport.valid) return { success: false, error: `创建规则失败: 规则能力校验失败: ${deviceReport.errors.map((item) => item.message).join('；')}` };
 
+        if (!resumed) await requireFreeId(gateway, graphId);
+        let shell = resumed;
         if (variables.length > 0) {
-            if (!resumedExisting) {
-                shellCreatedHere = true;
-                await gateway.callApi('setGraph', {
+            if (!resumed) {
+                shell = {
                     ...graph,
                     nodes: [{ id: 'setup', type: 'onLoad', cfg: { name: 'onLoad', version: 1 }, props: {}, inputs: {}, outputs: { output: [] } }],
                     cfg: { ...graph.cfg, enable: false },
-                }, 10000);
+                };
+                if (await saveGraph(gateway, shell, [], related)) ownedShell = shell;
+                else observedShell = true;
             }
-            const variableResponse = resumedExisting
-                ? await gateway.callApi<Array<{ id?: string; type?: string }> | Record<string, { type?: string }>>('getVarList', { scope: variableScope }, 10000)
-                : {};
-            const existingVariables = new Map(Array.isArray(variableResponse)
-                ? variableResponse.flatMap((variable) => typeof variable.id === 'string' ? [[variable.id, variable] as const] : [])
-                : Object.entries(variableResponse || {}));
-            const toCreate: typeof variables = [];
-            for (const variable of variables) {
+            const existingVariables = resumed && existingScopes.has(variableScope) ? await readVariableMap(gateway, variableScope) : new Map<string, { type: string }>();
+            const toCreate: RuleTextVariable[] = [];
+            for (const variable of declarations) {
                 const existingVariable = existingVariables.get(variable.id);
                 if (existingVariable) {
                     if (existingVariable.type !== variable.type) throw new Error(`变量 ${variable.id} 类型与草稿不一致`);
@@ -208,108 +306,77 @@ export async function createGraph(gateway: GatewayClient, input: CreateGraphInpu
                 }
                 toCreate.push(variable);
             }
-            // 变量之间互不依赖，同时创建。先全部记入待清理：请求失败时网关可能已经创建成功，失败回滚也要尝试删除
-            createdVariables.push(...toCreate.map((variable) => variable.id));
-            const results = await Promise.allSettled(toCreate.map((variable) => gateway.callApi('createVar', {
-                scope: variableScope,
-                id: variable.id,
-                type: variable.type,
-                value: variable.value,
-                userData: { name: variable.name?.trim() || variable.id },
-            }, 10000)));
-            const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-            if (failed) throw failed.reason;
+            await batch.apply(toCreate);
+            const variableErrors = await validateGraphVariablesWithGateway(gateway, graph.nodes);
+            if (variableErrors.length > 0) throw new Error(`规则能力校验失败: ${variableErrors.map((item) => item.message).join('；')}`);
         }
-        // 变量校验放在作用域与变量创建之后
-        const variableErrors = await validateGraphVariablesWithGateway(gateway, graph.nodes);
-        if (variableErrors.length > 0) throw new Error(`规则能力校验失败: ${variableErrors.map((item) => item.message).join('；')}`);
-
-        if (!resumedExisting) shellCreatedHere = true;
-        await gateway.callApi('setGraph', graph, 10000);
-        invalidateGraph(gateway, graphId);
+        if (shell) await checkSnapshot(gateway, shell, true);
+        await saveGraph(gateway, graph, declarations, related);
 
         return { success: true, data: { graphId, ...(warnings.length ? { warnings } : {}) }, message: `规则 "${input.name}" 创建成功` };
     } catch (error) {
-        const cleanupErrors: string[] = [];
-        if (shellCreatedHere) {
+        const failure = writeFailure(error, `创建规则 ${graphId} 失败: `);
+        if (observedShell) {
+            failure.outcome ??= 'partial';
+            failure.error += `；回读确认占位规则 ${graphId} 存在，但未确认归属，已保留`;
+        }
+        if (!failure.outcome && ownedShell && batch) {
             try {
+                await batch.checkShellOwnership(`R${graphId}`);
+                await checkSnapshot(gateway, ownedShell, true);
                 await deleteGraphConfirmed(gateway, graphId);
-                if (createdVariables.length > 0) await gateway.callApi('deleteVar', { scope: variableScope, all: true }, 10000);
             } catch (cleanupError) {
-                cleanupErrors.push(`自动清理失败，可能残留规则 ${graphId} 或作用域 ${variableScope}: ${cleanupError}`);
-            }
-        } else if (createdVariables.length > 0) {
-            for (const id of createdVariables) {
-                try {
-                    await gateway.callApi('deleteVar', { scope: variableScope, id }, 10000);
-                } catch (cleanupError) {
-                    cleanupErrors.push(`补建变量 ${variableScope}/${id} 清理失败: ${cleanupError}`);
-                }
+                // 外壳未清理时不补偿任何变量，但仍列出全部保留的变量
+                failure.outcome = cleanupError instanceof UnknownWrite ? 'unknown' : 'partial';
+                failure.error += `；无法确认已清理占位规则 ${graphId}，保留作用域 R${graphId}：${cleanupError}`;
             }
         }
-        return { success: false, error: `创建规则失败: ${error}${cleanupErrors.length ? `；${cleanupErrors.join('；')}` : ''}` };
+        return batch ? batch.failure(failure) : failure;
     }
-}
+}, () => []);
 
-export async function updateGraph(gateway: GatewayClient, id: string, input: UpdateGraphInput): Promise<ToolResponse> {
-    try {
-        const [existing, graphList] = await Promise.all([
-            gateway.callApi<Graph>('getGraph', { id }, 10000),
-            gateway.callApi('getGraphList', {}, 10000),
-        ]);
-        const graphInfo = Array.isArray(graphList)
-            ? graphList.find((g: Graph) => g.id === id) as GraphListInfo | undefined
-            : null;
-        return await writeGraphNodes(gateway, id, existing, { ...input, graphInfo: graphInfo ?? null });
-    } catch (error) {
-        return { success: false, error: `更新规则失败: ${error}` };
-    }
-}
+export const updateGraph = serializeGraphWrite(async (gateway: GatewayClient, id: string, input: UpdateGraphInput): Promise<ToolResponse> => {
+    const current = await getGraph(gateway, id);
+    if (!current.success) return current;
+    return writeGraphNodes(gateway, id, current.data!, input);
+});
 
-/** getGraphList 中单条规则的元信息 */
-export interface GraphListInfo {
-    enable?: boolean;
-    userData?: { name?: string; transform?: { x: number; y: number; scale: number; rotate: number } };
-}
-
-/**
- * 基于已读取的规则写入（不再读取网关）：规范化 → 保留坐标 → 布局 → 结构校验 → 能力校验 → setGraph。
- * 提供 graphInfo 键（可为 null）时，name/enable/transform 回退值取自规则列表（updateGraph 语义）；
- * 未提供时回退到 existing.cfg（调用方已用 getGraph 补全 cfg）。
- */
+/** All update paths use the same metadata resolved by getGraph. */
 export async function writeGraphNodes(
     gateway: GatewayClient,
     id: string,
     existing: Graph,
-    input: UpdateGraphInput & { graphInfo?: GraphListInfo | null; layout?: { mode?: LayoutMode; pinned?: string[] } }
+    input: UpdateGraphInput & { layout?: { mode?: LayoutMode; pinned?: string[] } },
+    preparedLayout?: LayoutResult,
+    declarations: RuleTextVariable[] = []
 ): Promise<ToolResponse<{ nodes: GraphNode[]; placedIds: string[]; layout?: LayoutReport }>> {
     try {
-        const graphInfo: GraphListInfo | null | undefined = 'graphInfo' in input
-            ? input.graphInfo
-            : { enable: existing.cfg?.enable, userData: existing.cfg?.userData };
-
-        const inputNodes = input.nodes || existing.nodes;
-        const processedNodes = inputNodes.map((node) => ({
-            ...node,
-            cfg: {
-                ...node.cfg,
-                name: (node.cfg as Record<string, unknown>)?.name || node.type,
-                version: (node.cfg as Record<string, unknown>)?.version ?? 1,
-            },
-            props: node.props || {},
-        }));
+        if (id !== existing.id) return { success: false, error: '规则 ID 不一致' };
+        const moving = !preparedLayout && input.nodes && positionChangedIds(existing.nodes, input.nodes.filter((node) => node.cfg?.pos !== undefined)).length > 0;
+        const stale = staleError(existing.nodes, input, moving || input.layout?.mode === 'full');
+        if (stale) return { success: false, error: stale };
+        if (existing.nodes.length && input.nodes?.length === 0) return { success: false, error: '规则中没有剩余节点，已拒绝清空现有规则' };
+        // Saved cards, and metadata-only updates, keep even old non-normalized metadata.
+        // Copy each cfg because the layout pass below fills positions in place.
+        const processedNodes = input.nodes
+            ? normalizeNewNodes(existing.nodes, input.nodes).map((node) => node.cfg ? { ...node, cfg: { ...node.cfg } } : node)
+            : existing.nodes;
 
         let layout: LayoutReport | undefined;
         let placedIds: string[] = [];
-        if (input.nodes) {
+        if (input.nodes && preparedLayout?.nodes === input.nodes) {
+            // commitNodes has already positioned and checked this exact set of cards.
+            placedIds = preparedLayout.placedIds;
+            layout = preparedLayout.report;
+        } else if (input.nodes) {
             // 已有卡片的坐标：调用方给出的优先，否则沿用网关上的；再交给布局引擎只摆放没有坐标的卡片
-            const existingPos = new Map(existing.nodes.flatMap((node) => {
-                const pos = (node.cfg as Record<string, unknown>)?.pos;
-                return pos && typeof pos === 'object' ? [[node.id, pos] as const] : [];
-            }));
+            const previous = new Map(existing.nodes.map((node) => [node.id, node]));
             for (const node of processedNodes) {
-                const cfg = node.cfg as Record<string, unknown>;
-                if ((!cfg.pos || typeof cfg.pos !== 'object') && existingPos.has(node.id)) cfg.pos = existingPos.get(node.id);
+                const cfg = node.cfg as Record<string, unknown> | undefined;
+                const old = previous.get(node.id);
+                if (!old?.cfg || !cfg) continue;
+                if ((!cfg.pos || typeof cfg.pos !== 'object') && old.cfg.pos && typeof old.cfg.pos === 'object') cfg.pos = old.cfg.pos;
+                if (node.type === old.type && cfg.simplified === undefined && old.cfg.simplified !== undefined) cfg.simplified = old.cfg.simplified;
             }
             const arranged = input.layout?.mode === 'full'
                 ? arrangeNodes(processedNodes, { mode: 'full', pinned: input.layout.pinned })
@@ -318,7 +385,7 @@ export async function writeGraphNodes(
             placedIds = arranged.placedIds;
             layout = arranged.report;
             // 碰撞复检：本次摆放的卡片不允许与任何卡片重叠（原有卡片之间的重叠属于既有布局，只报告不拦截）
-            const placed = new Set(placedIds);
+            const placed = new Set([...placedIds, ...positionChangedIds(existing.nodes, processedNodes)]);
             const newOverlaps = layout.overlaps.filter(([a, b]) => placed.has(a) || placed.has(b));
             if (newOverlaps.length > 0) {
                 return { success: false, error: `布局失败：新摆放的卡片与已有卡片重叠：${newOverlaps.slice(0, 10).map(([a, b]) => `${a}↔${b}`).join('，')}` };
@@ -329,13 +396,13 @@ export async function writeGraphNodes(
             id,
             nodes: processedNodes,
             cfg: {
+                ...existing.cfg,
                 id,
-                enable: input.enable ?? existing.cfg?.enable ?? graphInfo?.enable ?? false,
-                uiType: 'graph',
+                enable: input.enable ?? existing.cfg.enable,
                 userData: {
-                    name: input.name || graphInfo?.userData?.name || '规则',
+                    ...existing.cfg.userData,
+                    name: input.name || existing.cfg.userData.name,
                     lastUpdateTime: Date.now(),
-                    transform: graphInfo?.userData?.transform || { x: 0, y: 0, scale: 1, rotate: 0 },
                 },
             },
         };
@@ -351,61 +418,70 @@ export async function writeGraphNodes(
             if (!capabilityReport.valid) return { success: false, error: `规则能力校验失败: ${capabilityReport.errors.map((item) => item.message).join('；')}` };
         }
 
-        await gateway.callApi('setGraph', graph, 10000);
-        invalidateGraph(gateway, id);
+        if (savedFingerprint(graph) === savedFingerprint(existing)) {
+            return { success: true, message: '无变化', data: { nodes: existing.nodes, placedIds: [] } };
+        }
+        await checkSnapshot(gateway, existing);
+        await saveGraph(gateway, graph, declarations, graphDependencies(existing.nodes));
 
         return { success: true, message: `规则 ${id} 更新成功`, data: { nodes: graph.nodes, placedIds, ...(layout ? { layout } : {}) } };
     } catch (error) {
-        return { success: false, error: `更新规则失败: ${error}` };
+        return writeFailure(error, '更新规则失败: ');
     }
 }
 
-export async function deleteGraph(gateway: GatewayClient, id: string): Promise<ToolResponse> {
+export const deleteGraph = serializeGraphWrite(async (gateway: GatewayClient, id: string, base: GraphBase): Promise<ToolResponse> => {
     try {
+        const current = await getGraph(gateway, id);
+        if (!current.success) return current;
+        const stale = staleError(current.data!.nodes, base);
+        if (stale) return { success: false, error: stale };
+        await requireSettled(gateway, graphDependencies(current.data!.nodes));
         const scope = `R${id}`;
-        const scopeResult = await gateway.callApi<{ scopes?: string[] } | string[]>('getVarScopeList', {}, 10000);
-        const scopes = Array.isArray(scopeResult) ? scopeResult : scopeResult?.scopes || [];
-        const hasRuleVariables = scopes.includes(scope);
+        const hasRuleVariables = (await readScopes(gateway)).has(scope);
+        const variables = hasRuleVariables ? await readVariableMap(gateway, scope) : new Map<string, Variable>();
+        const refs = [...variables.keys()].map((variableId) => ({ scope, id: variableId }));
+        await requireSettled(gateway, refs.map(variableKey));
+        await checkReferences(gateway, refs, id);
+        await checkSnapshot(gateway, current.data!);
         await deleteGraphConfirmed(gateway, id);
-        invalidateGraph(gateway, id);
         if (!hasRuleVariables) return { success: true, message: `规则 ${id} 删除成功` };
         try {
-            await gateway.callApi('deleteVar', { scope, all: true }, 10000);
+            if ((await readGraphList(gateway)).some((entry) => entry.id === id)) throw new Error('规则 ID 仍在使用');
+            if (!(await readScopes(gateway)).has(scope)) return { success: true, message: `规则 ${id} 及本规则变量已删除` };
+            await checkReferences(gateway, refs);
+            const remaining = await readVariableMap(gateway, scope);
+            if (variableIdentities(remaining) !== variableIdentities(variables)) throw new Error('作用域已变化，停止清理');
+            await sendOnce(gateway, 'deleteVar', { scope, all: true }, {
+                label: `清理作用域 ${scope}`, keys: [graphKey(id), scopeKey(scope), ...refs.map(variableKey)],
+                confirm: async (client) => !(await readScopes(client)).has(scope) || (await readVariableMap(client, scope)).size === 0,
+            });
             return { success: true, message: `规则 ${id} 及本规则变量已删除` };
         } catch (cleanupError) {
-            return { success: false, error: `规则 ${id} 已删除，但变量作用域 ${scope} 清理失败: ${cleanupError}` };
+            return { success: false, outcome: 'partial', error: `规则 ${id} 已删除，但变量作用域 ${scope} 清理失败或状态未知，不要重复删除规则: ${cleanupError}` };
         }
     } catch (error) {
-        return { success: false, error: `删除规则失败: ${error}` };
+        return writeFailure(error, '删除规则失败: ');
     }
-}
+});
 
-export async function toggleGraph(gateway: GatewayClient, id: string, enable: boolean): Promise<ToolResponse> {
+export const toggleGraph = serializeGraphWrite(async (gateway: GatewayClient, id: string, enable: boolean, base: GraphBase): Promise<ToolResponse> => {
     try {
-        const graphList = await gateway.callApi('getGraphList', {}, 10000);
-        const graphInfo = Array.isArray(graphList)
-            ? graphList.find((g: Graph) => g.id === id)
-            : null;
-
-        if (!graphInfo) {
-            return { success: false, error: `规则 ${id} 不存在` };
-        }
-
-        await gateway.callApi('changeGraphConfig', {
-            id,
-            enable,
-            userData: {
-                name: (graphInfo as unknown as { userData?: { name?: string } })?.userData?.name || '未命名规则',
-                lastUpdateTime: Date.now(),
-                transform: (graphInfo as unknown as { userData?: { transform?: { x: number; y: number; scale: number; rotate: number } } })?.userData?.transform || { x: 0, y: 0, scale: 1, rotate: 0 },
-            },
-        }, 10000);
+        const current = await getGraph(gateway, id);
+        if (!current.success) return current;
+        const graph = current.data!;
+        const stale = staleError(graph.nodes, base);
+        if (stale) return { success: false, error: stale };
+        if (graph.cfg.enable === enable) return { success: true, message: '无变化' };
+        const cfg = { ...graph.cfg, enable, userData: { ...graph.cfg.userData, lastUpdateTime: Date.now() } };
+        await checkSnapshot(gateway, graph);
+        await saveGraph(gateway, { ...graph, cfg }, [], [], true);
 
         return { success: true, message: `规则 ${id} 已${enable ? '启用' : '禁用'}` };
     } catch (error) {
-        return { success: false, error: `切换规则状态失败: ${error}` };
+        return writeFailure(error, '切换规则状态失败: ');
     }
-}
+});
 
 // ==================== 设备引用扫描 ====================
 
@@ -459,8 +535,6 @@ export async function findDeviceUsage(
             return { success: false, error: `没有匹配 "${input.query}" 的设备，请改用 mijia_get_devices 确认名称` };
         }
 
-        const summaries = scanned.map((item) => item.summary);
-
         const hits = new Map<string, DeviceUsage>();
         for (const [did, info] of targets) {
             hits.set(did, { did, name: info.name, found: info.found, nodeCount: 0, graphs: [] });
@@ -468,11 +542,8 @@ export async function findDeviceUsage(
         const orphanGraphs = new Map<string, string[]>();
         const unreadableGraphs: string[] = [];
 
-        const fetched = scanned.map((item) => item.nodes);
-
-        for (const [index, summary] of summaries.entries()) {
+        for (const { summary, nodes } of scanned) {
             const graphName = summary.userData?.name || summary.id;
-            const nodes = fetched[index];
             if (!nodes) {
                 unreadableGraphs.push(summary.id);
                 continue;
@@ -505,7 +576,7 @@ export async function findDeviceUsage(
             data: {
                 devices: [...hits.values()].sort((a, b) => b.nodeCount - a.nodeCount),
                 orphans: [...orphanGraphs].map(([did, graphs]) => ({ did, graphs })),
-                scannedGraphs: summaries.length,
+                scannedGraphs: scanned.length,
                 unreadableGraphs,
             },
         };

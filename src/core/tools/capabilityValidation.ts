@@ -56,27 +56,31 @@ function inRange(value: number, range: { min: number; max: number; step: number 
 
 function validateValue(node: GraphNode, property: MiotPropertyCapability, operator: unknown, v1: unknown, v2?: unknown): ValidationError[] {
     const errors: ValidationError[] = [];
-    if (property.list) {
-        if (operator !== 'include' || !Array.isArray(v1)) {
-            return [error(node, 'enum_filter', `${property.desc} 是枚举字段，必须使用 operator="include" 和数组 v1；允许值 ${JSON.stringify(property.list.map((item) => item.value))}`)];
-        }
+    const integer = /^u?int\d*$/.test(property.dtype);
+    if (property.list && (operator !== 'include' || !Array.isArray(v1))) {
+        return [error(node, 'enum_filter', `${property.desc} 是枚举字段，必须使用 operator="include" 和数组 v1；允许值 ${JSON.stringify(property.list.map((item) => item.value))}`)];
+    }
+    if (operator === 'include') {
+        if (!integer || !Array.isArray(v1)) return [error(node, 'invalid_operator', `${property.desc} 的 include 需要整数属性和整数数组`)];
         for (const value of v1) {
-            if (!validScalar(value, property.dtype) || !property.list.some((item) => item.value === value)) {
+            if (property.list && (!validScalar(value, property.dtype) || !property.list.some((item) => item.value === value))) {
                 errors.push(error(node, 'enum_value', `${property.desc} 不支持值 ${JSON.stringify(value)}；允许值 ${JSON.stringify(property.list.map((item) => item.value))}`));
+            } else if (!validScalar(value, property.dtype)) {
+                errors.push(error(node, 'value_type', `${property.desc} 需要整数数组`));
+            } else if (property.range && !inRange(value, property.range)) {
+                errors.push(error(node, 'range_value', `${property.desc} 值 ${value} 超出范围 ${JSON.stringify(property.range)}`));
             }
         }
         return errors;
     }
-    if (property.range) {
-        const values = operator === 'between' ? [v1, v2] : [v1];
-        if (operator === 'between' && v2 === undefined) errors.push(error(node, 'range_between', `${property.desc} 使用 between 时必须提供 v2`));
-        for (const value of values) {
-            if (!validScalar(value, property.dtype)) errors.push(error(node, 'value_type', `${property.desc} 需要 ${property.dtype} 类型值`));
-            else if (typeof value === 'number' && !inRange(value, property.range)) errors.push(error(node, 'range_value', `${property.desc} 值 ${value} 超出范围 ${JSON.stringify(property.range)}`));
-        }
-        if (typeof v1 === 'number' && typeof v2 === 'number' && v1 > v2) errors.push(error(node, 'range_order', `${property.desc} 的 v1 不能大于 v2`));
+    const allowed = integer ? ['=', '!=', '>', '<', '>=', '<=', 'between'] : property.dtype === 'float' ? ['>', '<', 'between'] : ['='];
+    if (typeof operator !== 'string' || !allowed.includes(operator)) return [error(node, 'invalid_operator', `${property.desc} 不支持比较符 ${String(operator)}`)];
+    if (operator === 'between' && v2 === undefined) return [error(node, 'range_between', `${property.desc} 使用 between 时必须提供 v2`)];
+    for (const value of operator === 'between' ? [v1, v2] : [v1]) {
+        if (!validScalar(value, property.dtype)) errors.push(error(node, 'value_type', `${property.desc} 需要 ${property.dtype} 类型值`));
+        else if (property.range && typeof value === 'number' && !inRange(value, property.range)) errors.push(error(node, 'range_value', `${property.desc} 值 ${value} 超出范围 ${JSON.stringify(property.range)}`));
     }
-    else if (!validScalar(v1, property.dtype)) errors.push(error(node, 'value_type', `${property.desc} 需要 ${property.dtype} 类型值`));
+    if (operator === 'between' && typeof v1 === 'number' && typeof v2 === 'number' && v1 > v2) errors.push(error(node, 'range_order', `${property.desc} 的 v1 不能大于 v2`));
     return errors;
 }
 
@@ -101,11 +105,14 @@ function validateAction(node: GraphNode, device: DeviceCapabilities): Validation
     if (!Array.isArray(inputs)) return action.in.length ? [error(node, 'missing_action_input', `${action.desc} 需要输入参数`)] : [];
 
     const errors: ValidationError[] = [];
+    const supplied = new Set<number>();
     for (const input of inputs) {
         if (!input || typeof input !== 'object') { errors.push(error(node, 'invalid_action_input', `${action.desc} 的输入参数格式错误`)); continue; }
         const entry = input as Record<string, unknown>;
         const property = typeof entry.piid === 'number' ? action.in.find((item) => item.piid === entry.piid) : undefined;
         if (!property) { errors.push(error(node, 'unknown_action_input', `${action.desc} 不支持输入 piid=${String(entry.piid)}`)); continue; }
+        if (supplied.has(property.piid)) { errors.push(error(node, 'duplicate_action_input', `${action.desc} 的参数 piid=${property.piid} 重复`)); continue; }
+        supplied.add(property.piid);
         if (typeof entry.id === 'string' && typeof entry.scope === 'string') {
             if (!graphDtypeMatches(property.dtype, entry.dtype, true)) errors.push(error(node, 'action_input_type', `${property.desc} 的 MIOT 类型为 ${property.dtype}，变量类型不兼容`));
             continue;
@@ -113,14 +120,14 @@ function validateAction(node: GraphNode, device: DeviceCapabilities): Validation
         errors.push(...validateActionInputValue(node, property, entry.value));
     }
     for (const property of action.in) {
-        if (!inputs.some((input) => input && typeof input === 'object' && (input as Record<string, unknown>).piid === property.piid)) {
+        if (!supplied.has(property.piid)) {
             errors.push(error(node, 'missing_action_input', `${action.desc} 缺少输入 ${property.desc}`));
         }
     }
     return errors;
 }
 
-function variableReferences(nodes: GraphNode[]): VariableReference[] {
+export function variableReferences(nodes: GraphNode[]): VariableReference[] {
     const references: VariableReference[] = [];
     const add = (node: GraphNode, value: unknown, expectedType?: 'number' | 'string'): void => {
         if (!value || typeof value !== 'object') return;
@@ -154,7 +161,13 @@ function variableReferences(nodes: GraphNode[]): VariableReference[] {
 }
 
 export function graphReferencesVariable(nodes: GraphNode[], id: string, scope: string): boolean {
-    return variableReferences(nodes).some((reference) => reference.id === id && reference.scope === scope);
+    // Destructive checks must also notice references inside vendor extensions.
+    const matches = (value: unknown): boolean => {
+        if (!value || typeof value !== 'object') return false;
+        const entry = value as Record<string, unknown>;
+        return (entry.scope === scope && entry.id === id) || Object.values(entry).some(matches);
+    };
+    return nodes.some((node) => matches(node.props));
 }
 
 /** 变量校验选项 */
@@ -222,7 +235,7 @@ export function validateGraphCapabilities(nodes: GraphNode[], devices: Map<strin
     const warnings: ValidationError[] = [];
     for (const node of nodes) {
         // 缺少 props 的节点无法检查，直接判为无效（不能抛错）
-        if (!node.props || typeof node.props !== 'object') { errors.push(error(node, 'missing_props', 'props 缺失（必须为 {}）')); continue; }
+        if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) { errors.push(error(node, 'missing_props', 'props 缺失（必须为 {}）')); continue; }
         if (!['deviceInput', 'deviceGet', 'deviceOutput', 'deviceInputSetVar', 'deviceGetSetVar'].includes(node.type)) continue;
         const props = node.props;
         const did = props.did;

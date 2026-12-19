@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * oh-my-sage MCP Server 命令行入口（package bin）
+ * mijia-geek MCP Server 命令行入口（package bin，命令名仍为 oh-my-sage-mcp）
  * 米家自动化极客版 MCP 服务
  *
  * 默认 stdio 传输；传 --http 或设置 MCP_TRANSPORT=http 时改用 Streamable HTTP。
@@ -12,8 +12,8 @@ import { ConfigError, getConfig, type Config } from "./config.js";
 import { resolveHttpOptions, startHttpServer } from "./http.js";
 import { createServer, SERVER_VERSION } from "./server.js";
 
-const HELP = `oh-my-sage-mcp ${SERVER_VERSION}
-米家自动化极客版 MCP Server
+const HELP = `mijia-geek ${SERVER_VERSION}
+米家自动化极客版 MCP Server（npm 命令 oh-my-sage-mcp）
 
 用法：
   oh-my-sage-mcp              以 stdio 方式运行（由 AI Agent 启动）
@@ -27,7 +27,7 @@ const HELP = `oh-my-sage-mcp ${SERVER_VERSION}
   MCP_HTTP_HOST / MCP_HTTP_PORT / MCP_AUTH_TOKEN / MCP_ALLOWED_HOSTS  HTTP 模式参数
   MCP_SESSION_TTL_MINUTES     HTTP 模式下客户端会话空闲多少分钟后回收，默认 30
 
-文档：https://github.com/allocnode/oh-my-sage`;
+文档：https://github.com/lazyalex616/mijia-geek-mcp`;
 
 function isHttpTransport(): boolean {
   return process.argv.slice(2).includes("--http") || (process.env.MCP_TRANSPORT || "").toLowerCase() === "http";
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
 
   if (isHttpTransport()) {
     const running = await startHttpServer({ ...resolveHttpOptions(process.env), userConfig });
-    console.error(`oh-my-sage MCP Server running on ${running.url}`);
+    console.error(`mijia-geek MCP Server running on ${running.url}`);
 
     // ==================== 优雅退出 ====================
     let stopping = false;
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
   const transport = new StdioServerTransport();
 
   await server.connect(transport);
-  console.error("oh-my-sage MCP Server running on stdio");
+  console.error("mijia-geek MCP Server running on stdio");
 }
 
 // 启动服务器

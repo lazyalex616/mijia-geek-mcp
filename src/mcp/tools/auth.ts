@@ -5,7 +5,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { GatewayManager } from "../../core/gateway/manager.js";
-import { getConfig, type Config } from "../config.js";
+import { getConfig, normalizeGatewayUrl, type Config } from "../config.js";
 import { formatJson, textResult, writeResult, WriteReceiptSchema } from "../utils.js";
 
 export function registerAuthTools(
@@ -21,8 +21,7 @@ export function registerAuthTools(
       outputSchema: WriteReceiptSchema.extend({ success: z.literal(true), connected: z.literal(true), gateway_url: z.string().optional() }),
       description: `连接米家网关并建立认证 Session。
 
-此工具必须在调用其他任何工具之前调用，用于建立与米家网关的安全连接。
-建议先调用 mijia_status：若已连接（例如 HTTP 模式下其他会话已登录），可直接使用，无需登录码。
+先调用 mijia_status：若已连接（例如 HTTP 模式下其他会话已登录），可直接使用，无需登录码。仅在需要登录时调用本工具。
 
 注意：登录码是一次性的：一个登录码只能用于一次认证尝试（成功或失败后即作废）。
 每次连接都必须向用户索取一个【新的】登录码，不可复用旧码。
@@ -71,12 +70,19 @@ Error Handling:
         );
       }
       try {
-        const url = gateway_url || config.gatewayUrl;
+        const url = gateway_url ? normalizeGatewayUrl(gateway_url, 'gateway_url') : config.gatewayUrl;
         if (!url) {
           return textResult(formatJson({ success: false, error: "未配置网关地址：请在 gateway_url 参数中提供网关地址，或在 MCP 配置里设置 GATEWAY_URL 环境变量" }), undefined, true);
         }
         // reconnect=false 时在登录队列里再确认一次：排在另一次登录之后时不重复消耗登录码
-        await gatewayManager.connect(passcode, url, { skipIfConnected: !reconnect });
+        const outcome = await gatewayManager.connect(passcode, url, { skipIfConnected: !reconnect });
+        if (outcome === 'skipped') {
+          return textResult(formatJson({
+            success: false,
+            connected: true,
+            error: "排队期间网关已连接，本次未使用登录码。若需更换网关，请传 reconnect=true。",
+          }), undefined, true);
+        }
         return writeResult(
           { success: true, connected: true, gateway_url: url },
           formatJson({ success: true, message: "连接成功", gateway_url: url })

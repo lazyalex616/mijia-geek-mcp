@@ -89,6 +89,22 @@ function normalizeHostname(host: string): string {
   return h;
 }
 
+/**
+ * 允许列表条目：主机名或 IP，可带端口（端口不参与比较，与 Host 校验一致）。
+ * 未加方括号且含多个冒号的是 IPv6 地址本身；只有一个冒号时必须是 host:端口，写错时启动即报错。
+ */
+function allowedHostname(entry: string): string {
+  const h = entry.trim().toLowerCase();
+  const bracketed = /^(\[[^\]]+\])(?::\d{1,5})?$/.exec(h);
+  if (bracketed) return bracketed[1];
+  if (!h.startsWith("[") && h.split(":").length > 2) return `[${h}]`;
+  const plain = /^([^:/@[\]\s]+)(?::\d{1,5})?$/.exec(h);
+  if (!plain) {
+    throw new Error(`MCP_ALLOWED_HOSTS 中的 "${entry.trim()}" 无效：请写主机名或 IP，可带端口，例如 nas.local 或 nas.local:3790`);
+  }
+  return plain[1];
+}
+
 /** 默认允许的 Host：回环地址 + 非通配的监听地址 */
 export function defaultAllowedHosts(bindHost: string): string[] {
   const hosts = new Set(LOOPBACK_HOSTS);
@@ -113,7 +129,7 @@ export function resolveHttpOptions(env: Record<string, string | undefined>): Htt
     .split(",")
     .map((h) => h.trim())
     .filter(Boolean)
-    .map(normalizeHostname);
+    .map(allowedHostname);
   return {
     host,
     port,
@@ -252,10 +268,10 @@ function containsInitialize(body: unknown): boolean {
  * 非回环地址监听且未配置 token 时拒绝启动（抛出错误）。
  */
 export async function startHttpServer(options: StartHttpOptions = {}): Promise<RunningHttpServer> {
-  const host = options.host ?? DEFAULT_HTTP_HOST;
+  const host = (options.host ?? DEFAULT_HTTP_HOST).trim().replace(/^\[([^\]]+)]$/, '$1');
   const port = options.port ?? DEFAULT_HTTP_PORT;
   const authToken = options.authToken || undefined;
-  const allowedHosts = (options.allowedHosts ?? defaultAllowedHosts(host)).map(normalizeHostname);
+  const allowedHosts = options.allowedHosts ? options.allowedHosts.map(allowedHostname) : defaultAllowedHosts(host);
   const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
 
   if (!isLoopbackHost(host) && !authToken) {
@@ -331,7 +347,7 @@ export async function startHttpServer(options: StartHttpOptions = {}): Promise<R
     }
 
     if (authToken && !tokenMatches(req.headers.authorization, authToken)) {
-      sendRpcError(res, 401, -32001, "未授权：缺少或错误的 Bearer token", { "WWW-Authenticate": 'Bearer realm="oh-my-sage"' });
+      sendRpcError(res, 401, -32001, "未授权：缺少或错误的 Bearer token", { "WWW-Authenticate": 'Bearer realm="mijia-geek"' });
       return;
     }
 
@@ -404,13 +420,22 @@ export async function startHttpServer(options: StartHttpOptions = {}): Promise<R
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(port, host, () => {
-      httpServer.off("error", reject);
-      resolve();
+  const stopTimers = (): void => {
+    clearInterval(sweepTimer);
+    if (!options.drafts) drafts.close();
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(port, host, () => {
+        httpServer.off("error", reject);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    stopTimers();
+    throw error;
+  }
 
   const address = httpServer.address();
   const actualPort = typeof address === "object" && address ? address.port : port;
@@ -424,14 +449,14 @@ export async function startHttpServer(options: StartHttpOptions = {}): Promise<R
   return {
     host,
     port: actualPort,
-    url: `http://${urlHost}:${actualPort}${MCP_PATH}`,
+    url: `http://${normalizeHostname(urlHost)}:${actualPort}${MCP_PATH}`,
     httpServer,
     gatewayManager,
     sessionCount: () => sessions.size,
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
-      clearInterval(sweepTimer);
+      stopTimers();
       await Promise.all([...sessions.values()].map(closeSession));
       sessions.clear();
       await new Promise<void>((resolve) => {

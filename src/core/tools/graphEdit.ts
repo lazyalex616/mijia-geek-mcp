@@ -4,12 +4,12 @@
  */
 
 import { GatewayClient } from '../gateway/client';
-import type { Graph, GraphNode, ValidationError } from '../types/graph';
+import type { Graph, GraphBase, GraphNode, ValidationError } from '../types/graph';
 import type { ToolResponse } from '../types';
 import { validateGraph } from './base';
 import { validateGraphCapabilitiesWithGateway, type CapabilityValidationReport } from './capabilityValidation';
-import { getGraph, writeGraphNodes } from './graph';
-import { canonicalNode, graphHash, layoutHash, positionChangedIds } from './graphHash';
+import { getGraph, serializeGraphWrite, writeGraphNodes } from './graph';
+import { canonicalNode, graphHash, layoutHash, positionChangedIds, staleError } from './graphHash';
 
 // 规则哈希见 graphHash.ts；此处重新导出保持兼容
 export { graphHash, layoutHash } from './graphHash';
@@ -230,42 +230,23 @@ export function applyGraphPatch(nodes: GraphNode[], patch: GraphPatch): { nodes:
     return { nodes: result, changedIds: [...changed].sort(), layoutChangedIds: positionChangedIds(original, result) };
 }
 
-/** 与 updateGraph 一致的节点规范化（补 cfg.name / cfg.version / props），保证返回的 hash 与写入内容一致 */
-function normalizeForWrite(nodes: GraphNode[]): GraphNode[] {
-    return nodes.map((node) => ({
-        ...node,
-        cfg: {
-            ...node.cfg,
-            name: (node.cfg as Record<string, unknown>)?.name || node.type,
-            version: (node.cfg as Record<string, unknown>)?.version ?? 1,
-        },
-        props: node.props || {},
-    }));
-}
-
 /**
- * 按节点补丁修改规则。只调用一次 getGraph（cfg 缺失时 getGraph 会补读 getGraphList）、只写一次；
- * 可选 baseHash 防止覆盖读取前的他人逻辑修改，baseLayoutHash 防止覆盖他人挪动的卡片位置。
+ * Read the rule and its list metadata in parallel, then write once.
+ * Require the read revision, plus the layout revision for card moves.
  * 只改坐标也会写入。网关没有条件写入接口，读取与写入之间的并发修改仍可能被覆盖。
  */
-export async function patchGraph(
+export const patchGraph = serializeGraphWrite(async (
     gateway: GatewayClient,
     id: string,
-    input: GraphPatch & { baseHash?: string; baseLayoutHash?: string; name?: string; enable?: boolean }
-): Promise<ToolResponse<{ graphId: string; hash: string; layoutHash: string; changedIds: string[]; layoutChangedIds: string[]; nodeCount: number }>> {
+    input: GraphPatch & GraphBase & { name?: string; enable?: boolean }
+): Promise<ToolResponse<{ graphId: string; hash: string; layoutHash: string; changedIds: string[]; layoutChangedIds: string[]; nodeCount: number }>> => {
     try {
         const current = await getGraph(gateway, id);
         if (!current.success) return current;
         const existing = current.data!;
         const existingNodes = existing.nodes || [];
-        const currentHash = graphHash(existingNodes);
-        const currentLayout = layoutHash(existingNodes);
-        if (input.baseHash !== undefined && input.baseHash !== currentHash) {
-            return { success: false, error: `规则已被修改（hash 不一致），请重新读取后再改；当前 hash=${currentHash}` };
-        }
-        if (input.baseLayoutHash !== undefined && input.baseLayoutHash !== currentLayout) {
-            return { success: false, error: `卡片位置已被修改（layoutHash 不一致），请重新读取后再改；当前 layoutHash=${currentLayout}` };
-        }
+        const stale = staleError(existingNodes, input);
+        if (stale) return { success: false, error: stale };
 
         const patched = applyGraphPatch(existingNodes, input);
         if (patched.error) return { success: false, error: patched.error };
@@ -276,20 +257,20 @@ export async function patchGraph(
         if (!nodesChanged && !nameChanged && !enableChanged) {
             return {
                 success: true,
-                data: { graphId: id, hash: currentHash, layoutHash: currentLayout, changedIds: [], layoutChangedIds: [], nodeCount: existingNodes.length },
+                data: { graphId: id, hash: input.baseHash, layoutHash: layoutHash(existingNodes), changedIds: [], layoutChangedIds: [], nodeCount: existingNodes.length },
                 message: '无变化',
             };
         }
 
-        const nodesToWrite = nodesChanged ? normalizeForWrite(patched.nodes) : undefined;
-        const updated = await writeGraphNodes(gateway, id, { ...existing, nodes: existingNodes }, {
-            ...(nodesToWrite ? { nodes: nodesToWrite } : {}),
+        const updated = await writeGraphNodes(gateway, id, existing, {
+            baseHash: input.baseHash, baseLayoutHash: input.baseLayoutHash,
+            ...(nodesChanged ? { nodes: patched.nodes } : {}),
             ...(input.name !== undefined ? { name: input.name } : {}),
             ...(input.enable !== undefined ? { enable: input.enable } : {}),
         });
         if (!updated.success) return updated;
 
-        const finalNodes = updated.data?.nodes || nodesToWrite || existingNodes;
+        const finalNodes = updated.data!.nodes;
         return {
             success: true,
             data: {
@@ -305,7 +286,7 @@ export async function patchGraph(
     } catch (error) {
         return { success: false, error: `修改规则失败: ${error}` };
     }
-}
+});
 
 // ==================== 按 ID 校验 ====================
 
@@ -320,7 +301,6 @@ export async function validateGraphById(gateway: GatewayClient, id: string): Pro
     const current = await getGraph(gateway, id);
     if (!current.success) return failure(current.error, 'graph_unavailable');
     const graph = current.data!;
-    graph.nodes = graph.nodes || [];
     const structural = validateGraph(graph);
     try {
         const capability = await validateGraphCapabilitiesWithGateway(gateway, graph);

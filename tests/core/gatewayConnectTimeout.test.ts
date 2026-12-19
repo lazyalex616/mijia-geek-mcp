@@ -23,6 +23,13 @@ async function silentPeer(): Promise<{ url: string; close: () => Promise<void> }
     };
 }
 
+test('gateway URLs retain IPv6, port and base path when converted to WebSocket URLs', () => {
+    const { parseUrl } = GatewayClient as unknown as { parseUrl: (url: string) => string };
+    assert.equal(parseUrl('HTTPS://[::1]:8443/base/'), 'wss://[::1]:8443/base/centrallinkws/');
+    assert.equal(parseUrl('http://gateway/'), 'ws://gateway/centrallinkws/');
+    assert.throws(() => parseUrl('ftp://gateway/'));
+});
+
 test('GatewayClient 默认握手超时为 10 秒，可通过构造参数修改', () => {
     assert.equal(DEFAULT_CONNECT_TIMEOUT_MS, 10000);
     assert.equal(new GatewayClient().getConnectTimeout(), 10000);

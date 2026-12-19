@@ -58,7 +58,7 @@ npx tsc --noEmit
 
 CI 运行单元测试与打包冒烟测试。合并后按发版流程打 `v0.1.2`。
 
-## 5. 第 2 阶段：服务端支撑与 setup 向导（发布 0.2.0）
+## 5. 第 2 阶段：服务端支撑与 setup 向导
 
 ### 5.1 服务端
 
@@ -106,10 +106,10 @@ CI 运行单元测试与打包冒烟测试。合并后按发版流程打 `v0.1.2
 - [ ] 腾讯 WorkBuddy、TRAE、Qoder、通义灵码的 MCP 配置文件位置。
 - [ ] 网关登录能保持多久（需在真实网关上观察，不能主动断开现有连接）。
 
-## 6. 第 3 阶段：Docker 镜像与 README（随 0.2.0）
+## 6. 第 3 阶段：Docker 镜像与 README
 
-- `release.yml` 增加构建并推送镜像到 GHCR（`ghcr.io/allocnode/oh-my-sage-mcp`）。
-- 首次推送后镜像可能默认私有，需要仓库所有者在 GitHub 上改为公开（未验证）。
+- ~~`release.yml` 增加构建并推送镜像到 GHCR（`ghcr.io/allocnode/oh-my-sage-mcp`）。~~ 不适用于 fork（已被取代）：fork 的 `release.yml` 只做手动、只读的原生构建演练，不推送镜像、不发布；是否发布、发布到哪里由仓库所有者另行决定，且只发布到个人 fork。
+- ~~首次推送后镜像可能默认私有，需要仓库所有者在 GitHub 上改为公开（未验证）。~~ 同上，不适用。
 - README「快速开始」缩成：电脑一条 `npx … setup`；NAS 一条 `docker run`。参数、手动配置、stdio 方式移到 `deploy/README.md`。
 
 ## 7. 边界与风险

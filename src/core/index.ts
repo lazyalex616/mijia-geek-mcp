@@ -39,5 +39,5 @@ export type {
     MiotValueListItem,
     MiotValueRange,
 } from './types/device';
-export type { Graph, GraphNode, GraphConfig, GraphSummary, CreateGraphInput, UpdateGraphInput, ValidationError, DeviceUsageNode, DeviceUsageGraph, DeviceUsage, DeviceUsageReport } from './types/graph';
+export type { Graph, GraphNode, GraphConfig, GraphSummary, GraphBase, CreateGraphInput, UpdateGraphInput, ValidationError, DeviceUsageNode, DeviceUsageGraph, DeviceUsage, DeviceUsageReport } from './types/graph';
 export type { ToolResult, ToolError, ToolResponse, Variable } from './types';

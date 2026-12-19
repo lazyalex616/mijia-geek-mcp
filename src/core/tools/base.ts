@@ -39,10 +39,16 @@ function annotationText(node: GraphNode): string {
         .join('');
 }
 
-function targetInfo(target: string): { id: string; port: string } | null {
-    const dotIdx = target.lastIndexOf('.');
-    if (dotIdx === -1) return null;
+function targetInfo(target: unknown): { id: string; port: string } | null {
+    if (typeof target !== 'string') return null;
+    const dotIdx = target.indexOf('.');
+    if (dotIdx < 1 || dotIdx === target.length - 1 || dotIdx !== target.lastIndexOf('.')) return null;
     return { id: target.substring(0, dotIdx), port: target.substring(dotIdx + 1) };
+}
+
+function targetsOf(node: GraphNode, port: string): string[] {
+    const targets = node.outputs?.[port];
+    return Array.isArray(targets) ? targets.filter((target) => typeof target === 'string') : [];
 }
 
 function isDeclaredConditionInput(node: GraphNode, port: string): boolean {
@@ -59,13 +65,13 @@ function reachesConditionInput(nodeId: string, nodeMap: Map<string, GraphNode>, 
     const node = nodeMap.get(nodeId);
     if (!node) return false;
 
-    for (const target of node.outputs?.output || []) {
+    for (const target of targetsOf(node, 'output')) {
         const info = targetInfo(target);
         if (!info) continue;
         const targetNode = nodeMap.get(info.id);
         if (!targetNode || !isDeclaredConditionInput(targetNode, info.port)) continue;
         if (targetNode.type === 'condition') return true;
-        if (reachesConditionInput(targetNode.id, nodeMap, new Set(visited))) return true;
+        if (reachesConditionInput(targetNode.id, nodeMap, visited)) return true;
     }
 
     return false;
@@ -101,14 +107,13 @@ export function validateGraph(graph: Graph): ValidationError[] {
             const targets = node.outputs[portName];
             if (!Array.isArray(targets)) continue;
             for (const target of targets) {
-                const srcDesc = `${node.id}.${portName} → ${target}`;
-                const dotIdx = target.lastIndexOf('.');
-                if (dotIdx === -1) {
-                    errors.push({ nodeId: node.id, type: 'invalid_format', level: 'error', message: `outputs.${portName} 中 "${target}" 缺少 "." 分隔符` });
+                const info = targetInfo(target);
+                if (!info) {
+                    errors.push({ nodeId: node.id, type: 'invalid_format', level: 'error', message: `outputs.${portName} 的目标必须是 节点ID.端口名` });
                     continue;
                 }
-                const targetId = target.substring(0, dotIdx);
-                const targetPort = target.substring(dotIdx + 1);
+                const srcDesc = `${node.id}.${portName} → ${target}`;
+                const { id: targetId, port: targetPort } = info;
                 if (!nodeMap.has(targetId)) {
                     errors.push({ nodeId: node.id, type: 'target_not_found', level: 'error', message: `outputs.${portName} 引用不存在的节点 "${targetId}"` });
                     continue;
@@ -121,21 +126,23 @@ export function validateGraph(graph: Graph): ValidationError[] {
     }
 
     for (const node of graph.nodes) {
-        if (!node.id || !/^[0-9a-zA-Z]+$/.test(node.id)) {
-            const level = !node.id ? 'error' : (node.id.includes('_') ? 'warn' : 'error');
-            errors.push({ nodeId: node.id || '(empty)', type: 'invalid_id', level, message: `节点 ID 包含非 [0-9a-zA-Z] 字符（网关可能接受，但建议避免）` });
+        if (typeof node.id !== 'string' || !/^[0-9a-zA-Z]+$/.test(node.id)) {
+            const level = typeof node.id === 'string' && /^[0-9a-zA-Z_]+$/.test(node.id) ? 'warn' : 'error';
+            errors.push({ nodeId: String(node.id ?? '') || '(empty)', type: 'invalid_id', level, message: '节点 ID 必须是字母数字字符串，请避免使用下划线' });
         }
-        if (!node.type) {
+        if (typeof node.type !== 'string' || !node.type) {
             errors.push({ nodeId: node.id, type: 'missing_type', level: 'error', message: '缺少 type' });
             continue;
         }
-        if (!node.props || typeof node.props !== 'object') {
+        if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) {
             errors.push({ nodeId: node.id, type: 'missing_props', level: 'error', message: 'props 缺失（必须为 {}）' });
         }
-        if (!node.inputs || typeof node.inputs !== 'object') {
+        const inputsValid = !!node.inputs && typeof node.inputs === 'object' && !Array.isArray(node.inputs);
+        const outputsValid = !!node.outputs && typeof node.outputs === 'object' && !Array.isArray(node.outputs);
+        if (!inputsValid) {
             errors.push({ nodeId: node.id, type: 'missing_inputs', level: 'error', message: 'inputs 缺失' });
         }
-        if (!node.outputs || typeof node.outputs !== 'object') {
+        if (!outputsValid) {
             errors.push({ nodeId: node.id, type: 'missing_outputs', level: 'error', message: 'outputs 缺失' });
         } else {
             for (const [, v] of Object.entries(node.outputs)) {
@@ -145,7 +152,8 @@ export function validateGraph(graph: Graph): ValidationError[] {
             }
         }
 
-        if (STATE_NODE_TYPES.has(node.type) && Object.keys(node.inputs || {}).length > 0) {
+        if (!inputsValid || !outputsValid) continue;
+        if (NO_INPUT_NODE_TYPES.has(node.type) && Object.keys(node.inputs).length > 0) {
             errors.push({ nodeId: node.id, type: 'state_has_inputs', level: 'error', message: `${node.type} 是 state 节点，inputs 必须为 {}` });
         }
 
@@ -201,7 +209,7 @@ export function validateGraph(graph: Graph): ValidationError[] {
             if ('output2' in (node.outputs || {})) {
                 errors.push({ nodeId: node.id, type: 'tr_has_output2', level: 'error', message: 'timeRange 只有 output，没有 output2' });
             }
-            for (const t of node.outputs?.output || []) {
+            for (const t of targetsOf(node, 'output')) {
                 if (!canAcceptStateCondition(t, nodeMap)) {
                     errors.push({ nodeId: node.id, type: 'tr_wrong_target', level: 'error', message: `timeRange.output 只能连 condition.condition 或 logicOr/logicAnd/logicNot 的条件输入，当前连到 "${t}"` });
                 }
@@ -209,7 +217,7 @@ export function validateGraph(graph: Graph): ValidationError[] {
         }
 
         if (DUAL_OUTPUT_TYPES.has(node.type)) {
-            for (const t of node.outputs?.output2 || []) {
+            for (const t of targetsOf(node, 'output2')) {
                 const tid = t.substring(0, t.lastIndexOf('.'));
                 const tn = nodeMap.get(tid);
                 if (tn && STATE_NODE_TYPES.has(tn.type)) {

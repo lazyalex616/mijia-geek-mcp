@@ -8,7 +8,6 @@ import type { GatewayManager } from "../../core/gateway/manager.js";
 import { getVariables, setVariable, createVariable, deleteVariable, getVariableValue, getVariableConfig, coerceVariableValue } from "../../core/index.js";
 import {
   ResponseFormatSchema,
-  formatJson,
   textResult,
   jsonResult,
   writeResult,
@@ -236,7 +235,7 @@ export function registerVariableTools(
         const result = await getVariableValue(gatewayManager.gateway!, id, scope);
         if (!result.success) return errorResult(new Error(result.error), "get_variable_value");
 
-        return textResult(formatJson(result.data), asRecord(result.data));
+        return jsonResult(asRecord(result.data));
       } catch (error) {
         return errorResult(error, "get_variable_value");
       }
@@ -271,7 +270,7 @@ export function registerVariableTools(
         const result = await getVariableConfig(gatewayManager.gateway!, id, scope);
         if (!result.success) return errorResult(new Error(result.error), "get_variable_config");
 
-        return textResult(formatJson(result.data), asRecord(result.data));
+        return jsonResult(asRecord(result.data));
       } catch (error) {
         return errorResult(error, "get_variable_config");
       }

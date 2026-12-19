@@ -58,7 +58,14 @@ function normalizeList(value: unknown): MiotValueListItem[] | undefined {
     });
 }
 
-function propertyCapability(siid: number, serviceDescription: string, property: MiotSpecProperty): MiotPropertyCapability {
+/** 约束格式不对时返回 undefined：不能当成无约束属性，也不能让整份能力表失效 */
+function propertyCapability(siid: number, serviceDescription: string, property: MiotSpecProperty): MiotPropertyCapability | undefined {
+    const range = normalizeRange(property['value-range']);
+    const list = normalizeList(property['value-list']);
+    if ((property['value-range'] !== undefined && (!range || range.min > range.max || range.step < 0))
+        || (property['value-list'] !== undefined && !list)) {
+        return undefined;
+    }
     return {
         siid,
         piid: property.iid,
@@ -66,8 +73,8 @@ function propertyCapability(siid: number, serviceDescription: string, property: 
         dtype: property.format,
         access: property.access || [],
         ...(property.unit ? { unit: property.unit } : {}),
-        ...(normalizeRange(property['value-range']) ? { range: normalizeRange(property['value-range']) } : {}),
-        ...(normalizeList(property['value-list']) ? { list: normalizeList(property['value-list']) } : {}),
+        ...(range ? { range } : {}),
+        ...(list ? { list } : {}),
     };
 }
 
@@ -78,13 +85,19 @@ export function normalizeMiotSpec(spec: MiotSpec): Pick<DeviceInfo, 'properties'
 
     const properties: MiotPropertyCapability[] = [];
     const events: MiotEventCapability[] = [];
-    const actionCapabilities: MiotActionCapability[] = [];
     const triggers: NonNullable<DeviceInfo['triggers']> = [];
     const actions: NonNullable<DeviceInfo['actions']> = [];
     const readable: NonNullable<DeviceInfo['readable']> = [];
 
     for (const service of spec.services) {
-        const serviceProperties = (service.properties || []).map((property) => propertyCapability(service.iid, service.description, property));
+        // 约束无效的属性整体跳过（不生成触发、写入、读取条目）；只影响用到它的节点
+        const malformed = new Set<number>();
+        const serviceProperties = (service.properties || []).flatMap((property) => {
+            const capability = propertyCapability(service.iid, service.description, property);
+            if (!capability) malformed.add(property.iid);
+            return capability ? [capability] : [];
+        });
+        const byId = new Map(serviceProperties.map((property) => [property.piid, property]));
         properties.push(...serviceProperties);
 
         for (const property of serviceProperties) {
@@ -103,7 +116,7 @@ export function normalizeMiotSpec(spec: MiotSpec): Pick<DeviceInfo, 'properties'
 
         for (const event of service.events || []) {
             const argumentsList = (event.arguments || []).map((piid) => {
-                const property = serviceProperties.find((candidate) => candidate.piid === piid);
+                const property = byId.get(piid);
                 return property || {
                     siid: service.iid,
                     piid,
@@ -129,7 +142,9 @@ export function normalizeMiotSpec(spec: MiotSpec): Pick<DeviceInfo, 'properties'
         }
 
         for (const action of service.actions || []) {
-            const inputs = (action.in || []).map((piid) => serviceProperties.find((property) => property.piid === piid) || {
+            // 输入参数的约束无效时占位参数会放行任意数值，因此不提供这个动作
+            if ((action.in || []).some((piid) => malformed.has(piid))) continue;
+            const inputs = (action.in || []).map((piid) => byId.get(piid) || {
                 siid: service.iid,
                 piid,
                 desc: `Property ${piid}`,
@@ -142,7 +157,6 @@ export function normalizeMiotSpec(spec: MiotSpec): Pick<DeviceInfo, 'properties'
                 desc: `${service.description}-${action.description}`,
                 in: inputs,
             };
-            actionCapabilities.push(capability);
             actions.push({
                 siid: capability.siid,
                 aiid: capability.aiid,

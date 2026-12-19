@@ -37,6 +37,7 @@ test('命令行入口 cli 支持 --version 与 --help 后立即退出', async ()
     assert.match(version.stdout.trim(), /^\d+\.\d+\.\d+/);
     const help = await run([cli, '--help']);
     assert.equal(help.code, 0, help.stderr);
+    assert.match(help.stdout, /^mijia-geek \d/);
     assert.match(help.stdout, /oh-my-sage-mcp --http/);
 });
 

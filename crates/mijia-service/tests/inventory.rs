@@ -1,0 +1,199 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use mijia_service::{Error, inventory::Inventory, ports::*};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct Fake {
+    now: AtomicU64,
+    lists: AtomicU64,
+    reads: AtomicU64,
+    looked_up: Mutex<Vec<String>>,
+    pause: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    pause_first: bool,
+}
+
+const MODEL: &str = "urn:miot-spec-v2:device:light:0000A001:fixture:1";
+const MISSING: &str = "urn:miot-spec-v2:device:light:0000A001:missing:1";
+
+impl Clock for Fake {
+    fn millis(&self) -> u64 {
+        self.now.load(Ordering::Relaxed)
+    }
+}
+
+impl HubReader for Fake {
+    fn read(&self, method: ReadMethod, params: Value, _: Duration) -> Operation<'_, Value> {
+        Box::pin(async move {
+            match method {
+                ReadMethod::GetDevList => {
+                    self.lists.fetch_add(1, Ordering::Relaxed);
+                    Ok(json!({"devList":{
+                        "a":{"name":"Lamp","online":false,"urn":MODEL},
+                        "b":{"name":"Other","online":true,"urn":MODEL},
+                        "c":{"name":"Unknown model","online":true,"urn":MISSING}
+                    }}))
+                }
+                ReadMethod::GetGraphList => {
+                    Ok(json!([{"id":"demo","userData":{"lastUpdateTime":1}},{"id":"bad"}]))
+                }
+                ReadMethod::GetGraph if params["id"] == "demo" => {
+                    let previous = self.reads.fetch_add(1, Ordering::Relaxed);
+                    if self.pause_first && previous == 0 {
+                        self.pause.notify_one();
+                        self.release.notified().await;
+                    }
+                    Ok(json!({"id":"demo","nodes":[]}))
+                }
+                ReadMethod::GetGraph => Ok(json!({"id":"bad","nodes":null})),
+                _ => Err(Error::Invalid("unexpected read")),
+            }
+        })
+    }
+}
+
+impl Hub for Fake {
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn close(&self) -> Operation<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn write(&self, _: WriteMethod, _: Value, _: Duration) -> Operation<'_, Value> {
+        panic!("read-only corpus")
+    }
+}
+
+impl Models for Fake {
+    fn definition(&self, urn: String) -> Operation<'_, Arc<Value>> {
+        Box::pin(async move {
+            self.looked_up.lock().unwrap().push(urn.clone());
+            tokio::task::yield_now().await;
+            if urn == MISSING {
+                return Err(Error::Unavailable("synthetic failure"));
+            }
+            assert_eq!(urn, MODEL);
+            Ok(Arc::new(
+                json!({"services":[{"iid":2,"description":"Light","properties":[
+                {"iid":1,"description":"Power","access":["read","write","notify"],"format":"bool"}
+            ],"events":[{"iid":2,"description":"Toggle","arguments":[1]}]}]}),
+            ))
+        })
+    }
+}
+
+fn inventory(fake: &Arc<Fake>, generation: u64) -> Inventory {
+    Inventory::new(
+        Lease {
+            hub: fake.clone(),
+            generation,
+        },
+        fake.clone(),
+        fake.clone(),
+    )
+}
+
+#[tokio::test]
+async fn missing_offline_and_failed_definitions_are_distinct() {
+    let fake = Arc::new(Fake::default());
+    let cache = inventory(&fake, 1);
+    let ids = ["a".into(), "b".into(), "absent".into(), "c".into()];
+    let (details, definition) = tokio::join!(cache.detail(&ids), cache.definition(MODEL));
+    assert!(definition.is_ok());
+    let rows = details.unwrap();
+    assert_eq!(rows[0]["found"], true);
+    assert_eq!(rows[0]["online"], false);
+    assert_eq!(rows[1]["events"][0]["arguments"][0]["piid"], 1);
+    assert_eq!(rows[2], json!({"did":"absent","found":false}));
+    assert!(rows[3]["specError"].is_string());
+    cache.detail(&ids).await.unwrap();
+    assert_eq!(fake.lists.load(Ordering::Relaxed), 2);
+    fake.now.store(30_001, Ordering::Relaxed);
+    cache.devices(&["Lamp".into()]).await.unwrap();
+    assert_eq!(fake.lists.load(Ordering::Relaxed), 3);
+    let seen = fake.looked_up.lock().unwrap();
+    assert_eq!(seen.iter().filter(|urn| urn.as_str() == MODEL).count(), 1);
+    assert_eq!(seen.iter().filter(|urn| urn.as_str() == MISSING).count(), 2);
+}
+
+#[tokio::test]
+async fn missing_nodes_are_unreadable_and_scans_respect_expiry_and_generation() {
+    let fake = Arc::new(Fake::default());
+    let cache = inventory(&fake, 1);
+    for _ in 0..2 {
+        let rows = cache.scan(false).await.unwrap();
+        assert!(rows[0].nodes.as_ref().unwrap().is_empty());
+        assert!(rows[1].nodes.is_none());
+    }
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
+    cache.scan(true).await.unwrap();
+    fake.now.store(300_001, Ordering::Relaxed);
+    cache.scan(false).await.unwrap();
+    cache.invalidate(&"demo".parse().unwrap()).await;
+    cache.scan(false).await.unwrap();
+    inventory(&fake, 2).scan(false).await.unwrap();
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
+async fn filtered_search_reads_only_selected_graphs_and_keeps_incomplete_results() {
+    use mijia_service::query::{search, usage};
+    let fake = Arc::new(Fake::default());
+    let inventory = inventory(&fake, 1);
+    let selected = search(&inventory, &json!({"graphs":["bad"],"nodeType":"onLoad"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        selected,
+        json!({"scanned":1,"hits":[],"unreadableGraphs":["bad"]})
+    );
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    let report = usage(&inventory, &[" missing ".into(), "".into()], "Lamp")
+        .await
+        .unwrap();
+    assert_eq!(report["unreadableGraphs"], json!(["bad"]));
+    assert_eq!(report["devices"][0]["did"], "missing");
+    assert_eq!(report["devices"][1]["found"], true);
+}
+
+#[tokio::test]
+async fn invalidation_also_applies_to_an_in_flight_scan() {
+    let fake = Arc::new(Fake {
+        pause_first: true,
+        ..Default::default()
+    });
+    let cache = inventory(&fake, 1);
+    let invalidate = async {
+        fake.pause.notified().await;
+        cache.invalidate(&"demo".parse().unwrap()).await;
+        fake.release.notify_one();
+    };
+    let (first, _) = tokio::join!(cache.scan(false), invalidate);
+    assert!(first.is_ok());
+    cache.scan(false).await.unwrap();
+    assert_eq!(fake.reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn broken_definition_constraints_are_not_silently_ignored() {
+    for bad in [
+        json!({"value-range":[1,100]}),
+        json!({"value-range":[100,1,1]}),
+        json!({"value-list":[{"value":1}]}),
+    ] {
+        let mut property = json!({"iid":1,"format":"uint8","access":["write"]});
+        property
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let model = json!({"services":[{"iid":2,"properties":[property]}]});
+        assert!(mijia_service::inventory::normalize(&model).is_err());
+    }
+}

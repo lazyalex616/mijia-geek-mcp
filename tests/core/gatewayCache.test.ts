@@ -84,6 +84,49 @@ test('findDeviceUsage 与 queryRules 指定的设备不在缓存中时刷新设�
     assert.equal(other.calls.filter((call) => call.method === 'getDevList').length, 2);
 });
 
+test('failed rule reads are reported and never cached as empty results', async () => {
+    let reads = 0;
+    const gateway = { async callApi(method: string) {
+        if (method === 'getDevList') return { devList: {} };
+        if (method === 'getGraphList') return [{ id: 'a', userData: { lastUpdateTime: 1 } }];
+        if (method === 'getGraph') return ++reads === 1 ? {} : { nodes: [] };
+        throw new Error(method);
+    } } as unknown as GatewayClient;
+    const query = await queryRules(gateway, { nodeType: 'onLoad' });
+    assert.deepEqual(query.success && query.data?.unreadableGraphs, ['a']);
+    assert.deepEqual((await scanGraphs(gateway))[0].nodes, []);
+    assert.equal(reads, 2);
+});
+
+test('late scans cannot repopulate an invalidated graph even with an unchanged timestamp', async () => {
+    let reads = 0;
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    const gateway = { async callApi(method: string) {
+        if (method === 'getGraphList') return [{ id: 'g', userData: { lastUpdateTime: 1 } }];
+        const id = `n${++reads}`;
+        if (reads === 1) { started(); await waiting; }
+        return { id: 'g', nodes: [{ id, type: 'onLoad', props: {} }] };
+    } } as unknown as GatewayClient;
+    const previous = scanGraphs(gateway);
+    await reading;
+    invalidateGraph(gateway, 'g');
+    assert.equal((await scanGraphs(gateway))[0].nodes?.[0].id, 'n2');
+    release();
+    assert.equal((await previous)[0].nodes?.[0].id, 'n1');
+    assert.equal((await scanGraphs(gateway))[0].nodes?.[0].id, 'n2');
+    assert.equal(reads, 2);
+});
+
+test('a malformed device list is retryable and cannot mark every device missing', async () => {
+    let reads = 0;
+    const gateway = { async callApi() { return ++reads === 1 ? {} : { devList: { lamp: { name: 'Lamp' } } }; } } as unknown as GatewayClient;
+    await assert.rejects(getDeviceList(gateway));
+    assert.equal((await getDeviceList(gateway)).lamp.name, 'Lamp');
+});
+
 test('getGraph 同时请求规则与规则列表', async () => {
     const { gateway, calls } = fake({ delay: 20 });
     const result = await getGraph(gateway, 'a');

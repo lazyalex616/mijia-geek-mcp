@@ -1,7 +1,7 @@
 
 <div align="center">
 
-# Oh My Sage
+# mijia-geek-mcp
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
@@ -12,9 +12,15 @@
 
 </div>
 
+This fork is migrating the MCP server to Rust. Its [native development build](deploy/README.md#native-development-build-unreleased) is unreleased. The `oh-my-sage-mcp` npm command below installs the upstream release. The fork's local TypeScript sources include changes that have not been published to npm.
+
+Native distribution belongs to [lazyalex616/mijia-geek-mcp](https://github.com/lazyalex616/mijia-geek-mcp). The development executable defaults to stdio; `mijia-geek-mcp --http` selects HTTP. `mijia-geek-mcp rules` uses a separately configured HTTP endpoint. See the [file workflow and migration notes](deploy/README.md#native-file-commands-and-installation-inspection). Both transports now advertise all 32 tools. The development binary supports local drafts and offline structure checks. Its physical gateway connector remains disabled. See [Offline verification](docs/native-offline-verification.md) for tested behavior and remaining checks.
+
+In this branch, read `mijia_get_graph` first. Pass its `hash` as `baseHash` when patching, replacing, renaming, enabling, disabling or deleting an existing rule, including previews. To move cards or request a full layout, also pass `layoutHash` as `baseLayoutHash`. A lost response triggers read-only verification. An unknown result pauses affected writes: inspect the original graph ID and variable scopes before taking further action.
+
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
-Oh My Sage 直接连接局域网里的米家中枢网关。你说想要什么效果，它去读你家的设备和已有规则，给出方案，你确认后自动校验并写进网关，在米家 App 的极客版里立刻能看到。
+mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关。你说想要什么效果，它去读你家的设备和已有规则，给出方案，你确认后自动校验并写进网关，在米家 App 的极客版里立刻能看到。
 
 可以在任何支持 MCP 的 **AI Agent** 里用（腾讯 WorkBuddy、TRAE、Qoder、通义灵码、Kimi Code、Claude Code、Cursor、OpenCode、Codex 等）。
 
@@ -41,10 +47,12 @@ Oh My Sage 直接连接局域网里的米家中枢网关。你说想要什么效
 
 ### 安装（两条命令）
 
+These commands install the original npm service and its matching upstream Skill. They do not install this fork's unreleased Rust build.
+
 把 `<网关 IP>` 换成你的网关 IP，在终端里依次运行：
 
 ```bash
-npx -y add-mcp oh-my-sage-mcp -g -n oh-my-sage --env GATEWAY_URL=http://<网关 IP>
+npx -y add-mcp oh-my-sage-mcp -g -n mijia-geek --env GATEWAY_URL=http://<网关 IP>
 npx -y skills add allocnode/oh-my-sage --skill mijia-automation -g
 ```
 
@@ -67,7 +75,7 @@ npx -y skills add allocnode/oh-my-sage --skill mijia-automation -g
 ```json
 {
   "mcpServers": {
-    "oh-my-sage": {
+    "mijia-geek": {
       "command": "npx",
       "args": ["-y", "oh-my-sage-mcp"],
       "env": { "GATEWAY_URL": "http://<网关 IP>" }
@@ -97,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File "$(npm root -g)/oh-my-sage-mcp/deploy/i
 bash "$(npm root -g)/oh-my-sage-mcp/deploy/install-local.sh" -g "http://<网关 IP>"
 
 # 把 AI Agent 的配置换成连接这个服务
-npx -y add-mcp http://127.0.0.1:3790/mcp -g -n oh-my-sage
+npx -y add-mcp http://127.0.0.1:3790/mcp -g -n mijia-geek
 ```
 
 服务开机登录后自动运行，只对本机开放。
@@ -105,18 +113,18 @@ npx -y add-mcp http://127.0.0.1:3790/mcp -g -n oh-my-sage
 **私有服务器 / NAS**（几台电脑共用，或者用豆包工作这类云端 AI Agent）：在服务器上用 Docker 部署，步骤见 [部署指南](deploy/README.md#方式三私有服务器docker)。部署好后，每台电脑运行：
 
 ```bash
-npx -y add-mcp http://<服务器 IP>:3790/mcp -g -n oh-my-sage --header "Authorization: Bearer <访问密码>"
+npx -y add-mcp http://<服务器 IP>:3790/mcp -g -n mijia-geek --header "Authorization: Bearer <访问密码>"
 ```
 
 ### 升级与卸载
 
 | 用法 | 升级 | 卸载 |
 |------|------|------|
-| 按需启动 | 把 AI Agent 配置里的 `oh-my-sage-mcp` 写成 `oh-my-sage-mcp@latest`，再重启 AI Agent | 删掉 AI Agent 配置里的 `oh-my-sage` |
+| 按需启动 | 把 AI Agent 配置里的 `oh-my-sage-mcp` 写成 `oh-my-sage-mcp@latest`，再重启 AI Agent | 删掉 AI Agent 配置里的 `mijia-geek`（改名前添加的叫 `oh-my-sage`） |
 | 本机常驻 | `npm install -g oh-my-sage-mcp`，再运行一次安装脚本 | 安装脚本加 `-Uninstall`（Windows）或 `-u` 运行，再 `npm uninstall -g oh-my-sage-mcp` |
 | 私有服务器 | 见 [部署指南](deploy/README.md#方式三私有服务器docker) | 在 `deploy` 目录运行 `docker compose down` |
 
-Skill 升级：`npx -y skills update mijia-automation -g`；卸载：`npx -y skills remove mijia-automation -g`。每个版本的改动见 [Releases](https://github.com/allocnode/oh-my-sage/releases)。
+Legacy Skill: `npx -y skills update mijia-automation -g` or `npx -y skills remove mijia-automation -g`. See [upstream release history](https://github.com/allocnode/oh-my-sage/releases) for the existing npm service. Native artifacts require a separate [fork release](https://github.com/lazyalex616/mijia-geek-mcp/releases).
 
 ---
 
@@ -300,7 +308,7 @@ off set 客厅吸顶灯 2/1 = false
 **登录码提示错误，但我确定没输错？**
 登录码只能用一次，不管成功还是失败，用过就作废了。取一个新的再试。
 
-**AI Agent 里看不到 oh-my-sage，或者显示连接失败？**
+**AI Agent 里看不到 mijia-geek，或者显示连接失败？**
 终端里运行 `npx -y oh-my-sage-mcp --version`。能打印版本号，问题在 AI Agent 的配置；报错的话，多半是 Node.js 低于 20，或者访问不了 npm。
 
 **连不上网关？**

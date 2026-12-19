@@ -178,6 +178,8 @@ test('parseGatewayLog 按规则、节点和时间过滤并统计次数', () => {
     assert.equal(entries.length, 4);
     assert.equal(entries[0].time, '2026-01-01 19:30:00.000');
     assert.deepEqual(counts, { 'g1/b': 1, 'g1/c': 1 });
+    const crlf = raw.split('\n').join('\r\n') + '\r\n3|9e20|i|g1|a|bad';
+    assert.deepEqual(parseGatewayLog(crlf, { graph: 'g1', summary: true }, now), { entries: [], counts });
     assert.equal(parseGatewayLog(raw, { graph: 'g1', nodes: ['c'], minutes: 60 }, now).entries.length, 2);
 });
 
@@ -260,23 +262,23 @@ test('patchGraphV2 一次完成新增、改连线、备注、建变量并回读'
 test('patchGraphV2 add 遇到已有 ID 拒绝，replace 遇到不存在 ID 拒绝，均不写入', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base());
-        const added = await patchGraphV2(gateway, '100', { add: 'on set 客厅灯 2/1 = false' });
+        const added = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), add: 'on set 客厅灯 2/1 = false' });
         assert.equal(added.success, false);
         assert.match('error' in added ? added.error : '', /已存在/);
-        const replaced = await patchGraphV2(gateway, '100', { replace: 'ghost delay 1s' });
+        const replaced = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), replace: 'ghost delay 1s' });
         assert.equal(replaced.success, false);
         assert.match('error' in replaced ? replaced.error : '', /不存在/);
         assert.equal(calls.some((call) => call.method === 'setGraph' || call.method === 'createVar'), false);
     });
 });
 
-test('patchGraphV2 校验失败时回滚本次新建的变量', async () => {
+test('patchGraphV2 rejects invalid capability values before creating any variables', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { add: 'var $R.x number 0\nbad set 客厅灯 2/2 = 500' });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), add: 'var $R.x number 0\nbad set 客厅灯 2/2 = 500' });
         assert.equal(result.success, false);
-        assert.ok(calls.some((call) => call.method === 'createVar'));
-        assert.ok(calls.some((call) => call.method === 'deleteVar' && call.params.id === 'x'));
+        assert.match(result.error, /超出范围/);
+        assert.ok(!calls.some((call) => call.method === 'createVar' || call.method === 'deleteVar'));
         assert.equal(calls.some((call) => call.method === 'setGraph'), false);
     });
 });
@@ -284,7 +286,7 @@ test('patchGraphV2 校验失败时回滚本次新建的变量', async () => {
 test('patchGraphV2 dryRun 只返回改动不写入', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { replace: 'on set 客厅灯 2/1 = false', dryRun: true });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), replace: 'on set 客厅灯 2/1 = false', dryRun: true });
         assert.equal(result.success, true);
         assert.deepEqual(result.success && result.data!.changed, ['on']);
         assert.equal(calls.some((call) => call.method === 'setGraph'), false);
@@ -294,7 +296,7 @@ test('patchGraphV2 dryRun 只返回改动不写入', async () => {
 test('patchGraphV2 名称与启用状态随节点改动一次写入，只改名称也只写一次', async () => {
     await withSpec(async () => {
         const { gateway, calls, current } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { add: 'wait delay 1s', name: '新名字', enable: false });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), add: 'wait delay 1s', name: '新名字', enable: false });
         assert.equal(result.success, true, JSON.stringify(result));
         const writes = calls.filter((call) => call.method === 'setGraph');
         assert.equal(writes.length, 1);
@@ -305,7 +307,7 @@ test('patchGraphV2 名称与启用状态随节点改动一次写入，只改名�
     });
     await withSpec(async () => {
         const { gateway, calls, current } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { name: '只改名' });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), name: '只改名' });
         assert.equal(result.success, true, JSON.stringify(result));
         const writes = calls.filter((call) => call.method === 'setGraph');
         assert.equal(writes.length, 1);
@@ -316,7 +318,7 @@ test('patchGraphV2 名称与启用状态随节点改动一次写入，只改名�
     });
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { name: 'R', enable: true });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), name: 'R', enable: true });
         assert.equal(result.success && result.data!.message, '无变化');
         assert.equal(calls.some((call) => call.method === 'setGraph'), false);
     });
@@ -325,7 +327,7 @@ test('patchGraphV2 名称与启用状态随节点改动一次写入，只改名�
 test('patchGraphV2 新出现的结构警告随结果返回且照常写入', async () => {
     await withSpec(async () => {
         const { gateway, calls } = fakeGateway(base());
-        const result = await patchGraphV2(gateway, '100', { add: 'again delay 1s -> on' });
+        const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), add: 'again delay 1s -> on' });
         assert.equal(result.success, true, JSON.stringify(result));
         const warnings = result.success ? result.data!.warnings || [] : [];
         assert.equal(warnings.length, 1);
@@ -339,7 +341,7 @@ test('putGraphText 按文本差异写入，拒绝过期 hash', async () => {
         const { gateway } = fakeGateway(base());
         const stale = await putGraphText(gateway, '100', { text: 'x onLoad', baseHash: '0000000000000000' });
         assert.equal(stale.success, false);
-        const first = await patchGraphV2(gateway, '100', { dryRun: true, replace: 'on set 客厅灯 2/1 = true' });
+        const first = await patchGraphV2(gateway, '100', { baseHash: graphHash(base()), dryRun: true, replace: 'on set 客厅灯 2/1 = true' });
         assert.equal(first.success && first.data!.message, '无变化');
     });
     await withSpec(async () => {
@@ -425,11 +427,11 @@ test('patchGraphV2 改写定时节点丢掉法定工作日时返回 warning', as
     ];
     await withSpec(async () => {
         const { gateway } = fakeGateway(holidayBase());
-        const lost = await patchGraphV2(gateway, '100', { replace: 'am at 11:30:00 -> on', dryRun: true });
+        const lost = await patchGraphV2(gateway, '100', { baseHash: graphHash(holidayBase()), replace: 'am at 11:30:00 -> on', dryRun: true });
         assert.equal(lost.success, true, JSON.stringify(lost));
         assert.deepEqual(lost.success && lost.data!.changed, ['am']);
         assert.match(lost.success ? (lost.data!.warnings || []).join('\n') : '', /am 的日期过滤由「法定工作日」改为「每天」/);
-        const kept = await patchGraphV2(gateway, '100', { replace: 'am at 11:30:00 days=workday -> on', dryRun: true });
+        const kept = await patchGraphV2(gateway, '100', { baseHash: graphHash(holidayBase()), replace: 'am at 11:30:00 days=workday -> on', dryRun: true });
         assert.equal(kept.success && kept.data!.warnings, undefined);
     });
 });
@@ -445,7 +447,7 @@ test('putGraphText 文本省略 cfg.simplified 时沿用网关上的值，显式
         assert.equal(omitted.success, true, JSON.stringify(omitted));
         assert.equal(omitted.success && omitted.data!.message, '无变化');
         assert.equal(calls.some((call) => call.method === 'setGraph'), false);
-        const changed = await putGraphText(gateway, '100', { text: 'start onLoad -> on\non set lamp1 2/1 = false' });
+        const changed = await putGraphText(gateway, '100', { baseHash: graphHash(simplifiedBase()), text: 'start onLoad -> on\non set lamp1 2/1 = false' });
         assert.equal(changed.success, true, JSON.stringify(changed));
         assert.deepEqual(changed.success && changed.data!.changed, ['on']);
         assert.equal(current().find((node) => node.id === 'on')!.cfg.simplified, true);
@@ -453,7 +455,7 @@ test('putGraphText 文本省略 cfg.simplified 时沿用网关上的值，显式
     });
     await withSpec(async () => {
         const { gateway, current } = fakeGateway(simplifiedBase());
-        const result = await putGraphText(gateway, '100', { text: 'start onLoad -> on\non set lamp1 2/1 = true +{"cfg":{"simplified":false}}' });
+        const result = await putGraphText(gateway, '100', { baseHash: graphHash(simplifiedBase()), text: 'start onLoad -> on\non set lamp1 2/1 = true +{"cfg":{"simplified":false}}' });
         assert.equal(result.success, true, JSON.stringify(result));
         assert.deepEqual(result.success && result.data!.changed, ['on']);
         assert.equal(current().find((node) => node.id === 'on')!.cfg.simplified, false);
@@ -551,4 +553,76 @@ test('越界的已有定时节点退回 raw 行，仍可无损往返', () => {
     const text = nodesToText(nodes, ctx);
     assert.match(text, /^am raw /);
     assert.ok(sameNode(textToNodes(text, ctx).nodes[0], nodes[0]));
+});
+
+test('text searches keep the matching note ID and block together', async () => {
+    const note = n('memo', 'nop', { cfg: { name: 'nop', version: 0, background: '#80CAFF', contents: markdownToNoteContents('A\nneedle\nB') } });
+    const { gateway } = fakeGateway([note, n('other', 'onLoad', {})]);
+    const result = await queryRules(gateway, { contains: 'needle' });
+    assert.equal(result.success && result.data!.hits[0].lines, '<<< memo\nA\nneedle\nB\n>>>');
+});
+
+test('raw nodes preserve unknown fields and var is a legal node ID', () => {
+    const ctx = context();
+    const nodes = [{ ...n('var', 'onLoad', {}), extension: { value: 'keep' } }];
+    const text = nodesToText(nodes, ctx);
+    assert.match(text, /^var raw /);
+    assert.deepEqual(textToNodes(text, ctx).nodes, nodes);
+    assert.equal(textToNodes('var onLoad', ctx).nodes[0].id, 'var');
+    assert.equal(textToNodes('var\t$R.x number 0', ctx).variables[0].id, 'x');
+});
+
+test('compact text checks clock inputs, variable comparisons and repeated ports', () => {
+    const ctx = context();
+    assert.equal(textToNodes('a getvar lamp1 2/1 $R.power', ctx).nodes[0].props.dtype, 'boolean');
+    for (const text of ['a sunrise +0 @91,1', 'a sunset -30 @1,..', 'a at 10:00:00 days=1,,2',
+        'a vget $x include [1]', 'a vchange $x between 1', 'a onLoad -> b | output: c', '<<< note stray\n>>>']) {
+        assert.throws(() => textToNodes(text, ctx), /第 1 行/, text);
+    }
+});
+
+test('replacing a multi-input card retains ports used by untouched sources', () => {
+    const ctx = context();
+    const existing = textToNodes('s onLoad -> j.input2\nj signalOr', ctx).nodes;
+    const replacement = textToNodes('j signalOr', ctx, existing).nodes;
+    assert.deepEqual(replacement.map((v) => v.id), ['j']);
+    assert.deepEqual(replacement[0].inputs, { input0: null, input1: null, input2: null });
+});
+
+test('an empty or variable-only replacement cannot clear an existing rule', async () => {
+    const { gateway, calls, current } = fakeGateway([n('a', 'onLoad', {})]);
+    for (const text of ['', '# empty', 'var $R.acc number 0']) {
+        const response = await putGraphText(gateway, '100', { baseHash: graphHash(current()), text });
+        assert.equal(response.success, false);
+        assert.match(response.error, /没有节点/);
+    }
+    assert.ok(!calls.some(({ method }) => method === 'setGraph' || method === 'createVar'));
+});
+
+test('reading layout and renaming a legacy rule do not synthesize missing positions or fields', async () => {
+    const nodes = [n('start', 'onLoad', { cfg: {} })];
+    const { gateway, current } = fakeGateway(nodes);
+    const layout = await checkGraphLayout(gateway, '100');
+    assert.deepEqual(layout.success && layout.data!.missingPositions, ['start']);
+    assert.deepEqual(layout.success && layout.data!.placed, []);
+    const result = await patchGraphV2(gateway, '100', { baseHash: graphHash(nodes), name: 'Renamed' });
+    assert.equal(result.success, true);
+    assert.deepEqual(current(), nodes);
+});
+
+test('concurrent patch and full text replacement with the same base cannot overwrite each other', async () => {
+    const nodes = [n('start', 'onLoad', { cfg: { name: 'onLoad', version: 1, pos: { x: 10, y: 10 } } })];
+    const { gateway, calls, current } = fakeGateway(nodes);
+    const baseHash = graphHash(nodes);
+    const [first, second] = await Promise.all([
+        patchGraphV2(gateway, '100', { baseHash, add: 'wait delay 1s' }),
+        putGraphText(gateway, '100', { baseHash, text: 'start onLoad\nother delay 2s' }),
+    ]);
+    assert.equal(first.success, true, JSON.stringify(first));
+    assert.match(second.success ? '' : second.error, /hash 不一致/);
+    assert.equal(calls.filter((call) => call.method === 'setGraph').length, 1);
+    const text = 'wait delay 1s\nstart onLoad';
+    const reordered = await putGraphText(gateway, '100', { baseHash: graphHash(current()), text });
+    assert.equal(reordered.success, true, JSON.stringify(reordered));
+    assert.deepEqual(current().map((node) => node.id), ['wait', 'start']);
 });

@@ -15,6 +15,8 @@
 | 跨规则查询的返回结果 | `mijia_query_rules` 的 `lines` |
 | 写入后的改动明细 | `mijia_patch_graph` 返回的 `diff` |
 
+The file client sends `# base:` as `baseHash` and, when present, `# layout:` as `baseLayoutHash`. Keep both headers unchanged while editing. Older files without the layout header can still update logic. Moving existing cards or requesting a full layout requires the saved layout revision. Keep the original ID and inspect the hub before resubmitting an uncertain write.
+
 ## 节点写法
 
 ```text
@@ -113,7 +115,7 @@ wait delay 1.5s -> speak, restDelay
 odd set lamp1 2/1 = false +{"cfg":{"version":0}}
 ```
 
-完全无法简写的节点写成 `节点ID raw {完整JSON}`。写入时这两种都会原样保留。
+When shorthand cannot reproduce a card exactly, export `nodeId raw {JSON}`. Treat JSON extension fields, rich-text attributes, nulls and empty ports as significant. With shorthand the final `+{...}` applies shallow differences; `null` there removes a key. Use raw JSON to preserve literal nulls. The saved layout stays on the hub and is carried forward by ID. Keep header-like lines inside `<<<` / `>>>` notes as note text.
 
 ## 预览（dryRun）
 
@@ -127,7 +129,7 @@ var $R.at number 0 "清空时间"
 @tts hi 客厅音箱 volume=50 text=$R.sayText restore=40s -> after
 ```
 
-- `var`：写入前若变量不存在就创建，已存在且类型一致时跳过。写入失败会删除本次新建的变量。用 `mijia_create_graph` 的 `text` 新建规则时，`var` 只能声明本规则变量 `$R.名`；全局或其他作用域的变量要先用 `mijia_create_variable` 建好。
+- `var` reuses matching declarations. For `mijia_create_graph`, declare only local `$R.name` variables and create other scopes separately. If a response is lost, preserve the original IDs and inspect the reported outcome. Only acknowledged, unreferenced, unchanged resources can be removed after a definite rejection. Do not repeat a write when its outcome is unknown.
 - `@pulse 前缀 $变量 hold=时长`：变量先置 0，隔 10 毫秒再置 1（同一条执行链里连写 0、1 时 varChange 看不到变化，已实测），保持一段时间后回 0。展开为 `arr`、`arrGap`、`arrOn`、`arrHold`、`arrOff` 五个节点。
 - `@tts 前缀 音箱 volume=数值或$变量 text="文本"或$变量 [restore=40s]`：记住原音量、设置音量、等待 1.5 秒、播报，同时开始恢复计时，到时恢复原音量。展开为六个节点，并声明 `$R.前缀Vol`。音量属性和播放文本动作按设备能力自动查找。
 
@@ -135,7 +137,7 @@ var $R.at number 0 "清空时间"
 
 ## 规则文件同步（仅限仓库克隆 + HTTP 模式）
 
-本节只适用于克隆了 oh-my-sage 仓库、且 MCP 服务以 HTTP 模式运行的情况：`scripts/rules.mjs` 不在 npm 包和 Skill 里，stdio 模式也没有可供脚本调用的 HTTP 地址。
+本节只适用于克隆了 mijia-geek-mcp（原 oh-my-sage）仓库、且 MCP 服务以 HTTP 模式运行的情况：`scripts/rules.mjs` 不在 npm 包和 Skill 里，stdio 模式也没有可供脚本调用的 HTTP 地址。
 
 MCP 服务可能运行在其他机器上，读不到本机文件，所以同步脚本在本机运行，通过 HTTP 调用 MCP：
 

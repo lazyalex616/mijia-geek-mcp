@@ -5,8 +5,8 @@
   "scripts": {
     "build": "npm run build:mcp",
     "build:mcp": "node -e \"require('fs').rmSync('dist/mcp',{recursive:true,force:true})\" && tsc -p tsconfig.mcp.json && node -e \"if(process.platform!=='win32')require('fs').chmodSync('dist/mcp/mcp/cli.js',0o755)\"",
-    "lint": "eslint --ext .ts src tests",
-    "test:unit": "tsx --test \"tests/**/*.test.ts\"",
+    "lint": "eslint --ext .ts,.mts,.mjs src tests scripts deploy",
+    "test:unit": "tsx --test \"tests/**/*.test.ts\" \"tests/**/*.test.mjs\"",
     "build:npm": "npm run build:mcp && node scripts/build-npm-package.mjs"
   },
   "bin": {
@@ -28,6 +28,7 @@
     "@typescript-eslint/parser": "^8.58.2",
     "eslint": "^8.57.0",
     "tsx": "^4.21.0",
-    "typescript": "^5.6.0"
+    "typescript": "^5.6.0",
+    "zod-to-json-schema": "3.25.2"
   }
 }

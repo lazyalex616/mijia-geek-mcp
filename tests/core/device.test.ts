@@ -129,3 +129,22 @@ test('normalizeMiotSpec 规范化单位、枚举、范围与动作输入', () =>
     assert.deepEqual(action?.in?.[0]?.range, { min: 1, max: 100, step: 1 });
     assert.throws(() => normalizeMiotSpec({ services: [] }), /does not contain services/);
 });
+
+test('a malformed property is omitted with its dependent action, without dropping the rest of the device', () => {
+    for (const bad of [{ 'value-range': [1, 100] }, { 'value-range': [100, 1, 1] }, { 'value-list': [{ value: 1 }] }]) {
+        const property = { iid: 1, description: 'Level', format: 'uint8', access: ['read', 'write', 'notify'], ...bad };
+        const normalized = normalizeMiotSpec({ services: [{
+            iid: 2, description: 'Lamp',
+            properties: [property, { iid: 2, description: 'On', format: 'bool', access: ['read', 'write', 'notify'] }],
+            events: [{ iid: 1, description: 'Changed', arguments: [1] }],
+            actions: [{ iid: 1, description: 'Set Level', in: [1] }, { iid: 2, description: 'Toggle', in: [2] }],
+        }] });
+        assert.deepEqual(normalized.properties?.map((item) => item.piid), [2]);
+        for (const list of [normalized.triggers, normalized.actions, normalized.readable]) {
+            assert.ok(!list?.some((item) => item.piid === 1), JSON.stringify(list));
+        }
+        // 受约束的输入无法校验，动作不能退化成接受任意数值
+        assert.deepEqual(normalized.actions?.filter((item) => item.type === 'action').map((item) => item.aiid), [2]);
+        assert.equal(normalized.events?.[0].arguments[0].dtype, 'unknown');
+    }
+});

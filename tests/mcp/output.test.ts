@@ -68,6 +68,7 @@ test('capText 优先在最后一个换行处切断', () => {
 });
 
 test('capText 支持更小的自定义上限，但不超过全局上限', () => {
+    for (const max of [0, 1, 10]) assert.ok(bytes(capText('abcdef'.repeat(20), 'hint', max)) <= max);
     const text = 'c'.repeat(5000);
     assert.ok(bytes(capText(text, 'h', 2000)) <= 2000);
     assert.ok(bytes(capText('d'.repeat(MAX_RESULT_BYTES * 2), 'h', MAX_RESULT_BYTES * 2)) <= MAX_RESULT_BYTES);

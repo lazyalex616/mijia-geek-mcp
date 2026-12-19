@@ -31,6 +31,7 @@
 
 import type { GraphNode } from '../types/graph';
 import type { MiotPropertyCapability } from '../types/device';
+import { canonicalize, withoutPos } from './graphHash';
 import { markdownToNoteContents, noteToMarkdown } from './ruleNote';
 
 // ==================== 上下文 ====================
@@ -121,20 +122,8 @@ function primaryInput(type: string): string | undefined {
 
 // ==================== 通用工具 ====================
 
-function canonicalize(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(canonicalize);
-    if (!value || typeof value !== 'object') return value;
-    const record = value as Record<string, unknown>;
-    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, canonicalize(record[key])]));
-}
-
 function same(a: unknown, b: unknown): boolean {
     return JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
-}
-
-function withoutPos(node: GraphNode): GraphNode {
-    const { pos: _pos, ...cfg } = (node.cfg || {}) as Record<string, unknown>;
-    return { ...node, cfg };
 }
 
 /** 规则节点语义比较（忽略坐标与键顺序） */
@@ -271,7 +260,7 @@ function resolveDevice(token: string, ctx: RuleTextContext, line: number): strin
     const raw = token.startsWith('"') ? parseLiteral(token, line) : token;
     if (typeof raw !== 'string') return fail(line, `设备应为 did 或名称，当前 ${token}`);
     if (ctx.devices.has(raw)) return raw;
-    const byName = [...ctx.devices.entries()].filter(([, device]) => device.name.trim() === raw.trim());
+    const byName = [...ctx.devices.entries()].filter(([, device]) => device.name?.trim() === raw.trim());
     if (byName.length === 1) return byName[0][0];
     if (byName.length > 1) return fail(line, `设备名称「${raw}」不唯一：${byName.map(([did]) => did).join(', ')}`);
     // 设备表中不存在：保留原值，由能力校验报错（已删除设备的旧规则仍需能读写）
@@ -296,6 +285,7 @@ function parseDuration(text: string, line: number): { ms: number; value?: number
     if (!match) return fail(line, `时长应写成 5s、2min、1h 或 500ms，当前 ${text}`);
     const value = Number(match[1]);
     const ms = Math.round(value * TIMER_UNITS[match[2]]);
+    if (!Number.isSafeInteger(ms)) fail(line, '时长超出可表示范围');
     if (match[2] === 'ms') return { ms };
     return { ms, value, unit: match[2] === 'h' ? 'hour' : match[2] };
 }
@@ -343,11 +333,8 @@ function takeDays(rest: string[], line: number): { filter: Record<string, unknow
     if (index === -1) return { filter: {}, rest };
     const value = rest[index].slice(5);
     if (value === 'workday' || value === 'holiday') return { filter: { inHoliday: value === 'holiday' }, rest: rest.filter((_, i) => i !== index) };
-    const day = value.split(',').filter(Boolean).map((item) => {
-        const value = Number(item);
-        if (!Number.isInteger(value) || value < 0 || value > 6) fail(line, `days 只能是 0-6 的数字，当前 ${rest[index]}`);
-        return value;
-    });
+    if (!/^[0-6](,[0-6])*$/.test(value)) fail(line, `days 只能是 0-6 的数字，当前 ${rest[index]}`);
+    const day = value.split(',').map(Number);
     return { filter: { day }, rest: rest.filter((_, i) => i !== index) };
 }
 
@@ -533,7 +520,8 @@ function decodeHead(id: string, alias: string, args: string[], ctx: RuleTextCont
             const { siid, piid } = parseSiidPiid(args[1] ?? '', line);
             const ref = parseVar(args[2] ?? fail(line, '缺少目标变量'), ctx, line);
             expectEnd(args.slice(3), line);
-            const dtype = deviceProperty(ctx, did, siid, piid)?.dtype === 'string' ? 'string' : 'number';
+            const format = deviceProperty(ctx, did, siid, piid)?.dtype;
+            const dtype = format === 'bool' ? 'boolean' : format === 'string' ? 'string' : 'number';
             return node('deviceGetSetVar', { did, siid, piid, id: ref.id, scope: ref.scope, dtype }, deviceUrn(ctx, did));
         }
         case 'vget':
@@ -543,6 +531,12 @@ function decodeHead(id: string, alias: string, args: string[], ctx: RuleTextCont
             const preload = takeFlag(parsed.rest, 'preload');
             if (alias === 'vget' && preload.on) fail(line, 'vget 没有 preload');
             expectEnd(preload.rest, line);
+            if (typeof parsed.v1 === 'string') {
+                if (parsed.operator !== '=') fail(line, '字符串变量只支持 =');
+            } else if (!Number.isFinite(parsed.v1) || !['=', '!=', '<', '<=', '>', '>=', 'between'].includes(parsed.operator)) {
+                fail(line, '变量比较需要有效的运算符和数值');
+            }
+            if (parsed.operator === 'between' && !Number.isFinite(parsed.v2)) fail(line, 'between 需要两个数值');
             const props: Record<string, unknown> = { id: ref.id, scope: ref.scope, operator: parsed.operator, v1: parsed.v1, varType: typeof parsed.v1 === 'string' ? 'string' : 'number' };
             if (parsed.v2 !== undefined) props.v2 = parsed.v2;
             if (alias === 'vchange') props.preload = preload.on;
@@ -589,13 +583,18 @@ function decodeHead(id: string, alias: string, args: string[], ctx: RuleTextCont
             if (!Number.isFinite(offset)) fail(line, `${alias} 写法为 ${alias} ±分钟 @纬度,经度`);
             const location = /^@(-?[\d.]+),(-?[\d.]+)$/.exec(args[1] ?? '');
             if (!location) fail(line, '缺少位置 @纬度,经度');
+            const latitude = Number(location[1]);
+            const longitude = Number(location[2]);
+            if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 || !Number.isFinite(longitude) || Math.abs(longitude) > 180) {
+                fail(line, '纬度或经度无效');
+            }
             const days = takeDays(args.slice(2), line);
             expectEnd(days.rest, line);
             return node('alarmClock', {
                 type: 'sunset',
                 isSunset: alias === 'sunset',
-                latitude: Number(location![1]),
-                longitude: Number(location![2]),
+                latitude,
+                longitude,
                 offset,
                 filter: days.filter,
             }, { happenType: offset < 0 ? 'before' : offset > 0 ? 'after' : 'now', tempOffset: Math.abs(offset) });
@@ -709,6 +708,7 @@ function parseOutputs(text: string, type: string, line: number): Record<string, 
             body = named[2];
         }
         if (!port) fail(line, `${type} 没有第 ${index + 1} 个输出端口，请写成 端口名: 目标`);
+        if (Object.hasOwn(outputs, port)) fail(line, `输出端口 ${port} 重复声明`);
         outputs[port] = body ? body.split(',').map((item) => item.trim()).filter(Boolean) : [];
     });
     return outputs;
@@ -766,6 +766,7 @@ function parseNodeLine(text: string, ctx: RuleTextContext, line: number): Parsed
         if (!full || typeof full !== 'object' || typeof full.type !== 'string') fail(line, 'raw JSON 必须包含 type');
         return {
             node: {
+                ...full,
                 id,
                 type: full.type as string,
                 cfg: (full.cfg as Record<string, unknown>) || {},
@@ -790,24 +791,28 @@ function parseNodeLine(text: string, ctx: RuleTextContext, line: number): Parsed
 }
 
 /** 填充连线、补全多输入端口、应用差异 */
-function finalize(parsed: ParsedLine[]): GraphNode[] {
+function resolveTargets(item: ParsedLine, types: Map<string, string>): GraphNode {
+    if (item.raw || !item.targets) return item.node;
+    const outputs = { ...item.node.outputs };
+    for (const [port, targets] of Object.entries(item.targets)) {
+        outputs[port] = targets.map((target) => {
+            if (target.includes('.')) return target;
+            const type = types.get(target);
+            if (!type) fail(item.line, `连线目标 ${target} 不存在`);
+            const input = primaryInput(type);
+            if (!input) fail(item.line, `连到 ${target}（${type}）需要写明端口，如 ${target}.input0`);
+            return `${target}.${input}`;
+        });
+    }
+    return { ...item.node, outputs };
+}
+
+function finalize(parsed: ParsedLine[], existing: GraphNode[]): GraphNode[] {
     const types = new Map(parsed.map((item) => [item.node.id, item.node.type]));
-    const withTargets = parsed.map((item) => {
-        if (item.raw || !item.targets) return item.node;
-        const outputs = { ...item.node.outputs };
-        for (const [port, targets] of Object.entries(item.targets)) {
-            outputs[port] = targets.map((target) => {
-                if (target.includes('.')) return target;
-                const type = types.get(target);
-                const port = type ? primaryInput(type) : undefined;
-                if (!type) fail(item.line, `连线目标 ${target} 不存在`);
-                if (!port) fail(item.line, `连到 ${target}（${type}）需要写明端口，如 ${target}.input0`);
-                return `${target}.${port}`;
-            });
-        }
-        return { ...item.node, outputs };
-    });
-    const refs = referencedInputs(withTargets);
+    const unchanged = existing.filter((node) => !types.has(node.id));
+    for (const node of unchanged) types.set(node.id, node.type);
+    const withTargets = parsed.map((item) => resolveTargets(item, types));
+    const refs = referencedInputs([...unchanged, ...withTargets]);
     return withTargets.map((node, index) => {
         const item = parsed[index];
         if (item.raw) return node;
@@ -847,14 +852,20 @@ function encodeNote(node: GraphNode): string[] | null {
 
 /** 把规则节点编码为紧凑文本；任何节点无法无损简写时退回 raw JSON 行 */
 export function nodesToText(nodes: GraphNode[], ctx: RuleTextContext): string {
+    return encodeBlocks(nodes, ctx).join('\n');
+}
+
+// Keep the complete graph for resolving ports, but encode only requested nodes.
+function encodeBlocks(nodes: GraphNode[], ctx: RuleTextContext, wanted?: ReadonlySet<string>): string[] {
     const types = new Map(nodes.map((node) => [node.id, node.type]));
     const refs = referencedInputs(nodes);
     const out: string[] = [];
     for (const node of nodes) {
+        if (wanted && !wanted.has(node.id)) continue;
         if (node.type === 'nop') {
             const note = encodeNote(node);
             if (note) {
-                out.push(...note);
+                out.push(note.join('\n'));
                 continue;
             }
         }
@@ -879,25 +890,12 @@ export function nodesToText(nodes: GraphNode[], ctx: RuleTextContext): string {
         }
         out.push(line ?? rawLine(node));
     }
-    return out.join('\n');
+    return out;
 }
 
 function finalizeOne(item: ParsedLine, types: Map<string, string>, refs: Map<string, Set<string>>): GraphNode {
     if (item.raw) return item.node;
-    let node = item.node;
-    if (item.targets) {
-        const outputs = { ...node.outputs };
-        for (const [port, targets] of Object.entries(item.targets)) {
-            outputs[port] = targets.map((target) => {
-                if (target.includes('.')) return target;
-                const type = types.get(target);
-                const inputPort = type ? primaryInput(type) : undefined;
-                if (!inputPort) throw new Error('unresolved');
-                return `${target}.${inputPort}`;
-            });
-        }
-        node = { ...node, outputs };
-    }
+    let node = resolveTargets(item, types);
     if (MULTI_INPUT_TYPES.has(node.type)) node = { ...node, inputs: multiInputs(node.id, refs) };
     return applyDiff(node, item.diff);
 }
@@ -1025,6 +1023,7 @@ export function collectDeviceTokens(text: string): string[] {
             if (trimmed === '>>>') inNote = false;
             continue;
         }
+        if (!trimmed || trimmed.startsWith('#')) continue;
         if (trimmed.startsWith('<<<')) {
             inNote = true;
             continue;
@@ -1046,7 +1045,7 @@ export function collectDeviceTokens(text: string): string[] {
 }
 
 /** 把紧凑文本解析为规则节点与需要创建的变量 */
-export function textToNodes(text: string, ctx: RuleTextContext): ParsedRuleText {
+export function textToNodes(text: string, ctx: RuleTextContext, existing: GraphNode[] = []): ParsedRuleText {
     const lines = text.replace(/\r\n?/g, '\n').split('\n');
     const parsed: ParsedLine[] = [];
     const variables: RuleTextVariable[] = [];
@@ -1059,6 +1058,7 @@ export function textToNodes(text: string, ctx: RuleTextContext): ParsedRuleText 
             const header = tokenize(trimmed.slice(3).trim()).map((token) => token.text);
             const id = header[0] ?? fail(line, '备注块写法为 <<< 备注节点ID');
             if (!/^[A-Za-z0-9]+$/.test(id)) fail(line, `节点 ID 只能包含字母和数字：${id}`);
+            if (header.length > 2 || (header.length === 2 && !header[1].startsWith('+{'))) fail(line, `备注块 ${id} 标题有多余的内容`);
             const diff = header[1]?.startsWith('+{') ? parseLiteral(header[1].slice(1), line) as NodeDiff : undefined;
             const body: string[] = [];
             index++;
@@ -1073,7 +1073,7 @@ export function textToNodes(text: string, ctx: RuleTextContext): ParsedRuleText 
             parsed.push({ node: baseline, raw: false, diff, line });
             continue;
         }
-        if (trimmed.startsWith('var ')) {
+        if (/^var\s+\$/.test(trimmed)) {
             variables.push(parseVariableLine(trimmed, ctx, line));
             continue;
         }
@@ -1097,7 +1097,7 @@ export function textToNodes(text: string, ctx: RuleTextContext): ParsedRuleText 
         if (seenVars.has(key)) throw new Error(`变量 ${key} 重复声明`);
         seenVars.add(key);
     }
-    return { nodes: checkGatewayLimits(finalize(parsed), parsed), variables };
+    return { nodes: checkGatewayLimits(finalize(parsed, existing), parsed), variables };
 }
 
 /** 网关会拒绝的取值提前在解析时报错（含 raw 行与 +{差异}） */
@@ -1116,25 +1116,8 @@ function checkGatewayLimits(nodes: GraphNode[], parsed: ParsedLine[]): GraphNode
 }
 
 /** 节点的单行文本（用于返回改动明细） */
-export function nodeLines(nodes: GraphNode[], ids: string[], ctx: RuleTextContext): string {
-    const wanted = new Set(ids);
-    const text = nodesToText(nodes, ctx).split('\n');
-    const out: string[] = [];
-    let inNote = false;
-    let keepNote = false;
-    for (const line of text) {
-        if (inNote) {
-            if (keepNote) out.push(line);
-            if (line === '>>>') inNote = false;
-            continue;
-        }
-        if (line.startsWith('<<< ')) {
-            inNote = true;
-            keepNote = wanted.has(line.slice(4).split(' ')[0]);
-            if (keepNote) out.push(line);
-            continue;
-        }
-        if (wanted.has(line.split(' ')[0])) out.push(line);
-    }
-    return out.join('\n');
+export function nodeLines(nodes: GraphNode[], ids: string[], ctx: RuleTextContext, contains?: string): string {
+    if (!ids.length) return '';
+    const blocks = encodeBlocks(nodes, ctx, new Set(ids));
+    return (contains ? blocks.filter((block) => block.includes(contains)) : blocks).join('\n');
 }

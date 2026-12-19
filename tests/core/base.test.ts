@@ -243,6 +243,17 @@ test('节点 ID 含下划线只给 warn，其他非法字符报错', () => {
     assert.equal(errors.find((error) => error.nodeId === 'a-b')?.level, 'error');
 });
 
+test('malformed targets and mixed invalid identifiers are reported as validation errors', () => {
+    const errors = validateGraph(graph([
+        node('a_b-c', 'timeRange', {}, { output: [null, 5, 'c.', 'c.port.more'] as unknown as string[] }),
+        node('get', 'varGet', { input: null }, { output: [], output2: [false] as unknown as string[] }),
+        node('c', 'delay', 42 as unknown as Record<string, unknown>, { output: [] }),
+    ]));
+    assert.equal(errors.filter((e) => e.type === 'invalid_format').length, 5);
+    assert.equal(errors.find((e) => e.type === 'invalid_id')?.level, 'error');
+    assert.ok(errors.some((e) => e.type === 'missing_inputs'));
+});
+
 test('annotation text supports legacy strings and ignores non-text inserts', () => {
     const note = noteNode('note', '');
     note.cfg.contents = 'Legacy note';

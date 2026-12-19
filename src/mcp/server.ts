@@ -20,7 +20,7 @@ import {
   registerVariableTools,
 } from "./tools/index.js";
 
-export const SERVER_NAME = "oh-my-sage";
+export const SERVER_NAME = "mijia-geek";
 export const SERVER_VERSION = readPackageVersion();
 
 /**
@@ -28,12 +28,15 @@ export const SERVER_VERSION = readPackageVersion();
  *
  * 编译产物位于 dist/mcp/mcp/，仓库与 npm 包里 package.json 都在其上三级；
  * 用 tsx 直接运行源码时位于 src/mcp/，在上两级。
+ * 仓库根包为 oh-my-sage，npm 包为 oh-my-sage-mcp，Docker 运行时包由 deploy/mcp-runtime-package.mjs 生成。
  */
 function readPackageVersion(): string {
   for (const relative of ["../../..", "../.."]) {
     try {
       const pkg = JSON.parse(readFileSync(join(__dirname, relative, "package.json"), "utf8")) as { name?: string; version?: string };
-      if (pkg.name?.startsWith("oh-my-sage") && pkg.version) return pkg.version;
+      if (pkg.name && pkg.version && ["oh-my-sage", "oh-my-sage-mcp", "oh-my-sage-mcp-runtime"].includes(pkg.name)) {
+        return pkg.version;
+      }
     } catch {
       // 该位置没有 package.json，继续尝试下一个
     }
@@ -59,14 +62,17 @@ export function createServer(
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
-      instructions: "米家设备、自动化规则和变量：查找 mijia_* 工具。先用 mijia_status 检查连接，已连接时直接复用。优先读取结构化结果，校验是否通过看 valid。",
+      instructions: "米家设备、自动化规则和变量：查找 mijia_* 工具。先用 mijia_status 检查连接，已连接时直接复用。修改、启停、删除已有规则前先读 mijia_get_graph，传回 hash 作为 baseHash，挪卡片或重排还需 baseLayoutHash。状态未知时先核对，勿重复提交。优先读取结构化结果，校验是否通过看 valid。",
     }
   );
+
+  const draftStore = drafts ?? new GraphDraftStore();
+  if (!drafts) server.server.onclose = () => draftStore.close();
 
   // 注册所有工具
   registerAuthTools(server, manager, config);
   registerDeviceTools(server, manager);
-  registerGraphTools(server, manager, drafts);
+  registerGraphTools(server, manager, draftStore);
   registerVariableTools(server, manager);
   registerMiscTools(server, manager);
 

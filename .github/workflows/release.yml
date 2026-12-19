@@ -1,81 +1,78 @@
-name: Release
+name: Native release rehearsal
 
-# 推送 v* 标签时发布 oh-my-sage-mcp 到 npm，并创建 GitHub Release。
-# 标签必须与 package.json 的 version 一致，例如 version 0.1.0 对应标签 v0.1.0。
-# 手动运行（workflow_dispatch）只做检查、打包和冒烟测试，不发布、不建 Release。
-#
-# 发布使用 npm 可信发布（OIDC），不需要在仓库里保存 npm 令牌。
-# 包的 npm 设置里已登记本仓库的这个工作流（Settings → Trusted Publisher：
-# allocnode/oh-my-sage，release.yml），并会自动附带来源证明（provenance）。
-
+# Manual, fork-only acceptance. No tag triggers, registry writes or release creation.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Include the separate macOS x64 and arm64 checks
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  verify:
+    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
         with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-          # 发布产物只能来自标签里的代码，不复用缓存
-          cache: ""
-
-      - run: npm ci --ignore-scripts
-      - run: npm run lint
-      - run: npx tsc --noEmit -p tsconfig.mcp.json
-      - run: npm run test:unit
-      - run: npm run build:npm
-
-      - name: Check the tag matches package.json
-        id: meta
-        run: |
-          version=$(node -p "require('./package.json').version")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::标签 $GITHUB_REF_NAME 与 package.json 版本 $version 不一致"
-            exit 1
-          fi
-          if npm view "oh-my-sage-mcp@$version" version >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::oh-my-sage-mcp@$version 已在 npm 上，跳过发布"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Pack
-        run: |
-          mkdir -p "$RUNNER_TEMP/tarball"
-          cd dist/npm
-          npm pack --pack-destination "$RUNNER_TEMP/tarball"
-
-      # 与 CI 共用同一套冒烟步骤；发布的仍是本任务里构建并冒烟过的 dist/npm
-      - name: Smoke test the packed package
-        uses: ./.github/actions/package-smoke
+          persist-credentials: false
+      - uses: ./.github/actions/native-check
         with:
-          tarball-dir: ${{ runner.temp }}/tarball
-          version: ${{ steps.meta.outputs.version }}
+          target: ${{ matrix.target }}
 
-      - name: Publish to npm
-        # 只在推送标签时发布；手动运行（workflow_dispatch）只做检查和打包冒烟测试
-        if: github.ref_type == 'tag' && steps.meta.outputs.published == 'false'
-        # 路径必须带 ./，否则 npm 会把 dist/npm 解析成 GitHub 仓库 github:dist/npm
-        run: npm publish ./dist/npm --access public --provenance
-
-      - name: Create the GitHub release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v3
+  macos:
+    if: inputs.macos && github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
         with:
-          generate_release_notes: true
-          body: |
-            ```bash
-            npx -y oh-my-sage-mcp@${{ steps.meta.outputs.version }} --version
-            ```
+          persist-credentials: false
+      - uses: ./.github/actions/native-check
+        with:
+          target: ${{ matrix.target }}
+
+  container:
+    if: github.repository == 'lazyalex616/mijia-geek-mcp' && github.ref == 'refs/heads/refactor/remove-web'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rehearse native container replacement with isolated state
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -I tests/container/rehearsal.py

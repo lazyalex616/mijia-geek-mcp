@@ -6,27 +6,27 @@
  */
 
 import { GatewayClient } from '../gateway/client';
-import type { Graph, GraphNode, ValidationError } from '../types/graph';
+import type { Graph, GraphBase, GraphNode, ValidationError } from '../types/graph';
 import type { DeviceListResponse } from '../types/device';
 import type { ToolResponse, Variable } from '../types';
 import { validateGraph } from './base';
 import { validateGraphCapabilitiesWithGateway } from './capabilityValidation';
 import { fetchMiotSpec } from './device';
-import { getGraph, writeGraphNodes } from './graph';
+import { checkSnapshot, getGraph, graphDependencies, normalizeNewNodes, serializeGraphWrite, writeGraphNodes } from './graph';
+import { readScopes, readVariableMap, VariableBatch } from './variableWrite';
+import { graphKey, requireSettled, variableKey, writeFailure } from './writeSafety';
 import { applyGraphPatch, type GraphPatch } from './graphEdit';
-import { graphHash, layoutHash, positionChangedIds, positionKey } from './graphHash';
-import { arrangeNodes, type LayoutOptions, type LayoutReport } from './layout';
+import { graphHash, layoutHash, positionChangedIds, positionKey, staleError } from './graphHash';
+import { arrangeNodes, layoutReport, type LayoutOptions, type LayoutReport } from './layout';
 import { applyNoteOperations, markdownToNoteContents, noteHeight, noteToMarkdown, type NoteOperation } from './ruleNote';
 import { collectDeviceTokens, describeDayFilter, nodeLines, nodesToText, sameNode, textToNodes, tokenize, type RuleTextContext, type RuleTextVariable } from './ruleText';
-import { getDeviceList, getDeviceListFor, invalidateGraph, scanGraphs } from './gatewayCache';
+import { getDeviceList, getDeviceListFor, scanGraphs } from './gatewayCache';
 
 /** 同时读取规则与设备表（设备表走短时缓存） */
 async function loadGraphAndDevices(gateway: GatewayClient, id: string): Promise<{ graph?: Graph; devList?: DeviceListResponse['devList']; error?: string }> {
     const [current, devList] = await Promise.all([getGraph(gateway, id), getDeviceList(gateway).catch(() => undefined)]);
     if (!current.success) return { error: current.error };
-    const graph = current.data!;
-    graph.nodes = graph.nodes || [];
-    return { graph, devList };
+    return { graph: current.data!, devList };
 }
 
 /** 文本里引用了缓存设备表中没有的设备时强制刷新一次（有效期内只刷新一次） */
@@ -45,9 +45,9 @@ export async function buildTextContext(gateway: GatewayClient, graphId: string, 
     const devList = devListIn ?? await getDeviceListFor(gateway, [...new Set([...tokens, ...nodeDids])]);
     const devices = new Map(Object.entries(devList).map(([did, device]) => [did, { name: device.name, urn: device.urn }]));
     const dids = new Set(nodeDids);
-    for (const token of tokens) {
-        if (devices.has(token)) dids.add(token);
-        for (const [did, device] of devices) if (device.name.trim() === token.trim()) dids.add(did);
+    const requested = new Set(tokens.map((token) => token.trim()));
+    for (const [did, device] of devices) {
+        if (requested.has(did) || requested.has(device.name?.trim())) dids.add(did);
     }
     const urns = [...new Set([...dids].map((did) => devices.get(did)?.urn).filter((urn): urn is string => Boolean(urn)))];
     const specs = new Map<string, { properties: NonNullable<Awaited<ReturnType<typeof fetchMiotSpec>>['properties']>; actions: Array<{ siid: number; aiid?: number; desc: string; type: string }> }>();
@@ -241,17 +241,12 @@ export async function checkGraphLayout(gateway: GatewayClient, id: string, input
         const current = await getGraph(gateway, id);
         if (!current.success) return { success: false, error: current.error };
         const saved = current.data!.nodes || [];
-        const positions = input.positions;
-        let nodes = saved;
-        if (positions) {
-            const missing = Object.keys(positions).filter((nodeId) => !saved.some((node) => node.id === nodeId));
-            if (missing.length > 0) return { success: false, error: `positions 中的节点 ${missing.join(', ')} 不存在` };
-            nodes = saved.map((node) => positions[node.id]
-                ? { ...node, cfg: { ...node.cfg, pos: { ...((node.cfg as Record<string, unknown>).pos as object || {}), ...positions[node.id] } } }
-                : node);
-        }
+        const positioned = applyPositions(saved, input.positions);
+        if (positioned.error) return { success: false, error: positioned.error };
         const limit = input.limit ?? 30;
-        const arranged = arrangeNodes(nodes, input.layout);
+        const arranged = input.layout || input.positions
+            ? arrangeNodes(positioned.nodes, input.layout)
+            : { nodes: saved, placedIds: [], report: layoutReport(saved) };
         const report = arranged.report;
         // layoutHash 必须对应网关上已保存的坐标，才能当作 baseLayoutHash 使用；预览结果另给 previewLayoutHash
         const savedLayoutHash = layoutHash(saved);
@@ -316,21 +311,16 @@ function carryPositions(before: GraphNode[], after: GraphNode[]): GraphNode[] {
 /**
  * 只读检查要创建的变量：读取各作用域变量表，已存在且类型一致时跳过，类型不一致时报错。
  * 读不到变量表的作用域不能当作空表：否则会对已有变量 createVar 失败，回滚时再把原有变量删掉。
- * 只有本规则作用域（ownScope）允许读取失败，它在创建第一个变量前可能还不存在。
+ * An unavailable local table is empty only if the scope list confirms absence.
  */
 async function planVariables(gateway: GatewayClient, variables: RuleTextVariable[], ownScope: string): Promise<{ toCreate: RuleTextVariable[]; error?: string }> {
     // 各作用域的变量表同时读取
     const scopes = [...new Set(variables.map((variable) => variable.scope))];
     const lists = await Promise.all(scopes.map(async (scope) => {
         try {
-            const response = await gateway.callApi<Variable[] | Record<string, Variable>>('getVarList', { scope }, 10000);
-            const entries = Array.isArray(response)
-                ? response.flatMap((item) => typeof item.id === 'string' ? [[item.id, item] as const] : [])
-                : Object.entries(response || {});
-            return { scope, vars: new Map<string, Variable>(entries) };
+            return { scope, vars: await readVariableMap(gateway, scope) };
         } catch (error) {
-            // 本规则作用域还不存在：创建第一个变量时网关会自动建立
-            if (scope === ownScope) return { scope, vars: new Map<string, Variable>() };
+            if (scope === ownScope && !(await readScopes(gateway)).has(scope)) return { scope, vars: new Map<string, Variable>() };
             return { scope, error: `读取变量作用域 ${scope} 失败，未创建任何变量: ${error instanceof Error ? error.message : error}` };
         }
     }));
@@ -339,6 +329,9 @@ async function planVariables(gateway: GatewayClient, variables: RuleTextVariable
     const byScope = new Map(lists.map((item) => [item.scope, item.vars!]));
     const toCreate: RuleTextVariable[] = [];
     for (const variable of variables) {
+        if (!/^[a-zA-Z0-9]+$/.test(variable.id) || !variable.scope || typeof variable.value !== variable.type) {
+            return { toCreate: [], error: `变量 ${variable.scope}/${variable.id} 的 ID、作用域或初值无效` };
+        }
         const existing = byScope.get(variable.scope)!.get(variable.id);
         if (existing) {
             if (existing.type !== variable.type) return { toCreate: [], error: `变量 ${variable.scope}/${variable.id} 已存在且类型为 ${existing.type}，与声明的 ${variable.type} 不一致` };
@@ -347,28 +340,6 @@ async function planVariables(gateway: GatewayClient, variables: RuleTextVariable
         toCreate.push(variable);
     }
     return { toCreate };
-}
-
-/** 创建尚不存在的变量（先经 planVariables 检查） */
-async function ensureVariables(gateway: GatewayClient, variables: RuleTextVariable[], ownScope: string): Promise<{ created: RuleTextVariable[]; error?: string }> {
-    const created: RuleTextVariable[] = [];
-    const plan = await planVariables(gateway, variables, ownScope);
-    if (plan.error) return { created, error: plan.error };
-    const toCreate = plan.toCreate;
-    // 变量之间互不依赖，同时创建。成功的和超时的记入待回滚（超时时网关可能已经创建成功）；
-    // 明确失败的不回滚，例如变量其实已存在时不能把它删掉
-    const results = await Promise.allSettled(toCreate.map((variable) => gateway.callApi('createVar', { scope: variable.scope, id: variable.id, type: variable.type, value: variable.value, userData: { name: variable.name?.trim() || variable.id } }, 10000)));
-    let error: string | undefined;
-    results.forEach((result, index) => {
-        if (result.status === 'fulfilled' || /timeout/i.test(String(result.reason))) created.push(toCreate[index]);
-        if (result.status === 'rejected' && !error) error = `创建变量 ${toCreate[index].scope}/${toCreate[index].id} 失败: ${result.reason}`;
-    });
-    return error ? { created, error } : { created };
-}
-
-async function rollbackVariables(gateway: GatewayClient, created: RuleTextVariable[]): Promise<string[]> {
-    const results = await Promise.allSettled(created.map((variable) => gateway.callApi('deleteVar', { scope: variable.scope, id: variable.id }, 10000)));
-    return results.flatMap((result, index) => result.status === 'rejected' ? [`${created[index].scope}/${created[index].id}: ${result.reason}`] : []);
 }
 
 function structuralIssues(id: string, nodes: GraphNode[]): ValidationError[] {
@@ -390,8 +361,9 @@ function formatErrors(errors: ValidationError[]): string {
 function filterWarnings(before: GraphNode[], after: GraphNode[], changed: string[]): string[] {
     const old = new Map(before.map((node) => [node.id, node]));
     const warnings: string[] = [];
+    const current = new Map(after.map((node) => [node.id, node]));
     for (const id of changed) {
-        const node = after.find((item) => item.id === id);
+        const node = current.get(id);
         const previous = old.get(id);
         if (!node || !previous || node.type !== previous.type) continue;
         if (node.type !== 'alarmClock' && node.type !== 'timeRange') continue;
@@ -407,10 +379,11 @@ function filterWarnings(before: GraphNode[], after: GraphNode[], changed: string
  */
 function changeText(before: GraphNode[], after: GraphNode[], ids: string[], ctx: RuleTextContext): string {
     const old = new Map(before.map((node) => [node.id, node]));
+    const current = new Map(after.map((node) => [node.id, node]));
     const plain: string[] = [];
     const notes: string[] = [];
     for (const id of ids) {
-        const node = after.find((item) => item.id === id);
+        const node = current.get(id);
         const previous = old.get(id);
         if (node?.type === 'nop' && previous?.type === 'nop') {
             const oldMd = noteToMarkdown((previous.cfg as Record<string, unknown>).contents);
@@ -431,18 +404,26 @@ function changeText(before: GraphNode[], after: GraphNode[], ids: string[], ctx:
 
 /**
  * 统一的写入事务：保留坐标 → 布局（只摆放没有坐标的卡片，或按 layout.mode=full 重排）→ 校验 → 建变量 → 写入（含能力校验）。
- * 失败时删除本次新建的变量。逻辑变化和位置变化分开统计，只改位置也会写入。
+ * Clean up only acknowledged, unreferenced creations after a definitive failure.
  */
 async function commitNodes(
     gateway: GatewayClient,
     existing: Graph,
     nextNodes: GraphNode[],
     variables: RuleTextVariable[],
-    options: { dryRun?: boolean; returnText?: boolean; ctx: RuleTextContext; layout?: LayoutOptions; verifyLayout?: boolean; name?: string; enable?: boolean }
+    options: GraphBase & { dryRun?: boolean; returnText?: boolean; ctx: RuleTextContext; layout?: LayoutOptions; verifyLayout?: boolean; name?: string; enable?: boolean }
 ): Promise<ToolResponse<GraphChangeReport>> {
     const id = existing.id;
     const before = existing.nodes || [];
-    const arranged = arrangeNodes(carryPositions(before, nextNodes), options.layout);
+    const moving = positionChangedIds(before, nextNodes.filter((node) => node.cfg?.pos !== undefined)).length > 0;
+    const stale = staleError(before, options, moving || options.layout?.mode === 'full');
+    if (stale) return { success: false, error: stale };
+    if (before.length && !nextNodes.length) return { success: false, error: '规则中没有剩余节点，已拒绝清空现有规则' };
+    const laidOut = nextNodes === before && options.layout?.mode !== 'full'
+        ? { nodes: before, placedIds: [], report: layoutReport(before) }
+        : arrangeNodes(carryPositions(before, nextNodes), options.layout);
+    // 与 writeGraphNodes 相同的补全只作用于新卡片，预览与正式写入的 hash 一致
+    const arranged = { ...laidOut, nodes: normalizeNewNodes(before, laidOut.nodes) };
     const nodes = arranged.nodes;
     const { added, changed, removed } = diffIds(before, nodes);
     const moved = positionChangedIds(before, nodes);
@@ -454,9 +435,12 @@ async function commitNodes(
     const nameChanged = options.name !== undefined && options.name !== existing.cfg?.userData?.name;
     const enableChanged = options.enable !== undefined && options.enable !== existing.cfg?.enable;
     const meta = { ...(options.name !== undefined ? { name: options.name } : {}), ...(options.enable !== undefined ? { enable: options.enable } : {}) };
-    const base = { graphId: id, added, changed, removed, moved, placed: arranged.placedIds, noteChanged, diff, ...(warnings.length ? { warnings } : {}), ...meta };
+    const base = { graphId: id, added, changed, removed, moved, placed: arranged.placedIds, noteChanged, diff,
+        ...(warnings.length ? { warnings } : {}),
+        ...(options.returnText ? { name: existing.cfg.userData.name, enable: existing.cfg.enable } : {}), ...meta };
 
-    const logicChanged = added.length + changed.length + removed.length > 0;
+    const reordered = !added.length && !removed.length && nodes.some((node, i) => node.id !== before[i]?.id);
+    const logicChanged = reordered || added.length + changed.length + removed.length > 0;
     const nodesWritten = logicChanged || moved.length > 0;
     // 只改名称或启用状态时不重写节点，也不因规则里原有的结构问题拒绝
     const errors = issues.filter((item) => item.level === 'error');
@@ -473,38 +457,37 @@ async function commitNodes(
     if (!nodesWritten && variables.length === 0 && !nameChanged && !enableChanged) {
         return { success: true, data: { ...base, hash: graphHash(before), layoutHash: layoutHash(before), nodeCount: before.length, createdVariables: [], message: '无变化', ...(options.returnText ? { text: nodesToText(before, options.ctx) } : {}) }, message: '无变化' };
     }
+    const plan = await planVariables(gateway, variables, options.ctx.scope);
+    if (plan.error) return { success: false, error: plan.error };
+    if (nodesWritten) {
+        const capability = await validateGraphCapabilitiesWithGateway(gateway, { ...existing, id, nodes }, { declaredVariables: plan.toCreate });
+        if (!capability.valid) return { success: false, error: `规则能力校验失败: ${capability.errors.map((item) => item.message).join('；')}` };
+        warnings.push(...capability.warnings.map((item) => `[${item.nodeId}] ${item.message}`));
+        if (warnings.length) base.warnings = warnings;
+    }
     if (options.dryRun) {
-        // 预览与真实写入走同样的变量检查和设备能力/变量校验，只是不写网关；本次将创建的变量视为已存在
-        if (variables.length > 0) {
-            const plan = await planVariables(gateway, variables, options.ctx.scope);
-            if (plan.error) return { success: false, error: plan.error };
-        }
-        const previewWarnings = [...warnings];
-        if (nodesWritten) {
-            const capability = await validateGraphCapabilitiesWithGateway(gateway, { ...existing, id, nodes }, { declaredVariables: variables });
-            if (!capability.valid) return { success: false, error: `规则能力校验失败: ${capability.errors.map((item) => item.message).join('；')}` };
-            previewWarnings.push(...capability.warnings.map((item) => `[${item.nodeId}] ${item.message}`));
-        }
         const message = '预览，未写入（已做结构、设备能力与变量校验）';
-        return { success: true, data: { ...base, ...(previewWarnings.length ? { warnings: previewWarnings } : {}), hash: graphHash(nodes), layoutHash: layoutHash(nodes), nodeCount: nodes.length, createdVariables: [], layout, message }, message };
+        return { success: true, data: { ...base, hash: graphHash(nodes), layoutHash: layoutHash(nodes), nodeCount: nodes.length, createdVariables: [], layout, message }, message };
     }
 
-    const ensured = await ensureVariables(gateway, variables, options.ctx.scope);
-    if (ensured.error) {
-        const failures = await rollbackVariables(gateway, ensured.created);
-        return { success: false, error: `${ensured.error}${failures.length ? `；回滚失败: ${failures.join('，')}` : ''}` };
+    const batch = new VariableBatch(gateway, [graphKey(id)]);
+    try {
+        await requireSettled(gateway, [...graphDependencies(before), ...graphDependencies(nodes), ...variables.map(variableKey)]);
+        if (plan.toCreate.length) {
+            await checkSnapshot(gateway, existing);
+            await batch.apply(plan.toCreate);
+        }
+    } catch (error) {
+        return batch.failure(writeFailure(error, `规则 ${id}: `));
     }
     let finalNodes = before;
     if (nodesWritten || nameChanged || enableChanged) {
-        const written = await writeGraphNodes(gateway, id, existing, { ...(nodesWritten ? { nodes } : {}), ...meta });
-        if (!written.success) {
-            const failures = await rollbackVariables(gateway, ensured.created);
-            return { success: false, error: `${written.error}${failures.length ? `；变量回滚失败: ${failures.join('，')}` : ''}` };
-        }
-        // 直接用写入的内容计算 hash，不再回读（与 getGraph 读回的内容一致，由单元测试保证）
+        const written = await writeGraphNodes(gateway, id, existing, { baseHash: options.baseHash, baseLayoutHash: options.baseLayoutHash,
+            ...(nodesWritten ? { nodes } : {}), ...meta }, arranged, variables);
+        if (!written.success) return batch.failure(written);
+        // Use the confirmed candidate for both revisions.
         finalNodes = written.data?.nodes || (nodesWritten ? nodes : before);
     }
-    invalidateGraph(gateway, id);
     // verifyLayout=true 时回读一次，确认网关保存的坐标与写入一致（多一次网关往返，默认不做；写入成功即已保存）
     let layoutVerified: boolean | undefined;
     if (options.verifyLayout && touched.size > 0 && nodesWritten) {
@@ -514,8 +497,10 @@ async function commitNodes(
             layoutVerified = finalNodes.filter((node) => touched.has(node.id)).every((node) => saved.get(node.id) === positionKey(node));
         }
     }
-    const created = ensured.created.map((variable) => `${variable.scope}/${variable.id}`);
+    const created = batch.created.map((variable) => `${variable.scope}/${variable.id}`);
+    if (batch.observed.length) base.warnings = [...warnings, `回读确认变量已存在，未认定归属：${batch.observed.map((v) => `${v.scope}/${v.id}`).join('，')}`];
     const parts = [`新增 ${added.length}`, `修改 ${changed.length}`, `删除 ${removed.length}`];
+    if (reordered) parts.push('节点顺序已调整');
     if (moved.length) parts.push(`移动 ${moved.length}`);
     if (created.length) parts.push(`新建变量 ${created.length}`);
     if (nameChanged) parts.push(`名称改为「${options.name}」`);
@@ -537,39 +522,30 @@ async function commitNodes(
     };
 }
 
-/** 读取时的并发检查：逻辑 hash 与布局 hash */
-function staleError(existing: Graph, input: { baseHash?: string; baseLayoutHash?: string }): string | null {
-    const currentHash = graphHash(existing.nodes);
-    if (input.baseHash !== undefined && input.baseHash !== currentHash) return `规则已被修改（hash 不一致），请重新读取后再改；当前 hash=${currentHash}`;
-    const currentLayout = layoutHash(existing.nodes);
-    if (input.baseLayoutHash !== undefined && input.baseLayoutHash !== currentLayout) return `卡片位置已被修改（layoutHash 不一致），请重新读取后再改；当前 layoutHash=${currentLayout}`;
-    return null;
-}
-
 /** 用一份完整的紧凑文本替换规则（规则文件 push 的服务端实现） */
-export async function putGraphText(
+export const putGraphText = serializeGraphWrite(async (
     gateway: GatewayClient,
     id: string,
-    input: { text: string; baseHash?: string; baseLayoutHash?: string; dryRun?: boolean; layout?: LayoutOptions; verifyLayout?: boolean }
-): Promise<ToolResponse<GraphChangeReport>> {
+    input: GraphBase & { text: string; dryRun?: boolean; layout?: LayoutOptions; verifyLayout?: boolean }
+): Promise<ToolResponse<GraphChangeReport>> => {
     try {
         const loaded = await loadGraphAndDevices(gateway, id);
         if (!loaded.graph) return { success: false, error: loaded.error! };
         const existing = loaded.graph;
-        const stale = staleError(existing, input);
+        const stale = staleError(existing.nodes, input, input.layout?.mode === 'full');
         if (stale) return { success: false, error: stale };
         const ctx = await buildTextContext(gateway, id, existing.nodes, input.text, await devListFor(gateway, loaded.devList, existing.nodes, input.text));
         const parsed = textToNodes(input.text, ctx);
-        return await commitNodes(gateway, existing, parsed.nodes, parsed.variables, { dryRun: input.dryRun, returnText: true, ctx, layout: input.layout, verifyLayout: input.verifyLayout });
+        if (existing.nodes.length && !parsed.nodes.length) return { success: false, error: '规则文本没有节点，已拒绝清空现有规则' };
+        const unique = dedupeVariables(parsed.variables);
+        if (unique.error) return { success: false, error: unique.error };
+        return await commitNodes(gateway, existing, parsed.nodes, unique.variables, { ...input, returnText: true, ctx });
     } catch (error) {
         return { success: false, error: `写入规则文本失败: ${error instanceof Error ? error.message : error}` };
     }
-}
+});
 
-export interface PatchV2Input extends GraphPatch {
-    baseHash?: string;
-    /** 读取时的 layoutHash；卡片位置在此期间被别人挪动过时拒绝写入 */
-    baseLayoutHash?: string;
+export interface PatchV2Input extends GraphPatch, GraphBase {
     /** 新增节点（紧凑文本，可含宏与 var 声明）；ID 已存在时拒绝 */
     add?: string;
     /** 整行替换已有节点（紧凑文本）；ID 不存在时拒绝 */
@@ -604,7 +580,7 @@ function applyPositions(nodes: GraphNode[], positions: PatchV2Input['positions']
     }
     return {
         nodes: nodes.map((node) => {
-            const pos = positions[node.id];
+            const pos = Object.hasOwn(positions, node.id) ? positions[node.id] : undefined;
             if (!pos) return node;
             const previous = ((node.cfg as Record<string, unknown>)?.pos || {}) as Record<string, unknown>;
             const next = { ...previous, x: pos.x, y: pos.y, ...(pos.width !== undefined ? { width: pos.width } : {}), ...(pos.height !== undefined ? { height: pos.height } : {}) };
@@ -629,12 +605,12 @@ function dedupeVariables(variables: RuleTextVariable[]): { variables: RuleTextVa
  * 增强版增量修改：在原 upsert/merge/removeIds 之外，支持文本新增与替换、备注操作、变量声明和卡片位置修改，
  * 一次完成校验、建变量、布局和写入。
  */
-export async function patchGraphV2(gateway: GatewayClient, id: string, input: PatchV2Input): Promise<ToolResponse<GraphChangeReport>> {
+export const patchGraphV2 = serializeGraphWrite(async (gateway: GatewayClient, id: string, input: PatchV2Input): Promise<ToolResponse<GraphChangeReport>> => {
     try {
         const loaded = await loadGraphAndDevices(gateway, id);
         if (!loaded.graph) return { success: false, error: loaded.error! };
         const existing = loaded.graph;
-        const stale = staleError(existing, input);
+        const stale = staleError(existing.nodes, input, !!Object.keys(input.positions ?? {}).length || input.layout?.mode === 'full');
         if (stale) return { success: false, error: stale };
         const batchText = [input.add, input.replace].filter(Boolean).join('\n');
         const ctx = await buildTextContext(gateway, id, existing.nodes, batchText, await devListFor(gateway, loaded.devList, existing.nodes, batchText));
@@ -652,11 +628,18 @@ export async function patchGraphV2(gateway: GatewayClient, id: string, input: Pa
         for (const nodeId of replaceIds) {
             if (!known.has(nodeId)) return { success: false, error: `replace 中的节点 ${nodeId} 不存在；新增节点请用 add` };
         }
-        if (batchText) upsert.push(...parseBatchAdd(batchText, existing.nodes, ctx, variables));
+        if (batchText) {
+            const parsed = textToNodes(batchText, ctx, existing.nodes);
+            upsert.push(...parsed.nodes);
+            variables.push(...parsed.variables);
+        }
 
-        const patched = applyGraphPatch(existing.nodes, { upsert, merge: input.merge, removeIds: input.removeIds });
-        if (patched.error) return { success: false, error: patched.error };
-        let nodes = patched.nodes;
+        let nodes = existing.nodes;
+        if (upsert.length || input.merge?.length || input.removeIds?.length) {
+            const patched = applyGraphPatch(nodes, { upsert, merge: input.merge, removeIds: input.removeIds });
+            if (patched.error) return { success: false, error: patched.error };
+            nodes = patched.nodes;
+        }
 
         if (input.note && input.note.length > 0) {
             const noteIndex = input.noteId ? nodes.findIndex((node) => node.id === input.noteId) : nodes.findIndex((node) => node.type === 'nop');
@@ -681,11 +664,11 @@ export async function patchGraphV2(gateway: GatewayClient, id: string, input: Pa
         const unique = dedupeVariables(variables);
         if (unique.error) return { success: false, error: unique.error };
 
-        return await commitNodes(gateway, existing, nodes, unique.variables, { dryRun: input.dryRun, ctx, layout: input.layout, verifyLayout: input.verifyLayout, name: input.name, enable: input.enable });
+        return await commitNodes(gateway, existing, nodes, unique.variables, { ...input, ctx });
     } catch (error) {
         return { success: false, error: `修改规则失败: ${error instanceof Error ? error.message : error}` };
     }
-}
+});
 
 /** 去掉每行第一个 -> 记号之后的连线部分（按词法切分，引号里的 -> 不算）；备注块内的行原样保留 */
 function stripTargets(text: string): string {
@@ -710,23 +693,10 @@ function batchNodeIds(text: string, ctx: RuleTextContext): Set<string> {
     return new Set(textToNodes(stripTargets(text), ctx).nodes.map((node) => node.id));
 }
 
-/** 解析一批节点文本；连线可以指向已有节点（用已有节点类型解析默认端口） */
-function parseBatchAdd(text: string, existingNodes: GraphNode[], ctx: RuleTextContext, variables: RuleTextVariable[]): GraphNode[] {
-    // 为已有节点生成占位行，只用于提供类型信息，解析后丢弃
-    const batchIds = batchNodeIds(text, ctx);
-    const placeholders = existingNodes
-        .filter((node) => !batchIds.has(node.id))
-        .map((node) => `${node.id} raw ${JSON.stringify({ type: node.type, cfg: {}, props: {}, inputs: {}, outputs: {} })}`)
-        .join('\n');
-    const parsed = textToNodes(`${placeholders}\n${text}`, ctx);
-    variables.push(...parsed.variables);
-    return parsed.nodes.filter((node) => batchIds.has(node.id));
-}
-
 // ==================== 查询 ====================
 
 export interface RuleQuery {
-    /** 变量，写法同文本格式：$名、$R.名（需配合 graph）、$作用域.名，或只写 ID 匹配任意作用域 */
+    /** $name for global, $R.name for each rule's own scope, $scope.name for a specific scope, or an unqualified ID. */
     variable?: string;
     /** 设备 did 或名称 */
     device?: string;
@@ -770,33 +740,33 @@ function variableMatches(node: GraphNode, query: string, scope: string): boolean
     return found;
 }
 
-export async function queryRules(gateway: GatewayClient, query: RuleQuery): Promise<ToolResponse<{ scanned: number; hits: RuleQueryHit[] }>> {
+export async function queryRules(gateway: GatewayClient, query: RuleQuery): Promise<ToolResponse<{ scanned: number; hits: RuleQueryHit[]; unreadableGraphs?: string[] }>> {
     if (!query.variable && !query.device && !query.nodeType && !query.contains) {
         return { success: false, error: '至少提供 variable、device、nodeType、contains 之一' };
     }
+    const property = query.property ? /^(\d+)\/(\d+)$/.exec(query.property) : null;
+    if (query.property && !property) return { success: false, error: 'property 写法为 siid/piid' };
     try {
         // 设备表与规则扫描同时进行；规则按更新时间缓存，只重读有变化的
         const [devList, scanned] = await Promise.all([query.device ? getDeviceListFor(gateway, [query.device]) : getDeviceList(gateway), scanGraphs(gateway, { ids: query.graphs })]);
-        const summaries = scanned.map((item) => item.summary);
         let did: string | undefined;
         if (query.device) {
             if (devList[query.device]) did = query.device;
             else {
-                const byName = Object.entries(devList).filter(([, device]) => device.name.trim() === query.device!.trim());
+                const byName = Object.entries(devList).filter(([, device]) => device.name?.trim() === query.device!.trim());
                 if (byName.length > 1) return { success: false, error: `设备名称「${query.device}」不唯一：${byName.map(([key]) => key).join(', ')}` };
                 did = byName[0]?.[0] ?? query.device;
             }
         }
-        const property = query.property ? /^(\d+)\/(\d+)$/.exec(query.property) : null;
-        if (query.property && !property) return { success: false, error: 'property 写法为 siid/piid' };
-
-        const fetched = scanned.map((item) => item.nodes);
+        const unreadableGraphs: string[] = [];
         const hits: RuleQueryHit[] = [];
         // 设备表映射对所有规则相同，只建一次
         const devices: RuleTextContext['devices'] = new Map(Object.entries(devList).map(([key, device]) => [key, { name: device.name, urn: device.urn }]));
-        for (const [index, summary] of summaries.entries()) {
-            const nodes = fetched[index];
-            if (!nodes) continue;
+        for (const { summary, nodes } of scanned) {
+            if (!nodes) {
+                unreadableGraphs.push(summary.id);
+                continue;
+            }
             const scope = `R${summary.id}`;
             const ctx: RuleTextContext = { scope, devices, specs: new Map() };
             const matched = nodes.filter((node) => {
@@ -807,12 +777,11 @@ export async function queryRules(gateway: GatewayClient, query: RuleQuery): Prom
                 return true;
             });
             if (matched.length === 0) continue;
-            let lines = nodeLines(nodes, matched.map((node) => node.id), ctx);
-            if (query.contains) lines = lines.split('\n').filter((line) => line.includes(query.contains!)).join('\n');
+            const lines = nodeLines(nodes, matched.map((node) => node.id), ctx, query.contains);
             if (!lines) continue;
             hits.push({ graphId: summary.id, name: summary.userData?.name || summary.id, enable: summary.enable ?? false, lines });
         }
-        return { success: true, data: { scanned: summaries.length, hits } };
+        return { success: true, data: { scanned: scanned.length, hits, ...(unreadableGraphs.length ? { unreadableGraphs } : {}) } };
     } catch (error) {
         return { success: false, error: `查询规则失败: ${error}` };
     }
@@ -850,23 +819,23 @@ export function parseGatewayLog(raw: string, query: LogQuery, now: number, offse
     const nodes = query.nodes && query.nodes.length > 0 ? new Set(query.nodes) : undefined;
     const entries: LogEntry[] = [];
     const counts: Record<string, number> = {};
-    for (const line of raw.split('\n')) {
+    for (const line of raw.split(/\r?\n/)) {
         const parts = line.split('|');
         if (parts.length < 5) continue;
         const time = Number(parts[1]);
-        if (!Number.isFinite(time) || time < since) continue;
+        if (!Number.isFinite(time) || time < since || Math.abs(time + offsetMinutes * 60000) > 8.64e15) continue;
         const graph = parts[3];
         if (query.graph && graph !== query.graph) continue;
         if (parts[2] === 'l') {
             const source = parts[4].split('.')[0];
             const target = (parts[5] || '').split('.')[0];
             if (nodes && !nodes.has(source) && !nodes.has(target)) continue;
-            entries.push({ time: localTime(time, offsetMinutes), graph, kind: 'link', node: parts[4], detail: parts[5] || '' });
+            if (!query.summary) entries.push({ time: localTime(time, offsetMinutes), graph, kind: 'link', node: parts[4], detail: parts[5] || '' });
         } else if (parts[2] === 'i') {
             const node = parts[4];
             if (nodes && !nodes.has(node)) continue;
             const detail = parts.slice(5).join('|');
-            entries.push({ time: localTime(time, offsetMinutes), graph, kind: 'node', node, detail });
+            if (!query.summary) entries.push({ time: localTime(time, offsetMinutes), graph, kind: 'node', node, detail });
             if (detail !== 'success') counts[`${graph}/${node}`] = (counts[`${graph}/${node}`] || 0) + 1;
         }
     }

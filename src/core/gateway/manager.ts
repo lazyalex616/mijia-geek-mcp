@@ -11,6 +11,7 @@
 import { GatewayClient } from './client';
 import { getDeviceList } from '../tools/gatewayCache';
 import { fetchMiotSpec } from '../tools/device';
+import { bindWriteState, WriteState } from '../tools/writeSafety';
 
 async function warmUp(gateway: GatewayClient): Promise<void> {
     try {
@@ -66,7 +67,7 @@ export interface GatewayManager {
      * 登录网关。已有连接时，新连接认证成功后才替换旧连接；失败时旧连接保持可用。
      * 多次调用按顺序执行。
      */
-    connect(passcode: string, gatewayUrl?: string, options?: GatewayConnectOptions): Promise<void>;
+    connect(passcode: string, gatewayUrl?: string, options?: GatewayConnectOptions): Promise<void | 'skipped'>;
     /** 断开连接；与登录排在同一队列里，不会被之前排队的登录覆盖 */
     disconnect(): Promise<void>;
     ensureConnected(): void;
@@ -78,6 +79,7 @@ export function createGatewayManager(options: GatewayManagerOptions = {}): Gatew
     const createClient = options.createClient ?? (() => new GatewayClient({ connectTimeout: options.connectTimeout }));
     const shouldWarmUp = options.warmUp ?? true;
     let gateway: GatewayClientLike | null = null;
+    const writes = new Map<string, WriteState>();
     // 登录队列：保证 connect() 与 disconnect() 串行执行
     let queue: Promise<unknown> = Promise.resolve();
 
@@ -103,6 +105,8 @@ export function createGatewayManager(options: GatewayManagerOptions = {}): Gatew
             throw new Error('未配置网关地址：请在 mijia_auth 的 gateway_url 参数中提供网关地址，或在 MCP 配置里设置 GATEWAY_URL 环境变量');
         }
 
+        const endpoint = new URL(url);
+        const key = endpoint.origin + endpoint.pathname.replace(/\/+$/, '');
         const next = createClient();
         try {
             await next.connect(url);
@@ -113,6 +117,9 @@ export function createGatewayManager(options: GatewayManagerOptions = {}): Gatew
             throw error;
         }
 
+        const state = writes.get(key) ?? new WriteState();
+        writes.set(key, state);
+        bindWriteState(next, state);
         const previous = gateway;
         gateway = next;
         await closeQuietly(previous);
@@ -131,9 +138,9 @@ export function createGatewayManager(options: GatewayManagerOptions = {}): Gatew
             return gateway !== null && gateway.isConnected();
         },
 
-        connect(passcode: string, gatewayUrl?: string, connectOptions: GatewayConnectOptions = {}): Promise<void> {
-            return enqueue(async () => {
-                if (connectOptions.skipIfConnected && gateway !== null && gateway.isConnected()) return;
+        connect(passcode: string, gatewayUrl?: string, connectOptions: GatewayConnectOptions = {}): Promise<void | 'skipped'> {
+            return enqueue<void | 'skipped'>(async () => {
+                if (connectOptions.skipIfConnected && gateway !== null && gateway.isConnected()) return 'skipped';
                 await doConnect(passcode, gatewayUrl);
             });
         },

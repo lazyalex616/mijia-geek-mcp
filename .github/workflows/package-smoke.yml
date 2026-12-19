@@ -1,6 +1,6 @@
 name: npm package smoke
 
-# 可复用工作流，由 ci.yml（ubuntu / windows）和 macos.yml（macOS 每日定时）调用。
+# 可复用工作流，由 ci.yml（Ubuntu / Windows）和手动触发的 macos.yml 调用。
 # 只在 ubuntu 上完整安装依赖并构建一次 npm 包，tarball 作为 artifact 交给各平台：
 # 编译产物是纯 JS，与平台和 Node 版本无关；真正随平台变化的是消费者安装 tarball 时解析的运行时依赖，
 # 这一步仍在每个平台 × Node 版本上执行。

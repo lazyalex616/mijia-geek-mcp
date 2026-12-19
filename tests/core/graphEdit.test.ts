@@ -187,14 +187,14 @@ test('patchGraph 成功路径只写一次并返回新 hash', async () => {
         assert.equal(result.data?.hash, graphHash(saved));
         assert.equal(result.data?.nodeCount, 2);
     }
-    assert.equal(calls.filter((call) => call.method === 'getGraph').length, 1);
+    assert.equal(calls.filter((call) => call.method === 'getGraph').length, 2, 'recheck the snapshot before saving');
     assert.equal(sets[0].params.cfg.enable, true);
     assert.equal(sets[0].params.cfg.userData.name, 'R');
 });
 
 test('patchGraph upsert 改变已有节点类型时报错且不写入', async () => {
     const { gateway, calls } = fakeGateway(plainNodes());
-    const result = await patchGraph(gateway, '1', { upsert: [node('wait', 'onLoad')] });
+    const result = await patchGraph(gateway, '1', { baseHash: graphHash(plainNodes()), upsert: [node('wait', 'onLoad')] });
     assert.equal(result.success, false);
     assert.match('error' in result ? result.error : '', /节点 wait 已存在且类型为 delay，upsert 不能改类型/);
     assert.equal(calls.some((call) => call.method === 'setGraph'), false);
@@ -210,6 +210,7 @@ test('patchGraph upsert 设备节点缺少 cfg.urn 时能力校验失败且不�
         const { gateway, calls } = fakeGateway(plainNodes(), devList);
         const lamp = node('lamp', 'deviceOutput', { props: { did: 'd1', siid: 2, piid: 1, value: true, dtype: 'boolean' }, inputs: { trigger: null } });
         const result = await patchGraph(gateway, '1', {
+            baseHash: graphHash(plainNodes()),
             upsert: [lamp],
             merge: [{ id: 'wait', outputs: { output: ['lamp.trigger'] } }],
         });
@@ -225,7 +226,7 @@ test('patchGraph upsert 设备节点缺少 cfg.urn 时能力校验失败且不�
 
 test('patchGraph 结构错误时返回前 10 条明细且不写入', async () => {
     const { gateway, calls } = fakeGateway(plainNodes());
-    const result = await patchGraph(gateway, '1', { merge: [{ id: 'start', outputs: { output: ['ghost.input'] } }] });
+    const result = await patchGraph(gateway, '1', { baseHash: graphHash(plainNodes()), merge: [{ id: 'start', outputs: { output: ['ghost.input'] } }] });
     assert.equal(result.success, false);
     assert.match('error' in result ? result.error : '', /\[start\] .*ghost/);
     assert.equal(calls.some((call) => call.method === 'setGraph'), false);
