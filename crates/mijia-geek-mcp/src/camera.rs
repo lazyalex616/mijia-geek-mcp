@@ -86,6 +86,7 @@ pub struct Settings {
     pub vision: Option<Arc<Vision>>,
     pub schedule: Option<Schedule>,
     pub watch: Option<Watch>,
+    pub prewarm: Option<String>,
     peers: Vec<(String, String)>,
     path: PathBuf,
     did: String,
@@ -141,7 +142,15 @@ pub fn configured(
             peers.push((id, model.to_string()));
         }
     }
+    let key_path = env("MIJIA_CAMERA_TRAFFIC_KEY").filter(|s| !s.is_empty());
+    let prewarm = env("MIJIA_CAMERA_PREWARM").filter(|s| !s.is_empty());
+    if let Some(name) = &prewarm {
+        crate::prewarm::validate(name)?;
+    }
     let graph = env("MIJIA_CAMERA_RETURN_GRAPH").filter(|v| !v.is_empty());
+    if graph.is_none() && (key_path.is_some() || prewarm.is_some()) {
+        return Err("camera traffic and preview require a return monitor");
+    }
     if path.is_empty()
         && did.is_empty()
         && schedule.is_none()
@@ -164,7 +173,15 @@ pub fn configured(
         if vision.as_ref().is_some_and(|v| v.automatic) {
             return Err("disable automatic visual motion for guarded returns");
         }
+        let viewers = if let Some(key) = key_path {
+            let mut allowed = vec![did.clone()];
+            allowed.extend(peers.iter().map(|(d, _)| d.clone()));
+            crate::viewers::Viewers::configured(Path::new(&key), &allowed)?
+        } else {
+            crate::viewers::Viewers::default()
+        };
         Some(Watch {
+            viewers,
             path: PathBuf::from(&path),
             primary: did.clone(),
             peers: peers.clone(),
@@ -175,6 +192,7 @@ pub fn configured(
         None
     };
     Ok(Some(Settings {
+        prewarm,
         watch,
         peers,
         vision,
@@ -413,6 +431,7 @@ mod tests {
     fn visual_position_guard_uses_both_axes_and_inclusive_limits() {
         let settings = Settings {
             watch: None,
+            prewarm: None,
             peers: vec![],
             vision: None,
             schedule: None,
@@ -492,6 +511,8 @@ mod tests {
                     "MIJIA_CAMERA_CALIBRATION"
                         | "MIJIA_CAMERA_ZOOM_DID"
                         | "MIJIA_CAMERA_MAX_DID"
+                        | "MIJIA_CAMERA_TRAFFIC_KEY"
+                        | "MIJIA_CAMERA_PREWARM"
                         | "MIJIA_CAMERA_RETURN_GRAPH"
                         | "MIJIA_CAMERA_VISION_FILE"
                         | "MIJIA_CAMERA_AUTO_ALIGN"

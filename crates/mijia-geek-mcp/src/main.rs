@@ -4,9 +4,11 @@ mod camera;
 mod cli;
 mod config;
 mod files;
+mod prewarm;
 mod profile;
 mod quiet;
 mod returns;
+mod viewers;
 mod vision;
 
 use config::Command;

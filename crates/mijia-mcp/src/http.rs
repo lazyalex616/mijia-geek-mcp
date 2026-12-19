@@ -48,7 +48,13 @@ fn make_transport(
     Transport::new(move || Ok(handler.clone()), Arc::new(sessions), config)
 }
 
+/// Optional, authenticated, write-only traffic meter. It cannot call MCP tools.
+pub trait CameraTraffic: Send + Sync {
+    fn ingest(&self, signature: &str, body: &[u8]) -> bool;
+}
+
 pub struct Options {
+    traffic: Option<Arc<dyn CameraTraffic>>,
     host: String,
     port: u16,
     hosts: Vec<String>,
@@ -171,12 +177,18 @@ impl Options {
             }
         }
         Ok(Self {
+            traffic: None,
             host,
             port,
             hosts,
             idle,
             digest,
         })
+    }
+
+    pub fn with_traffic(mut self, traffic: Arc<dyn CameraTraffic>) -> Self {
+        self.traffic = Some(traffic);
+        self
     }
 
     pub fn address(&self) -> (&str, u16) {
@@ -324,6 +336,40 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         .map(Body::new)
 }
 
+async fn traffic_sample(State(shared): State<Arc<Shared>>, req: Request) -> StatusCode {
+    let Some(traffic) = &shared.options.traffic else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !shared.options.allowed(req.headers())
+        || req.headers().contains_key(header::ORIGIN)
+        || req.uri().query().is_some()
+    {
+        return StatusCode::FORBIDDEN;
+    }
+    let (parts, body) = req.into_parts();
+    let mut headers = parts.headers.get_all("x-camera-signature").iter();
+    let Some(signature) = headers
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if headers.next().is_some() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(Ok(data)) =
+        tokio::time::timeout(Duration::from_secs(2), axum::body::to_bytes(body, 4096)).await
+    else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if traffic.ingest(signature, &data) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    }
+}
+
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
     Json(json!({"ok":true,"connected":shared.handler.connected()}))
 }
@@ -334,6 +380,12 @@ pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Ro
     let mut routes = Router::new()
         .route("/healthz", get(health))
         .route("/mcp", any(dispatch));
+    if options.traffic.is_some() {
+        routes = routes.route(
+            "/internal/camera-traffic",
+            axum::routing::post(traffic_sample),
+        );
+    }
     for (path, profile) in crate::profiles::Profile::PATHS {
         transports.insert(path, transport(handler.scoped(profile)));
         routes = routes.route(path, any(dispatch));

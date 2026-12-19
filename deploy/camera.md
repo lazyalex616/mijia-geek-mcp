@@ -2,6 +2,16 @@
 
 0.3.1 的 `mijia_calibrate_camera` 直接在 Rust 进程中连接一台已绑定的 `chuangmi.camera.061a01`。目前只适用于国区小米账号和 CS2/TCP 局域网连接。摄像机视频服务、手机和 Home Assistant 都无需常驻配合。校准会大幅旋转镜头，短暂离开原来的监控区域。
 
+## Optional WAN hold and TV preview (0.5.2)
+
+Enable the external viewing hold only with a metering source. It never classifies silence on a router as the absence of Wi-Fi viewers. A camera upload can be a live session or a cloud event. The result is a reason to postpone a return and never a command to move.
+
+1. Keep the camera bindings, verified hub, existing return cards and door priority. The new hold affects the MCP's ordinary preset returns and its guarded primary calibration. The two native camera alarms and immediate door actions remain independent.
+2. Set `MIJIA_CAMERA_TRAFFIC_KEY` on the HTTP server to the absolute path of a private file containing a dedicated, random 32-byte key as 64 hexadecimal characters. Mount read-only with mode 0400. Keep it separate from MCP authorization. Omit it to disable the meter and remove its HTTP route.
+3. A restricted forwarder sends a signed body every three seconds. See [meter setup](camera_traffic/README.md). Check `mijia_camera_ptz` with `op=activity` for `wanState`, `returnHeld` and `remainingSeconds`. Confirm no holds are stuck before leaving the installation unattended.
+4. The first suspicious sample pauses return. Two distinct active readings within nine seconds mark likely viewing. The detector uses remote upload rate (5 KiB/s), counter deltas and burst detection. Wait for at least six seconds without further hits before beginning a new 90-second quiet interval. Missing, inconsistent, stale or reset readings block the affected camera. A fresh clear interval restores eligibility. Brief uploads may cause a late return. A lost feed intentionally suspends ordinary returns.
+5. Optional `MIJIA_CAMERA_PREWARM` takes one existing non-doorbell TV alias ending in `_tv` on the local go2rtc instance. The monitor opens an MP4 consumer on loopback port 1984 to keep the encoder ready. It discards chunks in memory without storing frames. The TV alias retains its existing resolution, GPU usage and bitrate. The camera's original RTSP path and Mi Home app are unchanged. Omit the setting to release the consumer.
+
 ## 通过中枢调整摄像机和门铃设置
 
 本节使用[本地控制配对](home_assistant/README.md#optional-controls-in-050)。这些设置只走已绑定中枢的 MIPS 通道，无需打开视频或操作云台。下文的直连云台、视觉复核和常看位管理继续使用各自的授权和传输方式。

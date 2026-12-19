@@ -239,3 +239,65 @@ async fn isolated_request_policy() {
         }
     }
 }
+
+#[tokio::test]
+async fn traffic_is_a_separate_opt_in_signed_meter_only() {
+    use mijia_mcp::http::CameraTraffic;
+    struct Sink;
+    impl CameraTraffic for Sink {
+        fn ingest(&self, signature: &str, body: &[u8]) -> bool {
+            signature == "a".repeat(64) && body == b"{}"
+        }
+    }
+    let path = "/internal/camera-traffic";
+    let send = |route: &str, host: &str, sig: &str| {
+        Request::post(route)
+            .header("host", host)
+            .header("x-camera-signature", sig)
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    let tag = "a".repeat(64);
+    let off = router(
+        support::handler(),
+        Options::parse(configured).unwrap(),
+        CancellationToken::new(),
+    );
+    assert_eq!(
+        off.oneshot(send(path, "hub.invalid", &tag))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let on = router(
+        support::handler(),
+        Options::parse(configured)
+            .unwrap()
+            .with_traffic(std::sync::Arc::new(Sink)),
+        CancellationToken::new(),
+    );
+    for (req, expected) in [
+        (send(path, "hub.invalid", &tag), StatusCode::NO_CONTENT),
+        (
+            send(path, "hub.invalid", "missing"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            send(path, "hub.invalid", &"a".repeat(65)),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (send(path, "other.invalid", &tag), StatusCode::FORBIDDEN),
+        (
+            send(path, "hub.invalid", &"b".repeat(64)),
+            StatusCode::FORBIDDEN,
+        ),
+        (send("/mcp", "hub.invalid", &tag), StatusCode::UNAUTHORIZED),
+        (
+            send("/mcp/lite", "hub.invalid", &tag),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        assert_eq!(on.clone().oneshot(req).await.unwrap().status(), expected);
+    }
+}

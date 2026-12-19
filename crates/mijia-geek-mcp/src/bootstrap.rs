@@ -55,7 +55,13 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let maintain = sessions.clone();
     let auto = gateway.automatic.zip(gateway.address.clone());
     let mut camera = gateway.camera;
+    let prewarm = camera.as_ref().and_then(|cfg| cfg.prewarm.clone());
     let monitor = camera.as_ref().and_then(|cfg| cfg.watch.clone());
+    let options = match (options, monitor.as_ref().filter(|w| w.viewers.enabled())) {
+        (Some(options), Some(w)) => Some(options.with_traffic(Arc::new(w.viewers.clone()))),
+        (None, Some(_)) => return Err(std::io::Error::other("camera traffic requires HTTP")),
+        (options, None) => options,
+    };
     let vision = camera.as_ref().and_then(|cfg| cfg.vision.clone());
     if let Some(watch) = &vision {
         camera = camera.map(|cfg| cfg.with_visual_target(watch.angle, watch.elevation));
@@ -87,6 +93,9 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         }
         if let Some((source, address)) = auto {
             tokio::spawn(maintain.maintain(address, Arc::new(source)));
+        }
+        if let Some(name) = prewarm {
+            tokio::spawn(crate::prewarm::run(name));
         }
         if let Some(monitor) = monitor {
             tokio::spawn(monitor.run(worker.clone()));

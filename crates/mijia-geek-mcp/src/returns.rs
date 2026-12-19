@@ -1,5 +1,9 @@
 //! Keep movement local. A visit is evidence of a recent open, never a viewer count.
-use crate::{account::read, quiet::Quiet};
+use crate::{
+    account::read,
+    quiet::Quiet,
+    viewers::{Guard, State, Viewers},
+};
 use mijia_gateway::{
     camera::Connected,
     cloud::activity::{self, Reader, Sample},
@@ -67,6 +71,7 @@ impl Report {
 
 #[derive(Clone)]
 pub struct Watch {
+    pub viewers: Viewers,
     pub path: PathBuf,
     pub primary: String,
     pub peers: Vec<(String, String)>,
@@ -77,6 +82,8 @@ pub struct Watch {
 #[derive(Default)]
 struct Track {
     quiet: Quiet,
+    traffic: Guard,
+    wan: State,
     session: Option<Arc<Channel>>,
     zoom_event: Option<u64>,
     defer_until: Option<Instant>,
@@ -85,6 +92,21 @@ struct Track {
 }
 
 impl Track {
+    fn traffic_hold(&mut self, state: State, now: Instant) -> bool {
+        let held = matches!(state, State::Viewing | State::Unknown);
+        // Count ninety seconds from the first clear reading after the hold.
+        if held || (state == State::Quiet && matches!(self.wan, State::Viewing | State::Unknown)) {
+            self.quiet.visit(now, Duration::ZERO);
+        }
+        self.wan = state;
+        held
+    }
+    async fn check_traffic(&mut self, feed: &Viewers, did: &str) -> bool {
+        let snapshot = feed.read().await;
+        let now = Instant::now();
+        let state = self.traffic.update(&snapshot, did, now);
+        self.traffic_hold(state, now)
+    }
     async fn position(&mut self, io: &Reader, did: &str) -> Option<(i32, i32)> {
         if self.retry.is_some_and(|t| t > Instant::now()) {
             return None;
@@ -207,9 +229,14 @@ impl Watch {
                     track.quiet.visit(now, Duration::ZERO);
                     track.zoom_event = event;
                 }
+                let held = track.check_traffic(&self.viewers, did).await;
                 self.report
                     .save(did, track, report(track, pos, target, index, s));
-                if !refresh || !track.quiet.due(now) || track.defer_until.is_some_and(|t| now < t) {
+                if held
+                    || !refresh
+                    || !track.quiet.due(now)
+                    || track.defer_until.is_some_and(|t| now < t)
+                {
                     continue;
                 }
                 // If a graph is disabled or cloud history is unavailable,
@@ -247,6 +274,13 @@ impl Watch {
                     continue;
                 }
                 track.defer_until = Some(now + REFRESH);
+                // A visit can start while the cloud request is in flight.
+                if track.check_traffic(&self.viewers, did).await || !track.quiet.due(Instant::now())
+                {
+                    self.report
+                        .save(did, track, report(track, pos, target, index, s));
+                    continue;
+                }
                 let Some(expected) = (if pro { Some(stamp) } else { event }) else {
                     continue;
                 };
@@ -288,16 +322,41 @@ fn needs_refresh(track: &Track, hint: Option<u64>, age: Duration) -> bool {
 
 fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: &Sample) -> Value {
     let now = Instant::now();
-    json!({"status":"ok","position":{"angle":pos.0,"elevation":pos.1},
+    let wan = match track.wan {
+        State::Disabled => "disabled",
+        State::Quiet => "quiet",
+        State::Unknown => "unknown",
+        State::Viewing => "likelyViewing",
+    };
+    json!({"status":"ok","wanState":wan,"returnHeld":matches!(track.wan,State::Viewing|State::Unknown),"position":{"angle":pos.0,"elevation":pos.1},
       "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
       "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
       "atTarget":track.quiet.home(),"idle":track.quiet.idle(now),"quietSeconds":90,
-      "remainingSeconds":track.quiet.remaining(now),"viewerState":"unknown"})
+      "remainingSeconds":track.quiet.remaining(now),"viewerState":if track.wan==State::Viewing{"likelyViewing"}else{"unknown"}})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_release_needs_ninety_seconds_and_does_not_rearm_a_sent_pose() {
+        let mut t = Track::default();
+        let start = Instant::now();
+        for i in 0..=440 {
+            let now = start + Duration::from_secs(i);
+            t.quiet.observe(now, (41, 30), Some(10), (50, 50, 10), 1);
+            let state = match i {
+                0..=101 | 180..=210 => State::Viewing,
+                225 => State::Unknown,
+                _ => State::Quiet,
+            };
+            assert_eq!(t.traffic_hold(state, now), state != State::Quiet);
+            assert_eq!(t.quiet.due(now), i == 316);
+            if i == 316 {
+                t.quiet.sent();
+            }
+        }
+    }
     #[test]
     fn zoom_notifications_wake_only_the_affected_sampler() {
         let t = Track {
