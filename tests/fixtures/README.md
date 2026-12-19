@@ -10,9 +10,9 @@ Each digest is SHA-256 of the concatenation, in ascending relative path order, o
 
 | Sources | Files | SHA-256 |
 | --- | ---: | --- |
-| `src/**/*.ts` | 34 | `ffeab0f0402473ce21239a8967bbabd89e7c07dfdc238a0b2f899ca32122112f` |
+| `src/**/*.ts` | 34 | `09dcf89ef486fc134856790a0d72f653624193290ea780a6cd9ce0902f7d5301` |
 | `src/mcp/tools/*.ts` | 7 | `4ec9dcad047c3e5b7026023becfe4772a0bb25ede4d31f50e4eeb9e0c55bf193` |
-| `src/core/tools/*.ts` | 15 | `21421f17a8704e348b58f612d4df1f695f3af77cdfc3afc2c2e37787e9c00f19` |
+| `src/core/tools/*.ts` | 15 | `251254cc64372bc20c4e9d38ee61c37daac85cfca2d6671b53983446c1fc0f6c` |
 | `scripts/rule*.mjs` | 2 | `2da40c518579a96fe0cca2ac703f1a3d07b802551a3c13aeaf7b8e06ff7a45fe` |
 
 ## Intentional differences and acceptance scenarios

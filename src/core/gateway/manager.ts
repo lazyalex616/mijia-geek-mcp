@@ -11,7 +11,7 @@
 import { GatewayClient } from './client';
 import { getDeviceList } from '../tools/gatewayCache';
 import { fetchMiotSpec } from '../tools/device';
-import { bindWriteState, WriteState } from '../tools/writeSafety';
+import { bindWriteState, retireWriter, WriteState } from '../tools/writeSafety';
 
 async function warmUp(gateway: GatewayClient): Promise<void> {
     try {
@@ -92,6 +92,7 @@ export function createGatewayManager(options: GatewayManagerOptions = {}): Gatew
 
     const closeQuietly = async (client: GatewayClientLike | null): Promise<void> => {
         if (!client) return;
+        await retireWriter(client);
         try {
             await client.close();
         } catch {

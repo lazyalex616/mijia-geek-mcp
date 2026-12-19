@@ -78,10 +78,12 @@ fs.writeFileSync(path.join(out, 'package.json'), `${JSON.stringify(pkg, null, 2)
 
 // ==================== README 与 LICENSE ====================
 
-const rawBase = 'https://raw.githubusercontent.com/allocnode/oh-my-sage/main/';
+// 本地包的 README 包含此分支的原生开发文档，上游 main 没有这些文件。
+const docsBase = 'https://github.com/lazyalex616/mijia-geek-mcp/blob/refactor/remove-web/';
+const rawBase = 'https://raw.githubusercontent.com/lazyalex616/mijia-geek-mcp/refs/heads/refactor/remove-web/';
 const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8')
     .replace(/(\]\(|src=")(docs\/images\/)/g, `$1${rawBase}$2`)
-    .replace(/\]\((?!https?:|#|mailto:)([^)]+)\)/g, `](${repoUrl}/blob/main/$1)`);
+    .replace(/\]\((?!https?:|#|mailto:)([^)]+)\)/g, `](${docsBase}$1)`);
 fs.writeFileSync(path.join(out, 'README.md'), readme);
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(out, 'LICENSE'));
 

@@ -4,7 +4,8 @@
 
 This Model Context Protocol (MCP) server connects AI assistants to a Xiaomi Mijia gateway over WebSocket with ECJPAKE authentication. Clients call tools to inspect devices and manage automation rules and variables.
 
-- `src/core/` contains the gateway client, rule operations, validators and types.
+- `crates/` contains the native runtime. Start in `crates/mijia-geek-mcp/src/`. Cross-language compatibility cases live in `tests/fixtures/`.
+- `src/core/` contains the legacy gateway client, rule operations, validators and types.
 - `src/mcp/` defines the CLI, transports and tool schemas.
 - `tests/core/`, `tests/mcp/` and `tests/cli/` cover the core, transports, tools and file workflow.
 

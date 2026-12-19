@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createGatewayManager, VERIFY_METHOD, type GatewayClientLike } from '../../src/core/gateway/manager';
+import { serializeWrite } from '../../src/core/tools/writeSafety';
 
 /** 不连接真实网关的替身客户端：按登录码决定认证成败，可控制只读请求的结果 */
 class FakeClient implements GatewayClientLike {
@@ -155,6 +156,41 @@ test('disconnect 关闭当前连接', async () => {
     assert.equal(manager.isConnected(), false);
     assert.equal(FakeClient.created[0].closed, true);
 });
+
+for (const replace of [true, false]) {
+    test(`${replace ? '重新登录' : '断开连接'}等待正在写入的回执，取消尚未开始的旧请求`, async () => {
+        const manager = managerWithFakes();
+        await manager.connect('111111', 'http://gw-a');
+        const old = manager.gateway!;
+        const fake = FakeClient.created[0];
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        let started!: () => void;
+        const ready = new Promise<void>(resolve => { started = resolve; });
+        let calls = 0;
+        const write = serializeWrite(async () => {
+            calls++;
+            started();
+            await wait;
+            return { success: true as const };
+        }, () => []);
+        const first = write(old);
+        await ready;
+        const queued = write(old);
+        const switching = replace ? manager.connect('222222', 'http://gw-a') : manager.disconnect();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.notEqual(manager.gateway, old);
+        assert.equal(fake.closed, false);
+        release();
+        assert.equal((await first).success, true);
+        assert.equal((await queued).success, false);
+        await switching;
+        assert.equal(fake.closed, true);
+        assert.equal((await write(old)).success, false);
+        assert.equal(calls, 1);
+        if (replace) assert.equal((await write(manager.gateway!)).success, true);
+    });
+}
 
 test('disconnect 排在进行中的登录之后：登录完成后再断开，最终未连接', async () => {
     const manager = managerWithFakes([30]);

@@ -43,7 +43,7 @@ mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关�
 
 1. 一台米家中枢网关，在米家 App 里开启「自动化极客版」。
 2. 网关的局域网 IP：米家 App → 中枢网关（多个时选主中枢）→ 右上角「···」→「自动化极客版」，页面上能看到。同一个页面还会显示 **6 位登录码**，连接时再来取，它只能用一次。
-3. [Node.js](https://nodejs.org/) 20 或更高版本，终端里运行 `node -v` 能看到版本号即可。
+3. 使用下方 npm 安装方式时，准备 [Node.js](https://nodejs.org/) 20 或更高版本。使用[原生程序](deploy/README.md#native-development-build-unreleased)或连接已部署的 HTTP 服务时，客户端无需本机 Node.js。
 
 ### 安装（两条命令）
 
@@ -309,7 +309,7 @@ off set 客厅吸顶灯 2/1 = false
 登录码只能用一次，不管成功还是失败，用过就作废了。取一个新的再试。
 
 **AI Agent 里看不到 mijia-geek，或者显示连接失败？**
-终端里运行 `npx -y oh-my-sage-mcp --version`。能打印版本号，问题在 AI Agent 的配置；报错的话，多半是 Node.js 低于 20，或者访问不了 npm。
+先核对客户端配置的入口。连接共享服务时检查 `/healthz`、`/mcp` 地址、Host 白名单和访问密码。运行本地程序时用 `mijia-geek-mcp --version` 检查原生版本，或用 `npx -y oh-my-sage-mcp --version` 检查 npm 安装。版本号只能证明程序可以启动。通过客户端调用 `mijia_status` 并指定 `verify=true` 可确认网关是否响应。
 
 **连不上网关？**
 确认电脑（或服务器）和网关在同一个局域网，地址是 `http://` 加网关 IP，并且「自动化极客版」已开启。
@@ -321,10 +321,12 @@ off set 客厅吸顶灯 2/1 = false
 
 ## 参与贡献
 
-欢迎提 Issue 和 Pull Request。提交前请运行 `npm run lint` 和 `npm run test:unit`，测试不会连接真实网关。
+Rust 变更请执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --workspace --locked`。旧版 TypeScript 使用 `npm run lint` 和 `npm run test:unit`。测试只使用模拟网关。
 
 ```
 .agents/skills/mijia-automation/  规则 Skill
+crates/       Rust 规则、服务、网关、状态、MCP 和命令行
+tests/fixtures/  合成样本、工具接口和兼容性检查
 src/core/     网关客户端、工具、校验、排版
 src/mcp/      MCP Server（stdio / Streamable HTTP）
 deploy/       常驻服务脚本与 Docker，见 deploy/README.md

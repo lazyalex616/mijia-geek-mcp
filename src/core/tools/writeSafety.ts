@@ -28,6 +28,13 @@ export class WriteState {
 }
 
 const states = new WeakMap<object, WriteState>();
+const retired = new WeakSet<object>();
+
+/** 切换连接时拒绝尚未开始的旧请求，等待已开始的操作完成回执处理。 */
+export function retireWriter(client: object): Promise<void> {
+    retired.add(client);
+    return states.get(client)?.tail ?? Promise.resolve();
+}
 
 export function bindWriteState(client: object, state: WriteState): void {
     states.set(client, state);
@@ -50,6 +57,7 @@ export function serializeWrite<Args extends unknown[], T>(
     return (gateway, ...args) => {
         const state = stateOf(gateway);
         const result = state.tail.then(async () => {
+            if (retired.has(gateway)) throw new Error('网关连接已切换，本次未写入，请重新读取状态');
             await requireSettled(gateway, resources(...args));
             return operation(gateway, ...args);
         }).catch((error) => writeFailure(error));
