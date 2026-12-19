@@ -117,6 +117,12 @@ fn signals(d: &Value) -> Value {
                 "stale",
                 "error",
                 "mappedFromLabel",
+                "mappedFromFalse",
+                "dtype",
+                "declaredDtype",
+                "faultActive",
+                "faultCodeKnown",
+                "label",
             ],
         )
     });
@@ -213,6 +219,8 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
                     "truncated",
                     "total",
                     "errors",
+                    "historyArchive",
+                    "archiveUnavailable",
                     "historySource",
                     "retention",
                     "retentionLimited",

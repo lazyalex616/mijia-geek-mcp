@@ -196,6 +196,9 @@ impl<'a> Samples<'a> {
         if sample["stale"] == true {
             return Err("stale_property");
         }
+        if sample["faultCodeKnown"] == false {
+            return Err("fault_code_unknown");
+        }
         if !scalar(&sample["value"]) {
             return Err("missing_value");
         }
@@ -810,4 +813,30 @@ pub async fn trace(
         "layoutHash":version.layout_hash,"history":history.result,"current":current,
         "complete":complete,"warnings":warnings}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_fault_signal_cannot_establish_numeric_or_boolean_conditions() {
+        let snapshot = json!({"devices":[{"did":"fountain","properties":[{
+            "siid":2,"piid":1,"source":"hub","value":true,
+            "faultCodeKnown":false,"faultActive":true,"declaredDtype":"uint8","dtype":"bool"
+        }]}]});
+        let samples = Samples::new(&snapshot);
+        for expected in [json!(1), json!(true)] {
+            let node = json!({"type":"deviceGet","props":{"did":"fountain","siid":2,"piid":1,
+               "operator":"=","v1":expected}});
+            assert_eq!(
+                observed(&node, &samples, &mut json!({}), 0),
+                Err("fault_code_unknown")
+            );
+            assert_eq!(
+                compare(&node, &samples, &mut json!({})),
+                Err("fault_code_unknown")
+            );
+        }
+    }
 }

@@ -12,7 +12,7 @@ use std::{
 use mijia_service::{
     Error, Result,
     ports::HubIdentity,
-    samples::{Archive, ArchivedHistory, ArchivedPoint, HistoryQuery},
+    samples::{Archive, ArchivedHistory, ArchivedPoint, FaultMapping, HistoryQuery},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -196,7 +196,7 @@ impl Archive for Database {
                                 value,
                                 p.unit,
                                 p.event,
-                                p.mapped_false
+                                p.fault_mapping as u8
                             ],
                             |row| Ok((from_sql(row.get(0)?)?, row.get::<_, bool>(1)?)),
                         )
@@ -216,7 +216,7 @@ impl Archive for Database {
                         p.name,
                         p.unit,
                         value,
-                        p.mapped_false
+                        p.fault_mapping as u8
                     ])?;
                 }
             }
@@ -272,7 +272,13 @@ impl Archive for Database {
                         name: row.get(5)?,
                         unit: row.get(6)?,
                         value,
-                        mapped_false: row.get(8)?,
+                        // Backward-compatible tags in the original integer column.
+                        fault_mapping: match row.get::<_, u8>(8)? {
+                            0 => FaultMapping::None,
+                            1 => FaultMapping::FromFalse,
+                            2 => FaultMapping::ActiveWithoutCode,
+                            _ => return Err(rusqlite::Error::InvalidQuery),
+                        },
                     });
                 }
             }
@@ -380,7 +386,7 @@ mod tests {
         }
     }
 
-    struct Fixture;
+    struct Fixture(bool);
     impl Reader for Fixture {
         fn identity(&self) -> HubIdentity {
             HUB
@@ -389,10 +395,10 @@ mod tests {
             Box::pin(async move {
                 match request["op"].as_str() {
                     Some("read") => Ok(json!({"items":[
-                        {"did":"fountain","siid":2,"piid":1,"source":"hub","value":false}
+                        {"did":"fountain","siid":2,"piid":1,"source":"hub","value":self.0}
                     ]})),
                     Some("events") => Ok(json!({"cursor":"next","items":[
-                        {"did":"fountain","siid":2,"piid":1,"source":"hub_event","value":false,"observedAt":DAY-10},
+                        {"did":"fountain","siid":2,"piid":1,"source":"hub_event","value":self.0,"observedAt":DAY-10},
                         {"did":"other","siid":2,"piid":1,"source":"hub_event","value":42,"observedAt":DAY-1}
                     ]})),
                     _ => panic!("unexpected reader operation"),
@@ -439,56 +445,79 @@ mod tests {
 
     #[tokio::test]
     async fn local_events_and_uncached_reads_are_archived_once_with_normalization() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("private");
-        let args = json!({"did":"fountain"});
-        {
-            let db = Arc::new(Database::new(root.clone(), 30, 200_000));
-            let peer = Arc::new(Fixture);
-            let inv = Inventory::new(
-                Lease {
-                    hub: peer.clone(),
-                    generation: 1,
-                },
-                Arc::new(Peer),
-                peer.clone(),
-            );
-            inv.definition("urn:test:fixture").await.unwrap();
-            let service =
-                Telemetry::new(Arc::new(Peer), Some(peer), Some(HUB)).with_archive(Some(db));
-            assert_eq!(service.events(&inv, "").await.unwrap(), "next");
-            for max_age in [0, 30] {
-                let result = service
-                    .snapshot(
-                        &inv,
-                        &json!({}),
-                        &json!({"device":"fountain",
+        for active in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("private");
+            let args = json!({"did":"fountain"});
+            {
+                let db = Arc::new(Database::new(root.clone(), 30, 200_000));
+                let peer = Arc::new(Fixture(active));
+                let inv = Inventory::new(
+                    Lease {
+                        hub: peer.clone(),
+                        generation: 1,
+                    },
+                    Arc::new(Peer),
+                    peer.clone(),
+                );
+                inv.definition("urn:test:fixture").await.unwrap();
+                let service =
+                    Telemetry::new(Arc::new(Peer), Some(peer), Some(HUB)).with_archive(Some(db));
+                assert_eq!(service.events(&inv, "").await.unwrap(), "next");
+                for max_age in [0, 30] {
+                    let result = service
+                        .snapshot(
+                            &inv,
+                            &json!({}),
+                            &json!({"device":"fountain",
                     "properties":["2/1"],"maxAgeSeconds":max_age}),
-                        false,
-                    )
-                    .await
-                    .unwrap();
-                let property = &result["devices"][0]["properties"][0];
-                assert_eq!(property["mappedFromFalse"], true);
-                assert_eq!(property["value"], 0);
-                assert_eq!(property["cached"] == true, max_age == 30);
-                assert_eq!(result["complete"], true);
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    let property = &result["devices"][0]["properties"][0];
+                    if active {
+                        assert_eq!(property["value"], true);
+                        assert_eq!(property["dtype"], "bool");
+                        assert_eq!(property["declaredDtype"], "uint8");
+                        assert_eq!(property["faultActive"], true);
+                        assert_eq!(property["faultCodeKnown"], false);
+                        assert_eq!(
+                            result["diagnostics"]["summary"]["issueCounts"]["fault_signal"],
+                            1
+                        );
+                    } else {
+                        assert_eq!(property["mappedFromFalse"], true);
+                        assert_eq!(property["value"], 0);
+                    }
+                    assert_eq!(property["cached"] == true, max_age == 30);
+                    assert_eq!(result["complete"], true);
+                }
+                let report = service.history(&args).await.unwrap();
+                assert_eq!(report["total"], 2);
+                assert_eq!(report["retention"]["archivePoints"], 2);
             }
-            let report = service.history(&args).await.unwrap();
-            assert_eq!(report["total"], 2);
-            assert_eq!(report["retention"]["archivePoints"], 2);
+            let reopened = Telemetry::new(Arc::new(Peer), Some(Arc::new(Peer)), Some(HUB))
+                .with_archive(Some(Arc::new(Database::new(root, 30, 200_000))));
+            let result = reopened.history(&args).await.unwrap();
+            assert_eq!(result["total"], 2);
+            assert_eq!(result["readings"][0]["source"], "hub_event");
+            assert_eq!(result["readings"][1]["source"], "hub");
+            for row in result["readings"].as_array().unwrap() {
+                if active {
+                    assert_eq!(row["value"], true);
+                    assert_eq!(row["faultCodeKnown"], false);
+                    assert_eq!(row["faultActive"], true);
+                    assert_eq!(row["declaredDtype"], "uint8");
+                } else {
+                    assert_eq!(row["mappedFromFalse"], true);
+                }
+            }
+            assert_eq!(
+                reopened.history(&json!({"did":"other"})).await.unwrap()["total"],
+                0
+            );
         }
-        let reopened = Telemetry::new(Arc::new(Peer), Some(Arc::new(Peer)), Some(HUB))
-            .with_archive(Some(Arc::new(Database::new(root, 30, 200_000))));
-        let result = reopened.history(&args).await.unwrap();
-        assert_eq!(result["total"], 2);
-        assert_eq!(result["readings"][0]["source"], "hub_event");
-        assert_eq!(result["readings"][1]["source"], "hub");
-        assert_eq!(result["readings"][1]["mappedFromFalse"], true);
-        assert_eq!(
-            reopened.history(&json!({"did":"other"})).await.unwrap()["total"],
-            0
-        );
     }
 
     #[tokio::test]

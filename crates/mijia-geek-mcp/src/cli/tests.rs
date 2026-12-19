@@ -187,3 +187,14 @@ fn a_preview_cannot_acknowledge_an_execution() {
     data["items"][0]["property"] = json!("indicator-light/on");
     assert!(control::verify(&req.args, &data).is_err());
 }
+
+#[test]
+fn compact_state_keeps_an_unresolved_fault_signal_without_an_invented_code() {
+    let signal = json!({"name":"fault","value":true,"declaredDtype":"uint8","dtype":"bool",
+        "faultActive":true,"faultCodeKnown":false,"label":"检测到故障信号，具体故障码未知"});
+    let data = json!({"devices":[{"properties":[signal]}]});
+    for name in ["mijia_get_properties", "mijia_snapshot"] {
+        let view = display::compact(&data, &Task::Tool(name));
+        assert_eq!(view["devices"][0]["properties"][0], signal);
+    }
+}

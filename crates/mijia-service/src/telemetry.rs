@@ -4,7 +4,7 @@ use crate::{
     Error, Result, directory,
     inventory::Inventory,
     ports::{Clock, HubIdentity, Operation},
-    samples::{Archive, ArchivedPoint, HistoryQuery, Samples},
+    samples::{Archive, ArchivedPoint, FaultMapping, HistoryQuery, Samples},
     selection, trace,
 };
 use futures_util::{StreamExt, stream};
@@ -88,7 +88,7 @@ fn normalize_fault(model: &str, row: &mut Value) {
         && row["piid"] == 1
         && row["name"] == "fault"
         && row["dtype"] == "uint8"
-        && row["value"] == false
+        && row["value"].is_boolean()
         && matches!(row["source"].as_str(), Some("hub" | "hub_event"))
         && row["list"].as_array().is_some_and(|entries| {
             entries.iter().any(|e| {
@@ -99,8 +99,12 @@ fn normalize_fault(model: &str, row: &mut Value) {
             })
         })
     {
-        row["value"] = json!(0);
-        row["mappedFromFalse"] = json!(true);
+        if row["value"] == true {
+            FaultMapping::ActiveWithoutCode.mark(row);
+        } else {
+            row["value"] = json!(0);
+            FaultMapping::FromFalse.mark(row);
+        }
     }
 }
 
@@ -747,6 +751,7 @@ impl Telemetry {
             // An unsigned integer property must not get cached as a boolean,
             // even when the model definition has not been accessed yet.
             if p["value"].is_boolean()
+                && p["faultCodeKnown"] != false
                 && (p["dtype"].as_str().is_some_and(|t| t != "bool")
                     || (model == "xiaomi.pet_waterer.70m2" && siid == 2 && piid == 1))
             {
@@ -813,10 +818,16 @@ mod tests {
         normalize_fault(model, &mut mapped);
         assert_eq!(mapped["value"], 0);
         assert_eq!(mapped["mappedFromFalse"], true);
+        let mut signal = row.clone();
+        signal["value"] = json!(true);
+        normalize_fault(model, &mut signal);
+        assert_eq!(signal["value"], true);
+        assert_eq!(signal["faultCodeKnown"], false);
+        assert_eq!(signal["faultActive"], true);
         for (key, val) in [
             ("source", json!("ha_cache")),
             ("piid", json!(2)),
-            ("value", json!(true)),
+            ("siid", json!(3)),
             ("list", json!([])),
             ("dtype", json!("bool")),
         ] {

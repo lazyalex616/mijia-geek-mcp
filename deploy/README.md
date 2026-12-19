@@ -240,6 +240,8 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 诊断阈值为 `batteryBelow`（默认 20%）、`staleMinutes`（默认 60 分钟）和 `unchangedMinutes`（默认 1440 分钟）。关注 `complete`、`errors`、`diagnostics.issues` 和 `diagnostics.lowBattery`。连续观察不足时不能确定传感器卡住。事件和超时统计覆盖当前进程实际观察到的时间段。
 
+对于 `xiaomi.pet_waterer.70m2` 饮水机声明的 `2/1` 故障属性，只有规格明确声明无故障码为 0 时才把来自中枢的 `false` 映射到 0。`true` 保留布尔值并标明 `faultActive=true`、`faultCodeKnown=false`。这类信号不能作为数字故障码推断规则条件。结合设备指示灯或米家详情核实原因。
+
 ### 历史、差异和轨迹
 
 `OH_MY_SAGE_HISTORY_DAYS` 默认 0，设置为 1 至 365 启用本地 SQLite。`OH_MY_SAGE_HISTORY_MAX_ROWS` 默认 200000，支持 1000 至 1000000。数据库位于私有状态目录的 `history.sqlite3`，随卷备份并按网关身份隔离。仅归档中枢数值和布尔值，变化立即记录，相同值在实际收到新观测且间隔达到五分钟时可保留。不轮询补点、不保存文本和 HA 缓存。停用后旧库仍留在私有卷内。归档裁剪、写入失败和缺口以响应中的诊断为准。快照不落盘。`history.branchEvidence` 仅汇总日志中实际出现的分支。

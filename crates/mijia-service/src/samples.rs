@@ -19,6 +19,44 @@ const MAX_FIELDS: usize = 4096;
 const MAX_DEVICES: usize = 1024;
 const MAX_TRANSITIONS: usize = 128;
 
+/// Tag the provenance of a known model quirk. The numeric discriminants
+/// are stored in the archive, and are not MIoT fault codes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FaultMapping {
+    None = 0,
+    FromFalse = 1,
+    ActiveWithoutCode = 2,
+}
+
+impl FaultMapping {
+    fn parse(p: &Value) -> Self {
+        if p["mappedFromFalse"] == true {
+            Self::FromFalse
+        } else if p["faultActive"] == true && p["faultCodeKnown"] == false {
+            Self::ActiveWithoutCode
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn mark(self, p: &mut Value) {
+        match self {
+            Self::None => {}
+            Self::FromFalse => {
+                p["mappedFromFalse"] = json!(true);
+            }
+            Self::ActiveWithoutCode => {
+                p["dtype"] = json!("bool");
+                p["declaredDtype"] = json!("uint8");
+                p["faultActive"] = json!(true);
+                p["faultCodeKnown"] = json!(false);
+                p["label"] = json!("检测到故障信号，具体故障码未知");
+            }
+        }
+    }
+}
+
 /// Only validated local numeric / boolean properties are eligible for durable
 /// storage. No arbitrary text, entities, action arguments or snapshots.
 pub struct ArchivedPoint {
@@ -31,7 +69,7 @@ pub struct ArchivedPoint {
     pub name: Option<String>,
     pub unit: Option<String>,
     pub value: Value,
-    pub mapped_false: bool,
+    pub fault_mapping: FaultMapping,
 }
 
 impl ArchivedPoint {
@@ -67,7 +105,7 @@ impl ArchivedPoint {
             name: metadata(&p["name"]),
             unit: metadata(&p["unit"]),
             value,
-            mapped_false: p["mappedFromFalse"] == true,
+            fault_mapping: FaultMapping::parse(p),
         })
     }
 }
@@ -254,7 +292,7 @@ struct Sample {
     at: u64,
     observed: Option<u64>,
     source: String,
-    mapped_false: bool,
+    fault_mapping: FaultMapping,
     name: Option<String>,
     unit: Option<String>,
     value: std::result::Result<Value, &'static str>,
@@ -265,7 +303,7 @@ impl Sample {
         Self {
             at,
             observed: p["observedAt"].as_u64(),
-            mapped_false: p["mappedFromFalse"] == true,
+            fault_mapping: FaultMapping::parse(p),
             source: label(&p["source"])
                 .filter(|s| {
                     s.len() <= 48
@@ -288,9 +326,7 @@ impl Sample {
         let mut r = port.fields();
         r["readAt"] = json!(self.at);
         r["source"] = json!(self.source);
-        if self.mapped_false {
-            r["mappedFromFalse"] = json!(true);
-        }
+        self.fault_mapping.mark(&mut r);
         if let Some(t) = self.observed {
             r["observedAt"] = json!(t);
         }
@@ -626,6 +662,7 @@ impl Samples {
                         Ok(v) => info["value"] = v.clone(),
                         Err(e) => info["error"] = json!(e),
                     }
+                    s.fault_mapping.mark(&mut info);
                     row[side] = info;
                 }
             }
@@ -724,7 +761,7 @@ impl Samples {
                     name: p.name,
                     unit: p.unit,
                     value: Ok(p.value),
-                    mapped_false: p.mapped_false,
+                    fault_mapping: p.fault_mapping,
                 };
                 if let Some(live) = series.get(&port) {
                     let first = live.partition_point(|s| s.time() < at);
@@ -906,6 +943,11 @@ impl Samples {
                     .unwrap_or_default()
                     .to_ascii_lowercase()
                     .replace('_', "-");
+                if sample.fault_mapping == FaultMapping::ActiveWithoutCode {
+                    let mut signal = info.clone();
+                    sample.fault_mapping.mark(&mut signal);
+                    add("fault_signal", signal);
+                }
                 if stable >= unchanged_ms && stable > 0 && is_sensor(&name) {
                     let mut row = info.clone();
                     row["observedSpanMs"] = json!(stable);
@@ -1082,6 +1124,11 @@ fn statistics(port: &Port, points: &[Arc<Sample>], window_ms: u64) -> Value {
                     )
                 {
                     let state = match earlier {
+                        Value::Bool(true)
+                            if prev.fault_mapping == FaultMapping::ActiveWithoutCode =>
+                        {
+                            "fault_signal".into()
+                        }
                         Value::Bool(true) => "on".into(),
                         Value::Bool(false) => "off".into(),
                         _ => earlier
