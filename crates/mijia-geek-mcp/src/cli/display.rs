@@ -15,6 +15,52 @@ fn rows<F: Fn(&Value) -> Value>(list: &Value, f: F) -> Value {
     Value::Array(list.as_array().into_iter().flatten().map(f).collect())
 }
 
+pub(super) const DEVICE_FIELDS: &[&str] = &[
+    "did",
+    "name",
+    "roomName",
+    "online",
+    "category",
+    "categoryName",
+    "categoryGroup",
+    "model",
+    "modelName",
+    "aliases",
+    "favorite",
+    "urn",
+];
+
+pub(super) fn device_fields(raw: &str) -> super::Parsed<Vec<String>> {
+    let mut keys = Vec::new();
+    for field in raw.split(',').map(str::trim) {
+        if !DEVICE_FIELDS.contains(&field) || keys.iter().any(|v| v == field) {
+            return Err("unknown or duplicate device field, see mijia help devices");
+        }
+        keys.push(field.to_owned());
+    }
+    Ok(keys)
+}
+
+pub(super) fn project_devices(data: &Value, keys: &[String]) -> Result<Value> {
+    let mut out = data.clone();
+    for device in out["devices"]
+        .as_array_mut()
+        .ok_or(Error::Protocol("missing devices"))?
+    {
+        let obj = device
+            .as_object_mut()
+            .ok_or(Error::Protocol("invalid device"))?;
+        obj.retain(|key, _| {
+            keys.contains(key)
+                || matches!(
+                    key.as_str(),
+                    "error" | "warnings" | "specError" | "diagnostics" | "reason"
+                )
+        });
+    }
+    Ok(out)
+}
+
 pub(super) fn lights(data: &Value, filter: Option<bool>, verbose: bool) -> Result<Value> {
     let devices = data["devices"]
         .as_array()
@@ -95,6 +141,10 @@ fn sources(v: &Value) -> Value {
             "subscriptions",
             "cloudReads",
             "strictLocalDefault",
+            "historyArchive",
+            "diagnostics",
+            "complete",
+            "warnings",
             "error",
         ],
     )
@@ -140,6 +190,8 @@ fn capabilities(d: &Value) -> Value {
             "online",
             "error",
             "specError",
+            "reason",
+            "model",
         ],
     );
     for (key, port) in [("properties", "piid"), ("actions", "aiid")] {
@@ -155,6 +207,9 @@ fn capabilities(d: &Value) -> Value {
                     "reason",
                     "dtype",
                     "range",
+                    "list",
+                    "unit",
+                    "in",
                     "limits",
                 ],
             )
@@ -171,7 +226,18 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
     match task {
         Task::Tool("mijia_get_devices") => {
             out["devices"] = rows(&data["devices"], |d| {
-                fields(d, &["roomName", "name", "online", "category", "aliases"])
+                fields(
+                    d,
+                    &[
+                        "roomName",
+                        "name",
+                        "online",
+                        "category",
+                        "aliases",
+                        "error",
+                        "specError",
+                    ],
+                )
             });
         }
         Task::Tool("mijia_get_data_sources") => {
@@ -198,6 +264,9 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
                     "scope",
                     "omittedProperties",
                     "snapshotId",
+                    "historyArchive",
+                    "archiveUnavailable",
+                    "error",
                 ],
             );
             out["devices"] = rows(&data["devices"], signals);
@@ -207,8 +276,32 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
             );
         }
         Task::Tool("mijia_control_capabilities") => {
-            out = fields(data, &["count", "note", "localOnly", "truncated"]);
+            out = fields(
+                data,
+                &[
+                    "count",
+                    "allowedDevices",
+                    "note",
+                    "localOnly",
+                    "truncated",
+                    "complete",
+                    "error",
+                    "warnings",
+                    "diagnostics",
+                ],
+            );
             out["devices"] = rows(&data["devices"], capabilities);
+        }
+        Task::Climate => {
+            out = data.clone();
+            if let Some(devices) = out["devices"].as_array_mut() {
+                for d in devices {
+                    if let Some(fields) = d.as_object_mut() {
+                        fields.shift_remove("did");
+                        fields.shift_remove("model");
+                    }
+                }
+            }
         }
         Task::History(_) => {
             out = fields(

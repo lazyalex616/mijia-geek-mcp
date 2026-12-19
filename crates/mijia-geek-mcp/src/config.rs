@@ -32,8 +32,11 @@ pub fn parse(
         return Ok(Command::Version);
     }
     if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "help" | "list" | "schema"))
+        || args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         return Ok(Command::Help);
     }

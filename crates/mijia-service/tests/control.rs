@@ -28,6 +28,13 @@ const DEVICES: &[(&str, &str)] = &[
     ("audio", "xiaomi.wifispeaker.oh2p"),
     ("bath", "topwit.bhf_light.rz01"),
     ("water", "xiaomi.pet_waterer.70m2"),
+    ("pro", "chuangmi.camera.061a01"),
+    ("zoom", "xiaomi.camera.083ac1"),
+    ("max", "xiaomi.camera.pc02"),
+    ("bell", "midr.cateye.sd400"),
+    ("remote", "yeelink.remote.contrl"),
+    ("aux-hub", "xiaomi.gateway.hub1"),
+    ("unknown", "test.camera.unapproved"),
 ];
 
 impl Peer {
@@ -115,12 +122,148 @@ fn speaker() -> Vec<Value> {
         media,
     ]
 }
+
+fn choice(id: u32, name: &str, first: u8, labels: [&str; 3]) -> Value {
+    let mut p = prop(id, name, "uint8");
+    p["value-list"] = json!(
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| json!({"value": first as usize + i, "description": label}))
+            .collect::<Vec<_>>()
+    );
+    p
+}
+
+fn bounded(id: u32, name: &str, min: u32, max: u32) -> Value {
+    let mut p = prop(id, name, "uint8");
+    p["value-range"] = json!([min, max, 1]);
+    p
+}
+
+fn imaging(model: &str) -> Vec<Value> {
+    let flag = |id, name| prop(id, name, "bool");
+    let bell = model == "bell";
+    let mut fields = vec![
+        flag(1, "on"),
+        choice(
+            3,
+            "night-shot",
+            0,
+            if bell || model == "max" {
+                ["Off", "On", "Auto"]
+            } else {
+                ["On", "Off", "Auto"]
+            },
+        ),
+        flag(4, "time-watermark"),
+        prop(30, "recording-mode", "uint8"),
+        flag(31, "privacy"),
+    ];
+    if bell {
+        fields.extend([
+            flag(5, "image-distortion-correction"),
+            choice(7, "ringtone", 1, ["A", "B", "C"]),
+        ]);
+    } else {
+        fields.extend([
+            flag(6, "glimmer-full-color"),
+            flag(if model == "max" { 9 } else { 11 }, "human-tracking"),
+            flag(
+                if model == "max" { 13 } else { 14 },
+                "image-distortion-correction",
+            ),
+        ]);
+    }
+    match model {
+        "pro" => fields.extend([
+            flag(13, "hdr-mode"),
+            choice(15, "hdr-mode", 0, ["Off", "On", "Auto"]),
+        ]),
+        "max" => fields.extend([
+            flag(5, "wdr-mode"),
+            flag(11, "hdr-mode"),
+            bounded(20, "zoom-ratio", 10, 120),
+        ]),
+        "zoom" => fields.push(bounded(21, "zoom-ratio", 10, 90)),
+        _ => {}
+    }
+    let mut main = service(
+        2,
+        if bell {
+            "video-doorbell"
+        } else {
+            "camera-control"
+        },
+        &fields,
+    );
+    main["actions"] = json!([{"iid":1,"type":"urn:miot-spec-v2:action:remote-call:1","in":[]}]);
+    let mut services = vec![
+        main,
+        service(
+            if model == "max" { 4 } else { 3 },
+            "indicator-light",
+            &[flag(1, "on")],
+        ),
+        service(
+            6,
+            "speaker",
+            &[bounded(
+                if bell || model == "zoom" { 2 } else { 1 },
+                "volume",
+                0,
+                100,
+            )],
+        ),
+        service(8, "microphone", &[flag(1, "mute")]),
+    ];
+    if bell {
+        services.push(service(
+            9,
+            "receiver",
+            &[choice(1, "ringtone", 1, ["A", "B", "C"])],
+        ));
+        services.push(service(
+            12,
+            "ambient-light",
+            &[
+                flag(1, "on"),
+                choice(2, "brightness", 0, ["Low", "Medium", "High"]),
+            ],
+        ));
+    } else if model == "max" {
+        services.push(service(
+            29,
+            "filter-mode",
+            &[choice(1, "filter-mode", 0, ["Normal", "Nature", "Vivid"])],
+        ));
+    }
+    services
+}
+
 impl Models for Peer {
     fn definition(&self, urn: String) -> Operation<'_, Arc<Value>> {
         Box::pin(async move {
             let on = prop(1, "on", "bool");
             let services = match urn.rsplit(':').next().unwrap() {
                 "audio" => speaker(),
+                id @ ("pro" | "max" | "zoom" | "bell" | "unknown") => {
+                    let mut services = imaging(id);
+                    let night = &mut services[0]["properties"][1];
+                    match self.mode {
+                        "moved" => night["iid"] = json!(99),
+                        "changed_enum" => night["value-list"][1]["value"] = json!(7),
+                        "changed_type" => night["format"] = json!("uint16"),
+                        "changed_range" => {
+                            services[2]["properties"][0]["value-range"] = json!([0, 200, 1])
+                        }
+                        "readonly" => night["access"] = json!(["read"]),
+                        _ => {}
+                    }
+                    services
+                }
+                "remote" => vec![service(4, "settings", &[prop(1, "quick-mode", "bool")])],
+                "aux-hub" => vec![service(3, "indicator-light", &[on])],
                 "multi" => vec![
                     service(2, "switch", std::slice::from_ref(&on)),
                     service(3, "switch", &[on]),
@@ -384,4 +527,128 @@ async fn failures_do_not_retry_or_dispatch_remaining_scene() {
         assert_eq!(result["complete"], false);
         assert_eq!(p.sends(), 1);
     }
+}
+
+#[tokio::test]
+async fn local_imaging_candidates_are_model_specific_and_require_a_grant() {
+    let p = Peer::new("normal");
+    let inventory = p.inventory();
+    for (device, count) in [
+        ("pro", 8),
+        ("zoom", 7),
+        ("max", 10),
+        ("bell", 8),
+        ("aux-hub", 1),
+        ("remote", 1),
+        ("unknown", 0),
+    ] {
+        let result = capabilities(
+            &inventory,
+            &json!({}),
+            Some(p.as_ref()),
+            &json!({"device":device}),
+        )
+        .await
+        .unwrap();
+        let row = &result["devices"][0];
+        let fields = row["properties"].as_array().unwrap();
+        assert_eq!(fields.len(), count, "{device}: {fields:?}");
+        assert!(fields.iter().all(|f| f["allowed"] == true));
+        assert_eq!(row["actions"], json!([]));
+        if let Some(night) = fields.iter().find(|f| f["name"] == "night-shot") {
+            assert_eq!(
+                night["list"][0]["description"],
+                if matches!(device, "max" | "bell") {
+                    "Off"
+                } else {
+                    "On"
+                }
+            );
+        }
+    }
+    for mode in [
+        "moved",
+        "changed_enum",
+        "changed_type",
+        "readonly",
+        "no_grant",
+        "no_route",
+        "offline",
+        "wrong_hub",
+    ] {
+        let p = Peer::new(mode);
+        let result = p
+            .run(json!({"execute":true,"items":[set("bell","night-shot",json!(2))]}))
+            .await;
+        assert_eq!(result["complete"], false, "{mode}");
+        assert_eq!(p.sends(), 0);
+    }
+    let p = Peer::new("changed_range");
+    assert_eq!(
+        p.run(json!({"execute":true,"items":[set("max","speaker/volume",json!(20))]}))
+            .await["complete"],
+        false
+    );
+    assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test]
+async fn imaging_can_target_duplicate_hdr_and_chime_settings_by_address() {
+    let p = Peer::new("normal");
+    let result = p
+        .run(json!({"execute":true,"items":[
+            set("pro","2/13",json!(true)),
+            set("pro","2/15",json!(2)),
+            set("max","zoom-ratio",json!(120)),
+            set("zoom","2/21",json!(90)),
+            set("bell","receiver/ringtone",json!(1)),
+            set("bell","video-doorbell/ringtone",json!(3)),
+            set("remote","settings/quick-mode",json!(true)),
+            set("aux-hub","indicator-light/on",json!(false))
+        ]}))
+        .await;
+    assert_eq!(result["summary"], json!({"verified":8}), "{result}");
+    assert_eq!(result["items"][4]["siid"], 9);
+    assert_eq!(result["items"][5]["siid"], 2);
+    let track = set("max", "human-tracking", json!(true));
+    let scene = p
+        .run(json!({"scene":"test","items":[track],"execute":true}))
+        .await;
+    assert_eq!(scene["complete"], false);
+    assert_eq!(p.sends(), 8);
+    let single = p.run(json!({"items":[track]})).await;
+    assert_eq!(single["items"][0]["status"], "preview");
+    assert_eq!(p.sends(), 8);
+}
+
+#[tokio::test]
+async fn imaging_refuses_ambiguous_private_and_unsafe_commands() {
+    let p = Peer::new("normal");
+    for bad in [
+        set("pro", "hdr-mode", json!(true)),
+        set("pro", "2/13", json!(1)),
+        set("pro", "2/15", json!(true)),
+        set("max", "night-shot", json!(3)),
+        set("zoom", "zoom-ratio", json!(91)),
+        set("bell", "ringtone", json!(1)),
+        set("bell", "2/7", json!(0)),
+        set("bell", "speaker/volume", json!(0)),
+        set("max", "speaker/volume", json!(101)),
+        set("bell", "video-doorbell/on", json!(false)),
+        set("pro", "camera-control/on", json!(false)),
+        set("pro", "recording-mode", json!(2)),
+        set("max", "privacy", json!(false)),
+        set("max", "indicator-light/on", json!(false)),
+        set("bell", "microphone/mute", json!(true)),
+        set("zoom", "human-tracking", json!(false)),
+        set("unknown", "2/3", json!(2)),
+        json!({"device":"bell","action":"remote-call"}),
+    ] {
+        let result = p
+            .run(json!({"execute":true,"items":[set("a","on",json!(true)),bad]}))
+            .await;
+        assert_eq!(result["items"][1]["status"], "denied", "{bad}");
+        assert_eq!(result["items"][0]["status"], "skipped");
+    }
+    assert_eq!(p.sends(), 0);
 }

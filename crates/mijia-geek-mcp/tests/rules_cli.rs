@@ -210,6 +210,99 @@ fn help_version_and_session_controls_do_not_contact_the_server() {
 }
 
 #[test]
+fn discover_commands_and_schemas_without_opening_the_network_or_a_scene() {
+    let f = Fixture::new();
+    let local = |args: &[&str]| serde_json::from_str::<Value>(&f.run(args, None, true)).unwrap();
+    let page = local(&["list", "--offset", "1", "--limit", "2"]);
+    assert_eq!(page["commands"].as_array().unwrap().len(), 2);
+    assert_eq!(page["nextOffset"], 3);
+    let help = local(&["help", "ac", "--json"]);
+    assert_eq!(
+        help["writeRequired"],
+        json!(["device", "property", "value"])
+    );
+    assert_eq!(help["requiresExecute"], true);
+    assert_eq!(help["previewByDefault"], true);
+    assert_eq!(
+        local(&[
+            "ac",
+            "Studio",
+            "power",
+            "on",
+            "--execute",
+            "--help",
+            "--json"
+        ]),
+        help
+    );
+    let help = local(&["scene", "missing", "--execute", "--json", "--help"]);
+    assert_eq!(help["required"], json!(["name"]));
+    let help = local(&["rules", "push", "secret.rule", "--json", "--help"]);
+    assert_eq!(help["risk"], "rule-write");
+    assert_eq!(help["previewByDefault"], false);
+    let schema = local(&["schema", "mijia_climate", "--json"]);
+    assert_eq!(schema["name"], "mijia_climate");
+    assert_eq!(
+        schema["inputSchema"]["properties"]["execute"]["default"],
+        false
+    );
+    for args in [
+        &["list", "--limit", "0", "--json"][..],
+        &["list", "--offset", "-1", "--json"],
+        &["schema", "private-fixture-name", "--json"],
+        &["ac", "Studio", "mode", "auto", "--json"],
+        &["ac", "Studio", "--execute", "--json"],
+        &["devices", "--fields", "bad", "--json"],
+    ] {
+        let err = f.run(args, None, false);
+        assert!(!err.contains("private-fixture-name"));
+        let data = serde_json::from_str::<Value>(&err).unwrap();
+        assert_eq!(data["error"]["code"], "invalid_arguments");
+        assert!(data["error"]["hint"].is_string());
+    }
+}
+
+#[test]
+fn ac_uses_one_explicit_local_request_and_machine_errors_hide_remote_details() {
+    let f = Fixture::new();
+    for execute in [false, true] {
+        let mut args = vec!["ac", "Studio", "模式", "制冷", "--json"];
+        if execute {
+            args.push("--execute")
+        }
+        let status = if execute { "verified" } else { "preview" };
+        let data = json!({"route":"vrf_lan","localOnly":true,"execute":execute,"complete":true,
+            "count":1,"devices":[{"name":"Studio","online":true,"roomTemperature":19}],
+            "change":{"property":"mode","value":0,"status":status}});
+        let result = f.run(
+            &args,
+            Some((
+                "mijia_climate",
+                json!({"device":"Studio","property":"mode","value":0,"execute":execute}),
+                structured(data.clone()),
+            )),
+            true,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), data);
+    }
+    let err = f.run(
+        &["ac", "--json"],
+        Some((
+            "mijia_climate",
+            json!({}),
+            json!({
+        "isError":true,"content":[{"type":"text","text":"private-fixture-text"}]}),
+        )),
+        false,
+    );
+    assert!(!err.contains("private-fixture-text"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&err).unwrap()["error"]["code"],
+        "rejected"
+    );
+}
+
+#[test]
 fn local_scene_pins_addresses_and_does_not_import_execution_from_a_file() {
     let fixture = Fixture::new();
     let root = fixture.root.path();

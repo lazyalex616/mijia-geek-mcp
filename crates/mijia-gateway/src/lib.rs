@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod cloud;
+pub mod discovery;
 pub mod miot;
 pub mod protocol;
 pub mod reader;

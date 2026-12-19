@@ -91,6 +91,100 @@ fn explicit_control_and_report_requests() {
 }
 
 #[test]
+fn climate_accepts_canonical_names_and_explicit_localized_inputs() {
+    let request = |words: &[&str]| parse(words).unwrap().args;
+    assert_eq!(request(&["ac"]), json!({}));
+    assert_eq!(request(&["ac", "Study"]), json!({"device":"Study"}));
+    for (field, value, expected, n) in [
+        ("开关", "开", "power", json!(true)),
+        ("power", "off", "power", json!(false)),
+        ("模式", "制冷", "mode", json!(0)),
+        ("mode", "HEAT", "mode", json!(1)),
+        ("mode", "fan", "mode", json!(2)),
+        ("mode", "除湿", "mode", json!(3)),
+        ("fan", "自动", "fan", json!(0)),
+        ("fan", "low", "fan", json!(1)),
+        ("风速", "中风", "fan", json!(2)),
+        ("风速", "3", "fan", json!(3)),
+        ("temperature", "16.0", "temperature", json!(16)),
+        ("温度", "32", "temperature", json!(32)),
+    ] {
+        let mut args = json!({"device":"Studio","property":expected,"value":n,"execute":false});
+        assert_eq!(request(&["ac", "Studio", field, value]), args);
+        assert_eq!(request(&["ac", "Studio", field, value, "--dry-run"]), args);
+        args["execute"] = json!(true);
+        assert_eq!(request(&["ac", "Studio", field, value, "--execute"]), args);
+    }
+    for words in [
+        &["ac", "--execute"][..],
+        &["ac", "Studio", "--execute"],
+        &["ac", "Studio", "temperature", "15"],
+        &["ac", "Studio", "temperature", "33"],
+        &["ac", "Studio", "温度", "17.5"],
+        &["ac", "Studio", "mode", "auto"],
+        &["ac", "Studio", "mode", "自动"],
+        &["ac", "Studio", "fan", "4"],
+        &["ac", "Studio", "power", "toggle"],
+        &["ac", "Studio", "室内温度", "21"],
+        &["ac", "Studio", "fault", "0"],
+        &["ac", "Studio", "mode", "0", "--execute", "--dry-run"],
+        &["ac", "Studio", "fan", "auto", "--allow-ha"],
+        &["ac", "Studio", "--room", "Bedroom"],
+    ] {
+        assert!(parse(words).is_err(), "{words:?}");
+    }
+}
+
+#[test]
+fn ac_never_confirms_a_wrong_route_or_numeric_write() {
+    let request = parse(&["ac", "Studio", "temperature", "25", "--execute"])
+        .unwrap()
+        .args;
+    let response = json!({"route":"vrf_lan","localOnly":true,"complete":true,"execute":true,
+        "count":1,"devices":[{}],"change":{"status":"verified","property":"temperature","value":25.0,"actual":25}});
+    assert!(climate::verify(&request, &response).is_ok());
+    for (pointer, value) in [
+        ("/localOnly", json!(false)),
+        ("/route", json!("cloud")),
+        ("/execute", json!(false)),
+        ("/change/status", json!("preview")),
+        ("/change/property", json!("fan")),
+        ("/change/value", json!(24)),
+        ("/change/actual", json!(24)),
+    ] {
+        let mut invalid = response.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(matches!(
+            climate::verify(&request, &invalid),
+            Err(Error::Unknown(_))
+        ));
+    }
+}
+
+#[test]
+fn device_projections_and_capabilities_preserve_diagnostics() {
+    let fields = parse(&["devices", "--fields", "name, online"])
+        .unwrap()
+        .fields
+        .unwrap();
+    for list in ["name,,online", "name,name", "unknown"] {
+        assert!(parse(&["devices", "--fields", list]).is_err());
+    }
+    let data = json!({"count":1,"warnings":["issue"],"devices":[{"name":"Switcher","did":"id","error":"offline","online":false,
+        "properties":[{"list":[{"value":0}],"limits":{"only":false}}]}]});
+    assert_eq!(
+        display::project_devices(&data, &fields).unwrap(),
+        json!({"count":1,"warnings":["issue"],"devices":[{"name":"Switcher","error":"offline","online":false}]})
+    );
+    let view = display::compact(&data, &Task::Tool("mijia_control_capabilities"));
+    assert_eq!(
+        view["devices"][0]["properties"],
+        data["devices"][0]["properties"]
+    );
+    assert_eq!(view["warnings"], json!(["issue"]));
+}
+
+#[test]
 fn lights_never_merge_stale_cloud_or_missing_values_into_off() {
     let d = |name: &str, val: Value, stale: bool, source: &str| {
         json!({"name":name,"online":true,

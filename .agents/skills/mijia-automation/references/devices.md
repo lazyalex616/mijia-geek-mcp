@@ -12,3 +12,5 @@
 - 设备同名用 `房间/名称` 或 DID 区分。`mijia_get_device` 可按能力名过滤，遇到多个匹配服务请查看 `siid`、`piid`、`aiid` 和 `eiid`，不要依赖数组顺序。
 - `mijia_device_preferences` 的 `list`、`set_device`、`set_group` 和 `delete_group` 用于当前中枢的本地偏好。别名和组不改米家设备。只在用户要求时改变偏好。管理静态组使用 `dids`，动态组使用 `filter`。收藏使用显式 `favorite` 布尔值。成员缺失时不自动替换。
 - 一般健康检查用 `mijia_health_check`，需要关注运行中的自动化时使用 `enabledOnly=true`。默认不检查备份。`complete=false` 表示有数据未读全。`quietGraphs` 不能当作执行失败。优先说明受影响的设备、规则及卡片角色。
+
+用 `mijia devices --fields name,roomName,online` 缩小结果。遥控器的 quick-mode 和中枢本身的 indicator-light/on 只表示各自的设置。中央空调内机另用 `mijia ac` 查询。布尔故障信号为真但没有数字故障码时要保留原始信号，不从工作状态猜故障原因。

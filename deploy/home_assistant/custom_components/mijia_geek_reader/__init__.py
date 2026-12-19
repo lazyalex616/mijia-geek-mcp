@@ -103,6 +103,17 @@ class ReaderView(HomeAssistantView):
         self.source = Source(hass, cfg["hub_ip"], str(cfg["hub_did"]), Entities(hass))
         if cfg.get("control_key"):
             self.source.enable_controls(cfg["controls"])
+        self.vrf = None
+        if cfg.get("vrf"):
+            from .vrf import Vrf
+
+            def entries():
+                # Resolve only already loaded instances, also after an HA reload.
+                import sys
+                module = sys.modules.get("custom_components.xiaomi_miot.core.hass_entry")
+                return module.HassEntry.ALL.values() if module else ()
+
+            self.vrf = Vrf(hass, cfg["vrf"], entries)
         self.events = Events(self.source)
         self.slots = asyncio.Semaphore(6)
 
@@ -127,8 +138,15 @@ class ReaderView(HomeAssistantView):
                     result["subscriptions"] = len(self.events.registered)
                 elif op == "read":
                     result = await self.source.read(command["items"], command.get("allowHa") is True)
+                elif op == "vrf_read" and self.vrf is not None:
+                    result = await self.vrf.read(command.get("did"))
                 elif op == "control":
-                    result = await self.source.control(command)
+                    if str(command.get("did", "")).startswith("proxy."):
+                        result = {"status": "rejected"}
+                        if self.vrf is not None and self.source.permits(command):
+                            result = await self.vrf.control(command)
+                    else:
+                        result = await self.source.control(command)
                 elif op == "events":
                     cursor = command.get("cursor", "")
                     if not isinstance(cursor, str) or len(cursor) > 100:

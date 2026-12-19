@@ -4,13 +4,13 @@
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![MCP](https://img.shields.io/badge/MCP-46_tools-6366f1)](#mcp-工具列表)
+[![MCP](https://img.shields.io/badge/MCP-47_tools-6366f1)](#mcp-工具列表)
 [![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-本分支使用 Rust 实现全部 46 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
+本分支使用 Rust 实现全部 47 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -50,6 +50,26 @@ cargo build --release --locked -p mijia-geek-mcp
 - [部署指南](deploy/README.md)涵盖 Docker、本机常驻、升级、回退及客户端示例。
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
+
+## 0.5.1 多联机与命令发现
+
+`mijia ac` 通过 [HA 适配器](deploy/home_assistant/README.md#local-vrf) 已有的二级网关连接读取已绑定内机。每台显示电源、模式、设定温度、风速、室温与故障值。内机单独列出，极客版的原始设备清单和规则卡片保持原样。
+
+```sh
+mijia list --limit 8 --offset 0
+mijia help ac --json
+mijia schema mijia_climate
+mijia devices --fields name,roomName,online
+mijia ac
+mijia ac 主卧
+mijia ac 主卧 温度 26 --dry-run
+mijia ac 主卧 模式 制冷 --dry-run
+mijia ac 主卧 风速 自动 --dry-run
+```
+
+预览确认后按授权用 `--execute` 替换 `--dry-run`。一次只改一台的一个属性，回执不明确时先重新读取，禁止自动补发。配对和授权依旧独立于 CLI。摄像机、门铃、遥控器快捷模式和中枢指示灯通过现有 `capabilities` 和 `set` 操作。具体型号与限制见[摄像机说明](deploy/camera.md)。
+
+精简 MCP 的 8 项只读工具保持不变。在 `/mcp/control` 或完整 `/mcp` 使用 `mijia_climate`。0.6.0 的[原生发现研究](docs/native-mips-discovery.md)目前仅有离线匹配器。
 
 ## 0.5.0 本地控制与 0.4.1 查询改进
 
@@ -120,7 +140,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## MCP 工具列表
 
-共 46 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
+共 47 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
 
 <details>
 <summary><b>展开完整工具列表</b></summary>
@@ -206,13 +226,17 @@ off set 客厅吸顶灯 2/1 = false
       <td>按设备、服务、属性和变量标识比较快照</td>
     </tr>
     <tr>
-      <td rowspan="2">本地控制</td>
+      <td rowspan="3">本地控制</td>
       <td><code>mijia_control_capabilities</code></td>
       <td>按设备、规格、路由和授权查看本地控制资格</td>
     </tr>
     <tr>
       <td><code>mijia_control</code></td>
       <td>预览或执行单项、批量、临时场景，逐项返回回执和属性读回</td>
+    </tr>
+    <tr>
+      <td><code>mijia_climate</code></td>
+      <td>按已验证的 VRF 二级网关列出内机、读取状态、预览和写入指定属性</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

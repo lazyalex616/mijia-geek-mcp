@@ -71,6 +71,64 @@ fn property(model: &str, service: &str, name: &str) -> Option<Rule> {
     })
 }
 
+// These settings share names across unrelated services. Require the actual
+// typed address as well as the model, so an updated spec cannot silently
+// redirect an existing grant (notably the two HDR ports and two chimes).
+fn paired_settings(model: &str, port: &Value) -> Option<Rule> {
+    const PRO: &str = "chuangmi.camera.061a01";
+    const ZOOM: &str = "xiaomi.camera.083ac1";
+    const MAX: &str = "xiaomi.camera.pc02";
+    const BELL: &str = "midr.cateye.sd400";
+
+    let field = (port["serviceName"].as_str()?, port["name"].as_str()?);
+    let address = (port["siid"].as_u64()?, port["piid"].as_u64()?);
+    let dtype = port["dtype"].as_str()?;
+    // Keep the model's actual labels. The on/off codes for night vision
+    // are reversed on some devices. Do not translate labels to constants.
+    let choices = |codes: &[u64]| {
+        let list = port["list"].as_array()?;
+        (list.len() == codes.len() && codes.iter().all(|c| list.iter().any(|v| v["value"] == *c)))
+            .then_some(Rule::Modes)
+    };
+    let numeric = |min: i64, max: i64| {
+        let range = &port["range"];
+        (range["min"] == min && range["max"] == max && range["step"] == 1)
+            .then_some(Rule::Number(min.max(1), max))
+    };
+
+    match (model, field, address, dtype) {
+        (PRO | ZOOM | MAX, ("camera-control", "night-shot"), (2, 3), "uint8")
+        | (BELL, ("video-doorbell", "night-shot"), (2, 3), "uint8")
+        | (PRO, ("camera-control", "hdr-mode"), (2, 15), "uint8")
+        | (MAX, ("filter-mode", "filter-mode"), (29, 1), "uint8")
+        | (BELL, ("ambient-light", "brightness"), (12, 2), "uint8") => choices(&[0, 1, 2]),
+        (BELL, ("video-doorbell", "ringtone"), (2, 7), "uint8")
+        | (BELL, ("receiver", "ringtone"), (9, 1), "uint8") => choices(&[1, 2, 3]),
+        (PRO | ZOOM | MAX, ("camera-control", "time-watermark"), (2, 4), "bool")
+        | (PRO | ZOOM | MAX, ("camera-control", "glimmer-full-color"), (2, 6), "bool")
+        | (PRO, ("camera-control", "hdr-mode"), (2, 13), "bool")
+        | (MAX, ("camera-control", "hdr-mode"), (2, 11), "bool")
+        | (MAX, ("camera-control", "wdr-mode"), (2, 5), "bool")
+        | (PRO | ZOOM, ("camera-control", "image-distortion-correction"), (2, 14), "bool")
+        | (MAX, ("camera-control", "image-distortion-correction"), (2, 13), "bool")
+        | (BELL, ("video-doorbell", "image-distortion-correction"), (2, 5), "bool")
+        | (BELL, ("video-doorbell", "time-watermark"), (2, 4), "bool")
+        | (BELL, ("ambient-light", "on"), (12, 1), "bool")
+        | ("yeelink.remote.contrl", ("settings", "quick-mode"), (4, 1), "bool")
+        | ("xiaomi.gateway.hub1", ("indicator-light", "on"), (3, 1), "bool") => Some(Rule::Bool),
+        // Tracking can move a lens. Exclude it from every scene, including
+        // saved scenes that happen to contain just one command.
+        (PRO | ZOOM, ("camera-control", "human-tracking"), (2, 11), "bool")
+        | (MAX, ("camera-control", "human-tracking"), (2, 9), "bool") => Some(Rule::Single),
+        (ZOOM, ("camera-control", "zoom-ratio"), (2, 21), "uint8") => numeric(10, 90),
+        (MAX, ("camera-control", "zoom-ratio"), (2, 20), "uint8") => numeric(10, 120),
+        // Do not permit silent volume on a doorbell or camera.
+        (PRO | MAX, ("speaker", "volume"), (6, 1), "uint8")
+        | (ZOOM | BELL, ("speaker", "volume"), (6, 2), "uint8") => numeric(0, 100),
+        _ => None,
+    }
+}
+
 pub(super) fn rule(model: &str, port: &Value) -> Option<Rule> {
     let service = port["serviceName"].as_str()?;
     let name = port["name"].as_str()?;
@@ -91,7 +149,7 @@ pub(super) fn rule(model: &str, port: &Value) -> Option<Rule> {
     if !contains(port, "write") || !contains(port, "read") || port.get("typeError").is_some() {
         return None;
     }
-    let rule = property(model, service, name)?;
+    let rule = property(model, service, name).or_else(|| paired_settings(model, port))?;
     match rule {
         Rule::OffOnly | Rule::Bool | Rule::Single if port["dtype"] != "bool" => None,
         Rule::Modes if !port["list"].as_array().is_some_and(|l| !l.is_empty()) => None,

@@ -34,7 +34,7 @@ impl Profile {
         }
         match self {
             Self::Lite => false,
-            Self::Control => matches!(tool, "control_capabilities" | "control"),
+            Self::Control => matches!(tool, "control_capabilities" | "control" | "climate"),
             Self::Camera => matches!(tool, "camera_ptz" | "camera_presets" | "calibrate_camera"),
             Self::Automation => matches!(
                 tool,

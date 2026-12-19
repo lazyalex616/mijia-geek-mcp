@@ -1,6 +1,7 @@
 //! Fail-closed local controls. Resolve and validate the entire plan before
 //! handing an opaque command to the independently paired control channel.
 
+pub mod climate;
 mod dispatch;
 mod policy;
 

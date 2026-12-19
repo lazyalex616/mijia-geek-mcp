@@ -121,7 +121,10 @@ impl LocalReader {
         })
     }
     async fn call(&self, query: Value) -> Result<Value> {
-        if !matches!(query["op"].as_str(), Some("routes" | "read" | "events")) {
+        if !matches!(
+            query["op"].as_str(),
+            Some("routes" | "read" | "events" | "vrf_read")
+        ) {
             return Err(INVALID);
         }
         self.exchange(query, &self.request, REQUEST).await

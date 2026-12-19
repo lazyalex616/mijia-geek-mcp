@@ -273,7 +273,7 @@ impl Operations {
                 .disconnect()
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
-            "mijia_control_capabilities" | "mijia_control" => {
+            "mijia_climate" | "mijia_control_capabilities" | "mijia_control" => {
                 self.device_control(name, &args).await
             }
             "mijia_device_preferences" => self.preferences(&args).await,
@@ -335,6 +335,9 @@ impl Operations {
         let _guard = self.connections.writer().lock().await;
         if !Arc::ptr_eq(&session, &self.connected()?) {
             return Err(Error::Conflict("gateway session changed"));
+        }
+        if name == "mijia_climate" {
+            return control::climate::run(&session.inventory, reader, args).await;
         }
         let result = control::control(
             &session.inventory,

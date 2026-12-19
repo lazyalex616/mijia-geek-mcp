@@ -5922,6 +5922,106 @@
       "execution": {
         "taskSupport": "forbidden"
       }
+    },
+    {
+      "name": "mijia_climate",
+      "title": "本地多联机控制",
+      "description": "通过已配对的 VRF 二级网关直读空调内机。只传 device 查询。控制需要 device、property 和 value，默认预览。仅在用户明确要求时 execute=true。禁止推断自动模式，不回退小米云。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "device": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "唯一内机名或精确简称。省略时列出所有绑定内机。"
+          },
+          "property": {
+            "type": "string",
+            "enum": [
+              "power",
+              "mode",
+              "temperature",
+              "fan"
+            ]
+          },
+          "value": {
+            "type": [
+              "boolean",
+              "number"
+            ],
+            "description": "开关布尔值。目标温度 16–32 整度。模式 0 制冷、1 制热、2 送风、3 除湿。风速 0 自动、1 低、2 中、3 高。"
+          },
+          "execute": {
+            "type": "boolean",
+            "default": false,
+            "description": "显式执行单属性控制，失败后切勿盲目重试。"
+          }
+        },
+        "additionalProperties": false,
+        "dependencies": {
+          "property": [
+            "device",
+            "value"
+          ],
+          "value": [
+            "property",
+            "device"
+          ]
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "route": {
+            "type": "string",
+            "enum": [
+              "vrf_lan"
+            ]
+          },
+          "localOnly": {
+            "type": "boolean"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "execute": {
+            "type": "boolean"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "change": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "route",
+          "localOnly",
+          "devices",
+          "count",
+          "execute",
+          "complete"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
     }
   ]
 }

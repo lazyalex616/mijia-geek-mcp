@@ -16,6 +16,11 @@ use rmcp::{
 };
 use serde_json::Value;
 
+/// Offline inspection of the exact compiled schema. No transport or authentication.
+pub fn tool_definition(name: &str) -> Option<Value> {
+    serde_json::to_value(&crate::catalog::contract(name).ok()?.definition).ok()
+}
+
 /// The file client shares an existing session. Keep one-time codes out of
 /// command arguments and leave disconnects to the interactive MCP client.
 pub fn require_callable(name: &str) -> std::result::Result<(), &'static str> {

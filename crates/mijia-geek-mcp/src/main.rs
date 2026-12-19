@@ -12,51 +12,74 @@ mod vision;
 use config::Command;
 use std::process::ExitCode;
 
+fn report_error(json: bool, reason: &'static str, runtime: Option<&std::io::Error>) -> ExitCode {
+    if json {
+        // Never echo argument values, account data or untrusted server error text.
+        use mijia_service::Error;
+        let inner = runtime
+            .and_then(std::io::Error::get_ref)
+            .and_then(|e| e.downcast_ref::<Error>());
+        let help = "Inspect mijia help COMMAND --json or mijia schema TOOL";
+        let verify = "Inspect the original device or rule before another write. Do not replay";
+        let connection = "Check the CLI profile, mijia status and mijia version";
+        let (code, message, hint) = match inner {
+            Some(
+                Error::Unknown(_) | Error::Partial(_) | Error::Reconciled(_) | Error::Blocked(_),
+            ) => ("uncertain_write", "Write needs reconciliation", verify),
+            Some(Error::Invalid(message)) => ("invalid_input", *message, help),
+            Some(Error::Unavailable(message)) => ("unavailable", *message, connection),
+            Some(Error::Storage(message)) => (
+                "storage",
+                *message,
+                "Check permissions on the private state directory",
+            ),
+            Some(Error::Conflict(message)) => ("conflict", *message, verify),
+            Some(Error::Protocol(message)) => ("invalid_response", *message, connection),
+            Some(Error::Timeout(_) | Error::Busy(_)) => {
+                ("timeout_or_busy", "Request could not be completed", verify)
+            }
+            Some(Error::Disconnected | Error::LoginRejected | Error::Replaced) => {
+                ("session", "Gateway session unavailable", connection)
+            }
+            Some(Error::NotSent(_)) => ("not_sent", "Operation was not sent", connection),
+            Some(_) => ("rejected", "Operation or parameters were rejected", help),
+            None if runtime.is_some() => ("runtime", "Failed to run command", connection),
+            None => ("invalid_arguments", reason, help),
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({"error":{"code":code,"message":message,"hint":hint}})
+        );
+    } else if let Some(error) = runtime {
+        eprintln!("MCP: {error}");
+    } else {
+        eprintln!("{reason}");
+    }
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() && profile::is_alias() {
         args.push("--help".into());
     }
+    let json = args.iter().any(|a| a == "--json");
     match config::parse(&args, |key| std::env::var(key).ok()) {
-        Err(reason) => {
-            eprintln!("{reason}");
-            return ExitCode::FAILURE;
-        }
+        Err(reason) => return report_error(json, reason, None),
+        Ok(Command::Version) if json => println!(
+            "{}",
+            serde_json::json!({"version":env!("CARGO_PKG_VERSION")})
+        ),
         Ok(Command::Version) => println!("{}", env!("CARGO_PKG_VERSION")),
-        Ok(Command::Help) => println!(concat!(
-            "mijia-geek-mcp [--http | --env-file PATH --http | --version | --help]\n",
-            "mijia-geek-mcp status | version | doctor [--with-readings] | sources\n",
-            "mijia-geek-mcp devices [--room NAME] [--category KIND] [--query TEXT] [--online|--offline]\n",
-            "mijia-geek-mcp lights [--on|--off] [--room NAME] [--fresh]\n",
-            "mijia-geek-mcp get DEVICE [PROPERTY...] [--fresh] [--allow-ha]\n",
-            "mijia-geek-mcp snapshot [--room NAME] [--issues] [--fresh] | compare BEFORE AFTER\n",
-            "mijia-geek-mcp history DEVICE [PROPERTY] [--days N|--minutes N] [--limit N]\n",
-            "mijia-geek-mcp rules trace NAME_OR_ID [--minutes N] [--limit N]\n",
-            "mijia-geek-mcp capabilities [DEVICE] [--refresh]\n",
-            "mijia-geek-mcp set DEVICE PROPERTY VALUE | action DEVICE ACTION [ARG...]\n",
-            "mijia-geek-mcp batch JSON_ARRAY_OR_FILE | scene NAME [JSON_ARRAY_OR_FILE]\n",
-            "mijia-geek-mcp scene save NAME JSON_ARRAY_OR_FILE | scene list\n",
-            "Device control defaults to --dry-run. Only --execute can send commands. Scene save only previews.\n",
-            "The commands above accept --json (structured) or --verbose (full). Use --version for local version.\n",
-            "mijia-geek-mcp rules pull [ID...] [--dir PATH]\n",
-            "mijia-geek-mcp rules status [--dir PATH]\n",
-            "mijia-geek-mcp rules push FILE... [--dry-run]\n",
-            "mijia-geek-mcp rules call TOOL [JSON]\n",
-            "mijia-geek-mcp rules check [ID...]\n",
-            "Pull keeps files whose rule bodies differ from the hub. Review those edits before syncing.\n",
-            "Use mijia_auth and mijia_disconnect in your MCP client. Neither is available via rules call.\n",
-            "Default: stdio, offline. MIJIA_LIVE_GATEWAY=1 allows explicit gateway login.\n",
-            "Optional automatic login requires MIJIA_AUTO_LOGIN=1 and a private MIJIA_ACCOUNT_FILE.\n",
-            "Hub writes require GATEWAY_URL and a verified MIJIA_TRUSTED_HUB_DID.\n",
-            "With --env-file, set these options in the file. Supply a fresh login code only to mijia_auth.\n",
-            "Client and file commands use OH_MY_SAGE_URL and OH_MY_SAGE_TOKEN."
-        )),
+        Ok(Command::Help) => match cli::discover::render(&args) {
+            Ok(doc) => println!("{doc}"),
+            Err(message) => return report_error(json, message, None),
+        },
         Ok(command) => {
             let result = tokio::runtime::Runtime::new()
                 .and_then(|runtime| runtime.block_on(bootstrap::run(command)));
             if let Err(error) = result {
-                eprintln!("MCP: {error}");
-                return ExitCode::FAILURE;
+                return report_error(json, "", Some(&error));
             }
         }
     }

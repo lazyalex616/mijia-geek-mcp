@@ -1,12 +1,14 @@
 ---
 name: mijia-automation
-description: 米家、中枢、智能家居、设备控制、房间灯光、历史状态、极客版自动化、场景、变量、故障与摄像机。优先使用本机 mijia CLI，复用现有服务。
+description: 米家、海尔中央空调、VRF、多联机、中枢、智能家居、设备控制、房间灯光、历史状态、极客版自动化、场景、变量、故障与摄像机。优先使用本机 mijia CLI，复用现有服务。
 metadata:
   author: oh-my-sage
-  version: "0.5.0"
+  version: "0.5.1"
 ---
 
 # 米家
+
+命令不熟悉时，用 `mijia list --limit 10`、`mijia help ac --json` 或 `mijia schema mijia_climate` 离线查参数。
 
 1. 优先运行 `mijia status`，复用已连接的服务。只安装了原生长命令时可用 `mijia-geek-mcp`。先读相关主题，按任务获取最少量数据。默认紧凑输出，--json 保留完整结构。
 2. CLI 缺失时再用精简 MCP，先 `mijia_status`。认证恢复期间等待并复查，不主动断开或新建网关会话。不要打印凭据或把登录码放入命令行。
@@ -14,6 +16,7 @@ metadata:
 
 | 任务 | 按需读取 |
 |---|---|
+| 空调、调温、模式、风速、VRF | [中央空调](references/climate.md) |
 | 设备、在线、房间、快照 | [设备](references/devices.md) |
 | 灯光、开关、音箱、临时场景、批量控制 | [本地控制](references/control.md) |
 | 历史、规则为什么执行 | [历史与轨迹](references/history.md) |

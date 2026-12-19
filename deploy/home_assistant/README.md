@@ -54,3 +54,17 @@ Back up the component and both private files first. Add the same two fields to e
 Activate the HA update before the NAS replacement. Controls wait 61 seconds after component startup to expire old packets. Read APIs stay available. Verify `mijia sources`, `mijia capabilities` and dry runs first. A supported address is a candidate until verified with authorized hardware. Heating may only be turned off. Plug operations require a single target. The local action channel does not guarantee downstream media content is offline. Missing acknowledgement stops the remaining batch. Read back state before deciding how to recover.
 
 To disable controls, restore the previous NAS pairing and image. The new component remains compatible with old read-only clients. Restore its local pairing and component backup during an authorized maintenance window.
+
+## Local VRF
+
+0.5.1 can reuse a loaded Xiaomi Miot community integration (checked against 1.1.4) for `090615.gateway.ktvrf` with `090615.aircondition.ktf` indoor units. The service never calls the HA climate platform, an account client, a cloud property API or a generic gateway power switch. It requires an authenticated Geek Edition gateway session with a unique matching VRF parent and separately pinned local bindings. Configuration and device availability of the installed integration can still depend on its own authorization.
+
+Add `vrf` to the HA pairing file only. Use the existing parent, LAN address, exact child identifiers, names and rooms from a verified inventory. Do not infer or construct identifiers from names. This synthetic example only demonstrates the shape.
+
+```json
+{"vrf":{"parent":"123","host":"192.0.2.7","units":[{"did":"proxy.123.1","name":"Study AC","roomName":"Study"}]}}
+```
+
+Both control lists must contain the same explicit child addresses for allowed writes. Power is 2/1 (bool), mode 2/2 (0 cool, 1 heat, 2 fan, 3 dry), target temperature 2/4 (16–32 °C, whole degrees) and fan speed 3/2 (0 auto, 1 low, 2 medium, 3 high). Fault 2/3 and room temperature 4/2 are read-only. Use `mijia ac` to inspect units, then `mijia ac "Study AC" temperature 26 --dry-run`. No change is issued without explicit execution. Receipt verification and a separate local read are required. A timeout after dispatch is ambiguous. The adapter sends once and never retries a write.
+
+New camera, doorbell and auxiliary settings also require explicit property grants in both private files. Do not include any device keys or account tokens. Preserve prior bindings, back up both sides and check the configuration before activating the HA update. Keep automatic camera positioning independent of these settings.

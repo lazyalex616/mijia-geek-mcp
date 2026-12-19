@@ -18,7 +18,8 @@ impl Contract {
     pub fn mutating(&self, args: &Value) -> bool {
         if matches!(
             self.definition.name.as_ref(),
-            "mijia_control"
+            "mijia_climate"
+                | "mijia_control"
                 | "mijia_calibrate_camera"
                 | "mijia_camera_ptz"
                 | "mijia_camera_presets"
@@ -67,7 +68,7 @@ fn compile() -> Result<Catalog, ErrorData> {
             return Err(broken());
         }
     }
-    if entries.len() != 46 {
+    if entries.len() != 47 {
         return Err(broken());
     }
     Ok(Catalog {

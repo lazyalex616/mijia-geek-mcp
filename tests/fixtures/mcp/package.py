@@ -36,7 +36,7 @@ def check(exchange, version, build, mode):
     rpc("notifications/initialized", {}, True)
     tools = rpc("tools/list", {})["tools"]
     reference = {item["name"]: item for item in source("catalog.json")["tools"]}
-    assert len(tools) == len(reference) == len({item["name"] for item in tools}) == 46
+    assert len(tools) == len(reference) == len({item["name"] for item in tools}) == 47
     for item in tools:
         for key in ("title", "description", "annotations", "inputSchema", "outputSchema"):
             assert item[key] == reference[item["name"]][key], (item["name"], key)
@@ -59,7 +59,7 @@ def check(exchange, version, build, mode):
         assert call("graph_draft_append", draftId=draft, nodes=[node])["appended"] == expected
     assert call("graph_draft_status", draftId=draft)["nodeCount"] == 1
     assert call("graph_draft_discard", draftId=draft)["discarded"]
-    print(f"{mode} {version}: 46 tools, disconnected calls, validation and isolated drafts accepted")
+    print(f"{mode} {version}: 47 tools, disconnected calls, validation and isolated drafts accepted")
 
 
 def lines(stream):
@@ -122,7 +122,7 @@ def http_session(port, version, build):
     request("HEAD", "/healthz", 200)
     check(lambda frame: request("POST", "/mcp", 200 if "id" in frame else 202, frame), version, build, "http")
     request("DELETE", "/mcp", 202)
-    for profile, extra in [("lite", set()), ("control", {"control", "control_capabilities"}),
+    for profile, extra in [("lite", set()), ("control", {"control", "control_capabilities", "climate"}),
                            ("camera", {"camera_ptz", "camera_presets", "calibrate_camera"}),
                            ("automation", None)]:
         path = "/mcp/" + profile
@@ -137,7 +137,7 @@ def http_session(port, version, build):
             assert "patch_graph" in names and "control" not in names
         else:
             assert names == lite | extra
-        for blocked in ["disconnect", "call_api", "auth"] + (["control"] if profile != "control" else []):
+        for blocked in ["disconnect", "call_api", "auth"] + (["control","climate"] if profile != "control" else []):
             result = request("POST", path, 200, dict(jsonrpc="2.0", id=3, method="tools/call",
                              params={"name": "mijia_" + blocked, "arguments": {}}))
             assert "error" in result, result

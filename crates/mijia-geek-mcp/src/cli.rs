@@ -1,5 +1,7 @@
 //! A short-lived client of the existing server. Never start a gateway session here.
+mod climate;
 mod control;
+pub(crate) mod discover;
 mod display;
 #[cfg(test)]
 mod tests;
@@ -17,6 +19,7 @@ enum Task {
     History(Option<String>),
     Trace(String),
     Control { save: Option<String> },
+    Climate,
     Scenes,
     Version,
     Doctor,
@@ -28,6 +31,7 @@ pub struct Command {
     args: Value,
     json: bool,
     verbose: bool,
+    fields: Option<Vec<String>>,
 }
 
 fn number(value: &str, max: u64) -> Parsed<u64> {
@@ -55,6 +59,7 @@ impl Command {
         let mut execute = None;
         let mut json = false;
         let mut verbose = false;
+        let mut fields = None;
         let mut iter = rest.iter();
         while let Some(arg) = iter.next() {
             let mut next = || {
@@ -72,8 +77,12 @@ impl Command {
                     verbose = true;
                     continue;
                 }
+                "--fields" if verb == "devices" && fields.is_none() => {
+                    fields = Some(display::device_fields(next()?)?);
+                    continue;
+                }
                 "--dry-run" | "--execute"
-                    if matches!(verb, "set" | "action" | "batch" | "scene")
+                    if matches!(verb, "set" | "action" | "batch" | "scene" | "ac")
                         && execute.is_none() =>
                 {
                     execute = Some(arg == "--execute");
@@ -178,6 +187,10 @@ impl Command {
                 Task::History(props.first().map(|v| v.to_string()))
             }
             ("trace", [rule]) => Task::Trace(rule.to_string()),
+            ("ac", _) => {
+                args = climate::parse(&names, execute)?;
+                Task::Climate
+            }
             ("scene", ["list"]) if execute.is_none() => Task::Scenes,
             ("set" | "action" | "batch" | "scene", _) => {
                 let (request, save) = control::parse(verb, &names, execute)?;
@@ -191,6 +204,7 @@ impl Command {
             args,
             json,
             verbose,
+            fields,
         }))
     }
 
@@ -272,9 +286,13 @@ impl Command {
                 "mijia_trace"
             }
             Task::Control { .. } => "mijia_control",
+            Task::Climate => "mijia_climate",
             _ => unreachable!("local or metadata command"),
         };
         let mut data = client.call(tool, args).await?;
+        if let Task::Climate = self.task {
+            climate::verify(&self.args, &data)?;
+        }
         if let Task::Control { save } = &self.task {
             control::verify(&self.args, &data)?;
             if let Some(name) = save
@@ -288,7 +306,9 @@ impl Command {
     }
 
     fn print(&self, data: &Value) -> Result<()> {
-        let value = if let Task::Lights(filter) = self.task {
+        let value = if let Some(keys) = &self.fields {
+            display::project_devices(data, keys)?
+        } else if let Task::Lights(filter) = self.task {
             display::lights(data, filter, self.verbose || self.json)?
         } else if self.json || self.verbose {
             data.clone()
@@ -301,6 +321,9 @@ impl Command {
             println!("{value}");
         }
         match self.task {
+            Task::Climate if data["complete"] != true => Err(Error::Conflict(
+                "incomplete local AC result, inspect the device before making changes",
+            )),
             Task::Control { .. } if data["complete"] != true => Err(Error::Conflict(
                 "device control incomplete; inspect each item before retrying",
             )),

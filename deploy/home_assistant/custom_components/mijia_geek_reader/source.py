@@ -93,6 +93,13 @@ class Source:
             raise ValueError("Duplicate control address")
         self._allowed = addresses
 
+    def permits(self, command):
+        try:
+            target = {k: v for k, v in command.items() if k not in ("op", "time", "value", "in")}
+            return self._address(target) in self._allowed
+        except (ValueError, KeyError, TypeError):
+            return False
+
     async def control(self, command):
         """Only invoke the verified local MIPS instance. Never use generic routing."""
         denied, unknown = {"status": "rejected"}, {"status": "uncertain"}

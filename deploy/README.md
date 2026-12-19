@@ -252,6 +252,10 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 `mijia_trace` 接收 `id`，默认查看最近 60 分钟、最多 100 条日志。`history.events` 按已记录的输入、连线和回执展示。`current.conditions`、`blockingCards`、`unknownCards` 和 `comparisons` 只解释当前状态。规则版本在读取中变更会中止拼接。不能仅凭当前条件还原完整历史、判断设备执行失败或触发补偿动作。
 
+## Command discovery
+
+`mijia list --limit 10 --offset 0` returns a compact page. Use `mijia help ac --json`, `mijia ac --help --json` or `mijia schema mijia_climate` offline before choosing a command. `mijia devices --fields name,roomName,online` limits each returned row. Keep stderr distinct from stdout, inspect the process exit status and preserve partial results. JSON error codes, messages and hints contain no rejected user input. Discovery and previews never imply permission to execute.
+
 ## CLI and MCP profiles
 
 Place the executable on PATH as `mijia` or use its full name. Client commands use `OH_MY_SAGE_URL` (the full `/mcp` URL) and `OH_MY_SAGE_TOKEN` from a private process environment. Do not pass credentials on the command line. `mijia version` compares the remote catalog with the client build. A deliberately limited endpoint will report missing tools. Use `--json` for structured results or `--verbose` for expanded formatting.
@@ -261,7 +265,7 @@ The short alias also supports an opt-in local profile when both environment vari
 | HTTP path | Tools |
 |---|---|
 | `/mcp/lite` | Status, devices, properties, snapshot, health, rule list, rule read and rule query |
-| `/mcp/control` | Lite plus local capabilities and control |
+| `/mcp/control` | Lite plus local capabilities, control and VRF climate |
 | `/mcp/automation` | Lite plus rule and variable management and diagnostics |
 | `/mcp/camera` | Lite plus three camera tools |
 | `/mcp` | Full catalog, CLI and compatibility |
