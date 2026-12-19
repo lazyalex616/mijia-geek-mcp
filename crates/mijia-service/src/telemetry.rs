@@ -48,6 +48,108 @@ fn failed(code: &str, now: u64) -> Value {
     json!({"error":code,"source":"unavailable","readAt":now,"stale":true})
 }
 
+// Some HA sensors expose the translated state label. Only a unique, declared
+// description can map it back to a native enum code. Never guess by list index.
+fn cached_enum(row: &Value) -> Option<Value> {
+    if row["source"] != "ha_cache" || matches!(row["dtype"].as_str(), Some("string" | "hex")) {
+        return None;
+    }
+    let label = row["value"].as_str()?.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let mut matches = row["list"].as_array()?.iter().filter(|entry| {
+        entry["description"]
+            .as_str()
+            .is_some_and(|desc| desc.trim().eq_ignore_ascii_case(label))
+    });
+    let first = matches.next()?.get("value")?;
+    if matches.any(|e| e.get("value") != Some(first)) {
+        return None;
+    }
+    Some(first.clone())
+}
+
+// A broad home scan should not spend its deadline reading device serial
+// numbers and firmware, or exhaust the budget on one device's settings.
+// The explicit address list and rule references always keep their original order.
+fn focus_state(devices: &mut [Value]) -> usize {
+    const NAMES: &[&str] = &[
+        "occupancy-status",
+        "contact-state",
+        "temperature",
+        "volume",
+        "on",
+        "target-temperature",
+        "brightness",
+        "relative-humidity",
+        "color-temperature",
+        "battery-level",
+        "illumination-degree",
+        "motion-state",
+        "status",
+        "fault",
+        "electric-power",
+        "power-consumption",
+        "mode",
+        "fan-level",
+        "playing-state",
+        "mute",
+        "illumination",
+        "air-quality",
+        "pm2.5-density",
+        "co2-density",
+        "current-position",
+        "water-shortage-status",
+        "filter-life-level",
+        "no-motion-duration",
+    ];
+    let mut total = 0;
+    for device in devices {
+        let Some(props) = device["properties"].as_array_mut() else {
+            continue;
+        };
+        let original = props.len();
+        props.retain(|p| {
+            p.get("error").is_none()
+                && p["serviceName"] != "device-information"
+                && !matches!(
+                    p["name"].as_str(),
+                    Some(
+                        "manufacturer"
+                            | "model"
+                            | "serial-number"
+                            | "serial-no"
+                            | "firmware-revision"
+                            | "name"
+                    )
+                )
+        });
+        let rank = |p: &Value| {
+            NAMES
+                .iter()
+                .position(|name| p["name"] == *name)
+                .unwrap_or(usize::MAX)
+        };
+        props.sort_by_key(|p| (p["serviceName"] == "indicator-light", rank(p)));
+        if props.iter().any(|p| rank(p) < usize::MAX) {
+            props.retain(|p| rank(p) < usize::MAX && p["serviceName"] != "indicator-light");
+            props.truncate(5);
+        } else {
+            props.truncate(1);
+        }
+        let omitted = original - props.len();
+        if props.is_empty() && original > 0 {
+            device["error"] = json!("no_state_properties");
+        }
+        if omitted > 0 {
+            device["omittedProperties"] = json!(omitted);
+            total += omitted;
+        }
+    }
+    total
+}
+
 pub struct Telemetry {
     source: Option<Arc<dyn Reader>>,
     clock: Arc<dyn Clock>,
@@ -292,7 +394,7 @@ impl Telemetry {
                 .borrow()
                 .as_ref()
                 .map(|v| v.as_ref().clone())
-                .unwrap_or_else(|| failed("timeout", self.clock.millis()));
+                .unwrap_or_else(|| failed("budget_exhausted", self.clock.millis()));
             values.insert(k, v);
         }
         Ok(values)
@@ -334,9 +436,16 @@ impl Telemetry {
                 }
             }
         }
+        let focus = graph.is_none()
+            && args["allProperties"] != true
+            && !args["properties"].is_array()
+            && !args["devices"].is_array()
+            && (save || args["withReadings"] == true || !args["device"].is_string());
         let devices = report["devices"]
             .as_array_mut()
             .ok_or(Error::Protocol("selection"))?;
+        let omitted = if focus { focus_state(devices) } else { 0 };
+        complete &= devices.iter().all(|d| d.get("error").is_none());
         for row in devices
             .iter_mut()
             .flat_map(|d| d["properties"].as_array_mut().into_iter().flatten())
@@ -373,6 +482,10 @@ impl Telemetry {
                     if row["source"] == "ha_cache" {
                         row["originVerified"] = json!(false);
                         row["observedAtKind"] = json!("ha_state_updated");
+                        if let Some(native) = cached_enum(row) {
+                            row["value"] = native;
+                            row["mappedFromLabel"] = json!(true);
+                        }
                     }
                     if let Some(value) = row.get("value") {
                         let compatible = match row["dtype"].as_str() {
@@ -417,6 +530,14 @@ impl Telemetry {
         }
         let count = devices.len();
         report["count"] = json!(count);
+        report["scope"] = json!(if focus {
+            "key_state"
+        } else if graph.is_some() {
+            "rule"
+        } else {
+            "selection"
+        });
+        report["omittedProperties"] = json!(omitted);
         report["complete"] = json!(complete);
         report["readAt"] = json!(now);
         report["summary"] = json!({"requested":stats[0],"fresh":stats[0]-stats[1]-stats[2],"stale":stats[1],"failed":stats[2],"cached":stats[3]});
@@ -514,5 +635,59 @@ impl Telemetry {
             .filter(|s| s.len() < 100)
             .map(str::to_owned)
             .ok_or(Error::Protocol("event cursor"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broad_queries_prioritize_state_over_static_information() {
+        let mut devices = vec![json!({"properties":[
+            {"name":"manufacturer","serviceName":"device-information"},
+            {"name":"serial-no"},{"name":"firmware-revision"},{"name":"custom-debug"},
+            {"name":"brightness"},{"name":"on","serviceName":"indicator-light"},
+            {"name":"on","serviceName":"light"}
+        ]})];
+        assert_eq!(focus_state(&mut devices), 5);
+        assert_eq!(devices[0]["properties"][0]["serviceName"], "light");
+        assert_eq!(devices[0]["properties"][1]["name"], "brightness");
+        assert_eq!(devices[0]["omittedProperties"], 5);
+    }
+
+    #[test]
+    fn explicit_ha_fallback_only_maps_unambiguous_declared_labels() {
+        let mut row = json!({"source":"ha_cache","dtype":"uint8","value":"idle","stale":true,
+            "list":[{"value":22,"description":"Busy"},{"value":7,"description":"Idle"}]});
+        assert_eq!(cached_enum(&row), Some(json!(7)));
+        assert_eq!(row["stale"], true);
+        row["source"] = json!("hub");
+        assert_eq!(cached_enum(&row), None);
+        row["source"] = json!("ha_cache");
+        row["value"] = json!("Id");
+        assert_eq!(cached_enum(&row), None);
+        row["value"] = json!("Idle");
+        row["list"][0]["description"] = json!("Idle");
+        assert_eq!(cached_enum(&row), None);
+    }
+
+    #[test]
+    fn strict_local_reads_reject_fallback_and_unknown_sources() {
+        let cached = json!({"source":"ha_cache","observedAt":70,"value":0});
+        assert_eq!(
+            Telemetry::normalize(&cached, false, 100)["error"],
+            "untrusted_source"
+        );
+        assert_eq!(Telemetry::normalize(&cached, true, 100)["value"], 0);
+        let cloud = json!({"source":"cloud","observedAt":70,"value":false});
+        assert_eq!(
+            Telemetry::normalize(&cloud, true, 100)["error"],
+            "untrusted_source"
+        );
+        assert_eq!(
+            Telemetry::normalize(&json!({"source":"hub_event","value":false}), false, 100)["error"],
+            "missing_timestamp"
+        );
     }
 }

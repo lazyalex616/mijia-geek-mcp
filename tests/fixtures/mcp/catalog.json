@@ -232,7 +232,7 @@
             },
             "minItems": 1,
             "maxItems": 128,
-            "description": "省略时选择声明可读的属性"
+            "description": "指定要读的属性，优先于默认的关键状态筛选"
           },
           "allowHa": {
             "type": "boolean",
@@ -267,6 +267,10 @@
             "minimum": 1,
             "maximum": 10080,
             "description": "观测值长期不变阈值，默认 1440 分钟"
+          },
+          "allProperties": {
+            "type": "boolean",
+            "description": "默认大范围查询每台设备优先选取至多 5 个关键状态，排除静态信息。明确传 true 可展开所有可读属性，建议分房间调用。"
           }
         },
         "additionalProperties": false,
@@ -450,7 +454,7 @@
             },
             "minItems": 1,
             "maxItems": 128,
-            "description": "省略时选择声明可读的属性"
+            "description": "指定要读的属性，优先于默认的关键状态筛选"
           },
           "allowHa": {
             "type": "boolean",
@@ -485,6 +489,10 @@
             "minimum": 1,
             "maximum": 10080,
             "description": "观测值长期不变阈值，默认 1440 分钟"
+          },
+          "allProperties": {
+            "type": "boolean",
+            "description": "默认大范围查询每台设备优先选取至多 5 个关键状态，排除静态信息。明确传 true 可展开所有可读属性，建议分房间调用。"
           }
         },
         "required": [
@@ -4137,7 +4145,7 @@
             },
             "minItems": 1,
             "maxItems": 128,
-            "description": "省略时选择声明可读的属性"
+            "description": "指定要读的属性，优先于默认的关键状态筛选"
           },
           "allowHa": {
             "type": "boolean",
@@ -4172,6 +4180,10 @@
             "minimum": 1,
             "maximum": 10080,
             "description": "观测值长期不变阈值，默认 1440 分钟"
+          },
+          "allProperties": {
+            "type": "boolean",
+            "description": "默认大范围查询每台设备优先选取至多 5 个关键状态，排除静态信息。明确传 true 可展开所有可读属性，建议分房间调用。"
           }
         },
         "additionalProperties": false,
@@ -4867,7 +4879,7 @@
             },
             "minItems": 1,
             "maxItems": 128,
-            "description": "省略时选择声明可读的属性"
+            "description": "指定要读的属性，优先于默认的关键状态筛选"
           },
           "devices": {
             "type": "array",
@@ -4890,7 +4902,7 @@
                   },
                   "minItems": 1,
                   "maxItems": 128,
-                  "description": "省略时选择声明可读的属性"
+                  "description": "指定这台设备的属性，省略时优先使用上层 properties"
                 }
               },
               "additionalProperties": false,
@@ -4939,6 +4951,10 @@
             "minimum": 1,
             "maximum": 10080,
             "description": "观测值长期不变阈值，默认 1440 分钟"
+          },
+          "allProperties": {
+            "type": "boolean",
+            "description": "默认大范围查询每台设备优先选取至多 5 个关键状态，排除静态信息。明确传 true 可展开所有可读属性，建议分房间调用。"
           }
         },
         "additionalProperties": false,
@@ -5123,7 +5139,7 @@
             },
             "minItems": 1,
             "maxItems": 128,
-            "description": "省略时选择声明可读的属性"
+            "description": "指定要读的属性，优先于默认的关键状态筛选"
           },
           "devices": {
             "type": "array",
@@ -5146,7 +5162,7 @@
                   },
                   "minItems": 1,
                   "maxItems": 128,
-                  "description": "省略时选择声明可读的属性"
+                  "description": "指定这台设备的属性，省略时优先使用上层 properties"
                 }
               },
               "additionalProperties": false,
@@ -5211,6 +5227,10 @@
             "description": "无规则 ID 时可附加 global 或指定作用域的变量",
             "minLength": 1,
             "maxLength": 256
+          },
+          "allProperties": {
+            "type": "boolean",
+            "description": "默认大范围查询每台设备优先选取至多 5 个关键状态，排除静态信息。明确传 true 可展开所有可读属性，建议分房间调用。"
           }
         },
         "additionalProperties": false,
