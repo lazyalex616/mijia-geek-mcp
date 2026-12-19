@@ -1,4 +1,4 @@
-use mijia_gateway::{miot::Miot, session::Sessions};
+use mijia_gateway::{miot::Miot, session::Sessions, transport::WebSocketConnector};
 use mijia_mcp::{Handler, http, stdio, tools::Operations};
 use mijia_service::{
     Error,
@@ -12,7 +12,19 @@ use crate::config::Command;
 struct Offline;
 impl Connector for Offline {
     fn connect(&self, _: String, _: LoginCode) -> Operation<'_, Arc<dyn Hub>> {
-        Box::pin(async { Err(Error::Unavailable("gateway verification pending")) })
+        Box::pin(async {
+            Err(Error::Unavailable(
+                "live gateway disabled; set MIJIA_LIVE_GATEWAY=1 before startup",
+            ))
+        })
+    }
+}
+
+fn connector(live: Option<WebSocketConnector>) -> Arc<dyn Connector> {
+    if let Some(transport) = live {
+        Arc::new(transport)
+    } else {
+        Arc::new(Offline)
     }
 }
 
@@ -29,15 +41,14 @@ async fn shutdown() {
 }
 
 pub async fn run(command: Command) -> std::io::Result<()> {
-    let (address, options) = match command {
+    let (gateway, options) = match command {
         Command::Files(files) => return files.run().await.map_err(std::io::Error::other),
-        Command::Stdio(address) => (address, None),
-        Command::Http(options, address) => (address, Some(options)),
+        Command::Stdio(gateway) => (gateway, None),
+        Command::Http(options, gateway) => (gateway, Some(options)),
         Command::Help | Command::Version => unreachable!("handled before server initialization"),
     };
-    // Discovery does not grant hardware access. Keep the physical connector
-    // disabled until protocol review and hub identity verification.
-    let sessions = Arc::new(Sessions::new(Arc::new(Offline)));
+    // 只选择适配器，不在启动或发现工具时连接。显式 mijia_auth 才能发起认证。
+    let sessions = Arc::new(Sessions::new(connector(gateway.connector)));
     let state = FileState::new(state_directory().map_err(std::io::Error::other)?);
     let models = Miot::new().map_err(std::io::Error::other)?;
     let operations = Operations::new(
@@ -46,12 +57,41 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         Arc::new(state),
         Arc::new(WallClock),
         Arc::new(RandomIds),
-        address,
+        gateway.address,
     );
     let handler = Handler::with_operations(Arc::new(operations))
         .map_err(|_| std::io::Error::other("cannot load MCP catalog"))?;
     match options {
         None => stdio::serve(handler, tokio::io::stdin(), tokio::io::stdout()).await,
         Some(options) => http::serve(handler, options, shutdown()).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mijia_service::ports::Connections;
+
+    #[tokio::test]
+    async fn only_the_opted_in_connector_reaches_address_validation() {
+        for live in [false, true] {
+            let sessions = Sessions::new(connector(
+                live.then(|| WebSocketConnector::new(None, None).unwrap()),
+            ));
+            assert!(sessions.active().is_none());
+            let result = sessions
+                .login(
+                    String::new(),
+                    LoginCode::parse("0".repeat(6)).unwrap(),
+                    false,
+                )
+                .await;
+            if live {
+                assert!(matches!(result, Err(Error::Invalid("GATEWAY_URL"))));
+            } else {
+                assert!(matches!(result, Err(Error::Unavailable(_))));
+            }
+            assert!(sessions.active().is_none());
+        }
     }
 }

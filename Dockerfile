@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && install -d -m 0700 -o mijia -g mijia /var/lib/mijia-geek-mcp
 COPY --from=native-build /build/target/release/mijia-geek-mcp /usr/local/bin/mijia-geek-mcp
 COPY --from=native-build /build/target/release/SHA256SUMS /usr/share/doc/mijia-geek-mcp/SHA256SUMS
-COPY LICENSE /usr/share/doc/mijia-geek-mcp/LICENSE
+COPY --chmod=0644 LICENSE /usr/share/doc/mijia-geek-mcp/LICENSE
 ENV MCP_TRANSPORT=http MCP_HTTP_HOST=0.0.0.0 MCP_HTTP_PORT=3790 OH_MY_SAGE_STATE_DIR=/var/lib/mijia-geek-mcp
 USER 1000:1000
 STOPSIGNAL SIGTERM

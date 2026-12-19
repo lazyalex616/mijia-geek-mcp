@@ -1,6 +1,6 @@
 # Mijia MCP worktree
 
-The working branch is `refactor/remove-web` in the `lazyalex616/mijia-geek-mcp` fork. Its checked-in base contains the MCP-only service. Keep the migration on the personal branch. Do not edit the main checkout, upstream repository, issue tracker, published npm package, installed Skill or running service. The operator approved this migration commit and push. Publication, service replacement and hardware use remain separate decisions.
+The working branch is `refactor/remove-web` in the `lazyalex616/mijia-geek-mcp` fork. Its checked-in base contains the MCP-only service. Keep the migration on the personal branch. Do not edit the main checkout, upstream repository, issue tracker, published npm package, installed Skill or running service. The operator approved the fork branch, Docker installation on the Linux test VM, the native service cutover and read-only hardware verification. Publication and changes to real automations or devices require their own approval.
 
 ## Start here
 
@@ -16,7 +16,7 @@ The follow-up fixes distinguish calls refused before dispatch from missing recei
 
 Both clients retain a differing local rule body on pull and reject login or disconnect via `rules call`. RPC dispatch ignores same-ID notifications and malformed responses. Queued duplicate logins no longer report the requested endpoint as active. The native installer configuration parser accepts comments and blank lines. The TypeScript runtime recognizes the Docker manifest for version reporting.
 
-The 2026-12-19 static pass covered all six Rust packages and test targets, both TypeScript configurations, ESLint, the 32-tool catalog comparison, script syntax, ShellCheck, actionlint and strict OpenSpec validation. The authorized offline round exercised HTTP 413 shutdown, unsent and lost writes, cross-process exclusion, expired drafts, intermediate read failures and file conflicts. Connection changes still serialize with mutations. Device details during write preparation now use a single ten-second budget. The HTTP adapter wipes its owned POST buffer on drop. Do not assume that SDK or transport buffers have the same lifetime. The Rust service has no stable verified hardware identity yet.
+The 2026-12-19 static pass covered all six Rust packages and test targets, both TypeScript configurations, ESLint, the 32-tool catalog comparison, script syntax, ShellCheck, actionlint and strict OpenSpec validation. The authorized offline round exercised HTTP 413 shutdown, unsent and lost writes, cross-process exclusion, expired drafts, intermediate read failures and file conflicts. Connection changes still serialize with mutations. Device details during write preparation now use a single ten-second budget. The HTTP adapter wipes its owned POST buffer on drop. Do not assume that SDK or transport buffers have the same lifetime. Live sessions require independent binding of the configured hub for writes. A read-only pilot confirmed the configured identity on one supported hub. This is not a general firmware compatibility claim.
 
 The local changes cover incomplete inventories, serialized mutations, metadata and layout preservation, text conversion, device checks, draft persistence errors, client output, file synchronization, installers and release gating. Late scans cannot repopulate a cache invalidated during a save. Both clients check file identity and the previous bytes before replacing a local copy. The legacy client treats every interrupted reservation as confirmation-only, including records that predate the flag. Keep `ref/` unmodified and outside the build.
 
@@ -34,11 +34,11 @@ ESLint, both TypeScript configurations, in-memory emit, Node syntax, Bash syntax
 
 ## Implementation and gates
 
-OpenSpec reports **32/36** complete. [Offline verification](docs/native-offline-verification.md) records the Windows and Ubuntu x64 results. Both transports list 32 definitions. The native executable still injects `Offline` in `crates/mijia-geek-mcp/src/bootstrap.rs`. The `rules` client can reach a separately configured HTTP endpoint.
+OpenSpec reports **33/36** complete. [Offline verification](docs/native-offline-verification.md) records the Windows and Ubuntu x64 results. Both transports list 32 definitions. By default the executable injects `Offline`. Explicit [gateway setup](deploy/README.md#physical-gateway-opt-in) enables the connector and verifies a preconfigured hub ID. The `rules` client can reach a separately configured HTTP endpoint.
 
 - **6.2** still needs real scheduler and login-start evidence on the outstanding platforms. The Ubuntu run used a disposable user unit. Windows and launchd control paths used command substitutes.
-- **6.3 and 6.4** require successful Linux amd64 and arm64 image replacement and the remaining native package matrix. The personal branch includes a read-only rehearsal. macOS is manual only. Never push release tags.
+- **6.3** passed on Linux amd64 and under ARM64 emulation. **6.4** still needs native ARM64 and macOS packaging checks. The personal branch includes a read-only rehearsal. macOS is manual only. Never push release tags.
 - **7.4** requires explicit acceptance. Retain TypeScript, the existing Docker default, the reference contracts and the upstream MIT attribution.
 - **Separate hardware gate.** Synthetic transport review does not establish a stable physical hub identity. Keep live credentials and devices out of the test suite. Do not enable writes based on a URL, IP address, connection generation or protocol session ID.
 
-No upstream changes, publication, production service replacement, real login or device operation were part of this verification.
+The offline suite uses only synthetic peers. Record deployment-specific settings privately. Do not commit addresses, device IDs, tokens or login material.

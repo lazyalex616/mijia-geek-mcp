@@ -1,12 +1,18 @@
+use mijia_gateway::transport::WebSocketConnector;
 use mijia_mcp::{http::Options, tools::gateway_url};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
+pub struct Gateway {
+    pub address: Option<String>,
+    pub connector: Option<WebSocketConnector>,
+}
+
 pub enum Command {
     Version,
     Help,
-    Stdio(Option<String>),
-    Http(Options, Option<String>),
+    Stdio(Gateway),
+    Http(Options, Gateway),
     Files(crate::files::Command),
 }
 
@@ -58,19 +64,28 @@ pub fn parse(
 }
 
 fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &'static str> {
-    let gateway = env("GATEWAY_URL")
+    let address = env("GATEWAY_URL")
         .filter(|s| !s.trim().is_empty())
         .as_deref()
         .map(gateway_url)
         .transpose()
         .map_err(|_| "invalid GATEWAY_URL")?;
+    let connector = if env("MIJIA_LIVE_GATEWAY").as_deref() == Some("1") {
+        Some(
+            WebSocketConnector::new(address.as_deref(), env("MIJIA_TRUSTED_HUB_DID"))
+                .map_err(|_| "invalid GATEWAY_URL or MIJIA_TRUSTED_HUB_DID")?,
+        )
+    } else {
+        None
+    };
+    let gateway = Gateway { address, connector };
     if http || env("MCP_TRANSPORT").is_some_and(|v| v.eq_ignore_ascii_case("http")) {
         return Ok(Command::Http(Options::parse(env)?, gateway));
     }
     Ok(Command::Stdio(gateway))
 }
 
-// Read the installer's four literal fields without process-wide environment
+// Read only the installer's literal fields without process-wide environment
 // mutation, shell expansion, inherited bearer tokens or arbitrary .env keys.
 fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
     let mut settings = HashMap::new();
@@ -83,7 +98,12 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
             .ok_or("invalid local service setting")?;
         if !matches!(
             name,
-            "MCP_HTTP_HOST" | "MCP_HTTP_PORT" | "GATEWAY_URL" | "MCP_AUTH_TOKEN"
+            "MCP_HTTP_HOST"
+                | "MCP_HTTP_PORT"
+                | "GATEWAY_URL"
+                | "MCP_AUTH_TOKEN"
+                | "MIJIA_LIVE_GATEWAY"
+                | "MIJIA_TRUSTED_HUB_DID"
         ) || settings.insert(name, value).is_some()
         {
             return Err("unexpected or duplicate service setting");
@@ -102,14 +122,32 @@ mod tests {
     use super::*;
     #[test]
     fn options_do_not_start_the_server_or_require_login() {
-        assert!(matches!(parse(&[], |_| None), Ok(Command::Stdio(None))));
+        assert!(matches!(
+            parse(&[], |_| None),
+            Ok(Command::Stdio(Gateway {
+                address: None,
+                connector: None
+            }))
+        ));
         assert!(matches!(
             parse(&["--http".into()], |_| None),
-            Ok(Command::Http(_, None))
+            Ok(Command::Http(
+                _,
+                Gateway {
+                    address: None,
+                    connector: None
+                }
+            ))
         ));
         assert!(matches!(
             parse(&[], |key| (key == "MCP_TRANSPORT").then(|| "http".into())),
-            Ok(Command::Http(_, None))
+            Ok(Command::Http(
+                _,
+                Gateway {
+                    address: None,
+                    connector: None
+                }
+            ))
         ));
         assert!(matches!(
             parse(&["--version".into()], |_| panic!()),
@@ -122,10 +160,10 @@ mod tests {
         assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| "invalid".into())).is_err());
         let bare = |key: &str| (key == "GATEWAY_URL").then(|| "127.0.0.1:4321/".into());
         assert!(
-            matches!(parse(&[],bare),Ok(Command::Stdio(Some(s))) if s=="http://127.0.0.1:4321")
+            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None})) if s=="http://127.0.0.1:4321")
         );
         assert!(
-            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Some(s))) if s=="http://127.0.0.1:4321")
+            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None})) if s=="http://127.0.0.1:4321")
         );
         for bad in [
             "http:///missing",
@@ -134,6 +172,53 @@ mod tests {
             "ftp://hub.invalid",
         ] {
             assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| bad.to_owned())).is_err());
+        }
+    }
+
+    #[test]
+    fn real_gateway_requires_exact_opt_in_and_never_reads_a_login_code() {
+        for value in ["1", "0", "", "true", "yes", " 1", "1 "] {
+            let env = |key: &str| match key {
+                "MIJIA_LIVE_GATEWAY" => Some(value.to_string()),
+                "GATEWAY_URL" => Some("http://test.invalid".into()),
+                "MIJIA_TRUSTED_HUB_DID" => None,
+                other if other.starts_with("MCP_") => None,
+                _ => panic!("unexpected gateway setting"),
+            };
+            let Command::Stdio(stdio) = parse(&[], env).unwrap() else {
+                panic!()
+            };
+            let Command::Http(_, http) = parse(&["--http".into()], env).unwrap() else {
+                panic!()
+            };
+            for gateway in [stdio, http] {
+                assert_eq!(gateway.connector.is_some(), value == "1");
+                assert_eq!(gateway.address.as_deref(), Some("http://test.invalid"));
+            }
+        }
+    }
+
+    #[test]
+    fn installer_requires_its_own_live_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("service.env");
+        let args = [
+            "--env-file".into(),
+            path.to_str().unwrap().into(),
+            "--http".into(),
+        ];
+        for extra in ["", "MIJIA_LIVE_GATEWAY=0", "MIJIA_LIVE_GATEWAY=1"] {
+            std::fs::write(
+                &path,
+                format!("MCP_HTTP_HOST=127.0.0.1\nMCP_HTTP_PORT=3790\n{extra}\n"),
+            )
+            .unwrap();
+            let Command::Http(_, gateway) =
+                parse(&args, |_| panic!("read process settings")).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(gateway.connector.is_some(), extra == "MIJIA_LIVE_GATEWAY=1");
         }
     }
 

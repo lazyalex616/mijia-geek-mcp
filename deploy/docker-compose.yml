@@ -29,6 +29,8 @@ services:
     environment:
       OH_MY_SAGE_STATE_DIR: /var/lib/mijia-geek-mcp
       GATEWAY_URL: ${GATEWAY_URL:-}
+      MIJIA_LIVE_GATEWAY: ${MIJIA_LIVE_GATEWAY:-0}
+      MIJIA_TRUSTED_HUB_DID: ${MIJIA_TRUSTED_HUB_DID:-}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?请在 .env 中设置 MCP_AUTH_TOKEN}
       MCP_HTTP_HOST: 0.0.0.0
       MCP_HTTP_PORT: "3790"

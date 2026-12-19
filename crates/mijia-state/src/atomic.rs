@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{ErrorKind, Read, Write},
+    io::{BufWriter, ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -110,10 +110,15 @@ fn stage(parent: &Path, value: &Value) -> Result<NamedTempFile> {
     }
     let mut temp = NamedTempFile::new_in(parent)
         .map_err(|_| Error::Storage("cannot create temporary file"))?;
-    serde_json::to_writer(&mut temp, value)
-        .map_err(|_| Error::Storage("cannot serialize document"))?;
-    temp.flush()
-        .map_err(|_| Error::Storage("cannot flush document"))?;
+    // 数组元素和 JSON 标点会触发大量短写，先合并，仍在替换之前完整同步。
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut temp);
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|_| Error::Storage("cannot serialize document"))?;
+        writer
+            .flush()
+            .map_err(|_| Error::Storage("cannot flush document"))?;
+    }
     if temp
         .as_file()
         .metadata()
@@ -154,8 +159,25 @@ pub(super) fn replace(path: &Path, value: &Value) -> Result<()> {
         .parent()
         .ok_or(Error::Storage("missing state directory"))?;
     persist(stage(parent, value)?, path)?;
+    sync_parent(parent)
+}
+
+/// Only called with the stable document lock held after an exact update
+/// removed the final entry. A missing journal and an empty object are identical.
+pub(super) fn remove_empty_journal(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or(Error::Storage("missing state directory"))?;
+    if regular_file(path)? {
+        fs::remove_file(path).map_err(|_| Error::Storage("cannot remove empty journal"))?;
+        sync_parent(parent)?;
+    }
+    Ok(())
+}
+
+fn sync_parent(_parent: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(parent)
+    File::open(_parent)
         .and_then(|dir| dir.sync_all())
         .map_err(|_| Error::Storage("document replaced but directory sync failed"))?;
     Ok(())

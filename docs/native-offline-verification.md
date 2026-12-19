@@ -2,7 +2,27 @@
 
 On 2026-12-19 we verified the fork on Windows x64 (Rust 1.99.1, Node 26.12.1) and Ubuntu 26.10 x64 (Rust 1.100.1, Node 26.14.0). We tested the extracted release builds of `0.2.0-dev.1` with the locked MCP SDK 1.29.0. All hub peers, drafts and rule files were synthetic.
 
-## Results
+## Follow-up verification on 2026-12-19
+
+The following results supersede the initial measurements below. The early run is retained for comparison.
+
+- Rust passed 127 tests on Windows x64 and 127 on Ubuntu x64. This includes rejecting incorrect endpoint bindings, keeping unbound physical connections read-only, and preserving another hub’s unresolved entry when clearing the journal.
+- The opt-in physical connector was deployed to one approved host. The new service retained its HTTP endpoint and access controls. Live login, responsive status, inventory, global variable reads and every saved graph with both revisions were verified. No hardware mutation, rule save or variable change was performed.
+- Docker Engine 29.7.2 ran two generations of each isolated, non-root Linux image with no network, no Node runtime, a read-only root and a private volume. The health check, unauthenticated rejection, draft restoration, duplicate suppression, pending bytes, permissions and SIGTERM exit passed. The native amd64 executable is identical to the deployed image. The AArch64 ELF was cross-compiled and tested under an in-image QEMU interpreter on amd64. The test-only image uses [a separate Dockerfile](../tests/container/Dockerfile.arm64-rehearsal). Native ARM64 hardware verification remains open.
+- The legacy SDK accepted the four protocol and transport combinations on Windows amd64, Linux amd64 and emulated Linux ARM64.
+
+### Persistence cost
+
+We buffered JSON serialization before the existing flush and file synchronization. A checked transition from nonempty to empty removes just the pending document under the existing cross-process lock. Unix also synchronizes the parent directory. A failed clear keeps the write on hold for reconciliation. The design still persists intent before sending any mutation, checkpoints intermediate ownership and retains durable draft receipts.
+
+| Platform | Previous Rust | Updated Rust | Updated TypeScript | Updated Rust peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x64 | 62.54 ms | 44.91 ms | 8.30 ms | 16.71 MiB |
+| Ubuntu x64 | 40.05 ms | 31.77 ms | 8.38 ms | 22.90 MiB |
+
+The same six-call workload was run with three processes and 12 measured sequences per process. Rust median times improved about 28% and 21% respectively. State updates still account for 78% and 76% of Rust request time including warm-up. These figures include validation, lock, read, serialization and scheduling time. They do not isolate disk sync latency. The test uses synthetic peers and does not predict production gateway latency.
+
+## Initial results
 
 | Check | Result | Scope |
 | --- | --- | --- |

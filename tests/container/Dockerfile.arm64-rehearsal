@@ -1,0 +1,27 @@
+# Test-only cross build. The final image is never published.
+FROM --platform=$BUILDPLATFORM rust:1.99.1-bookworm AS build
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rustup target add aarch64-unknown-linux-gnu
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY tests/fixtures/mcp/catalog.json ./tests/fixtures/mcp/catalog.json
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+RUN cargo build --release --locked --bin mijia-geek-mcp --target aarch64-unknown-linux-gnu && cd target/aarch64-unknown-linux-gnu/release && aarch64-linux-gnu-readelf -h mijia-geek-mcp | grep AArch64 && sha256sum mijia-geek-mcp > SHA256SUMS
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS helpers
+RUN dpkg --add-architecture arm64 && apt-get update && apt-get install -y --no-install-recommends qemu-user-static ca-certificates && mkdir -p /payload /seed && install -d -m 0700 /seed/mijia-geek-mcp && apt-get -y --download-only --no-install-recommends install curl:arm64 && for deb in /var/cache/apt/archives/*_arm64.deb; do dpkg-deb -x "$deb" /payload; done && test -x /payload/usr/bin/curl && test -x /usr/bin/qemu-aarch64-static
+FROM debian:bookworm-slim
+COPY --from=helpers /payload/usr/ /usr/
+COPY --from=helpers /payload/lib/ /usr/lib/
+COPY --from=helpers /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=helpers --chown=1000:1000 /seed/ /var/lib/
+COPY --from=helpers /usr/bin/qemu-aarch64-static /usr/local/libexec/qemu-aarch64-static
+COPY --from=build /build/target/aarch64-unknown-linux-gnu/release/mijia-geek-mcp /usr/local/bin/mijia-geek-mcp
+COPY --from=build /build/target/aarch64-unknown-linux-gnu/release/SHA256SUMS /usr/share/doc/mijia-geek-mcp/SHA256SUMS
+COPY --chmod=0644 LICENSE /usr/share/doc/mijia-geek-mcp/LICENSE
+ENV MCP_TRANSPORT=http MCP_HTTP_HOST=0.0.0.0 MCP_HTTP_PORT=3790 OH_MY_SAGE_STATE_DIR=/var/lib/mijia-geek-mcp
+USER 1000:1000
+STOPSIGNAL SIGTERM
+EXPOSE 3790
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/usr/local/libexec/qemu-aarch64-static","/usr/bin/curl","--noproxy","*","-fsS","--max-time","3","http://127.0.0.1:43790/healthz"]
+ENTRYPOINT ["/usr/local/libexec/qemu-aarch64-static","/usr/local/bin/mijia-geek-mcp"]
+CMD ["--http"]

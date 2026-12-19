@@ -54,6 +54,10 @@ impl FileState {
             let Some(edit) = edit else {
                 return Ok(current);
             };
+            let had_pending = document == Document::Pending
+                && current
+                    .as_object()
+                    .is_some_and(|records| !records.is_empty());
             let previous: Vec<Uuid> = if document == Document::Drafts {
                 current
                     .as_object()
@@ -67,6 +71,15 @@ impl FileState {
             let reply = edit(&mut current)?;
             if document == Document::Pending {
                 crate::pending::validate(&current)?;
+                if had_pending
+                    && current
+                        .as_object()
+                        .is_some_and(|records| records.is_empty())
+                {
+                    // Keep the sibling lock. Never unlink a nonempty or malformed journal.
+                    atomic::remove_empty_journal(&path)?;
+                    return Ok(reply);
+                }
             }
             atomic::replace(&path, &current)?;
             // Claims also take the store lock before opening a per-draft file.

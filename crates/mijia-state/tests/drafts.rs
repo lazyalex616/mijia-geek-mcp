@@ -73,6 +73,62 @@ fn state_paths_are_compatible() {
 }
 
 #[tokio::test]
+async fn journal_only_disappears_after_the_last_hub_is_settled() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("private");
+    let store = FileState::new(root.clone());
+    let file = root.join("pending/pending-writes.json");
+    let one = "00000000-0000-4000-8000-000000000002";
+    let two = "00000000-0000-4000-8000-000000000003";
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/hub/pending.json")).unwrap();
+    fixture[two] = fixture[one].clone();
+    fixture[two]["operation"] = json!(two);
+    fixture[two]["hub"][0] = json!(8);
+    store
+        .update(
+            Document::Pending,
+            Box::new(move |doc| {
+                *doc = fixture;
+                Ok(Value::Null)
+            }),
+        )
+        .await
+        .unwrap();
+    let clear = |id: &'static str| -> mijia_service::ports::Update {
+        Box::new(move |doc| {
+            assert!(doc.as_object_mut().unwrap().shift_remove(id).is_some());
+            Ok(Value::Null)
+        })
+    };
+    store.update(Document::Pending, clear(one)).await.unwrap();
+    assert!(file.is_file());
+    assert_eq!(
+        store.read(Document::Pending).await.unwrap()[two]["hub"][0],
+        8
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&file)
+            .unwrap();
+        assert!(store.update(Document::Pending, clear(two)).await.is_err());
+        assert_eq!(
+            store.read(Document::Pending).await.unwrap()[two]["operation"],
+            two
+        );
+        drop(held);
+    }
+    store.update(Document::Pending, clear(two)).await.unwrap();
+    assert!(!file.exists());
+    assert!(root.join("pending/pending-writes.json.lock").is_file());
+    assert_eq!(store.read(Document::Pending).await.unwrap(), json!({}));
+}
+
+#[tokio::test]
 async fn a_store_owner_excludes_other_writers_until_drop() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("private");

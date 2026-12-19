@@ -48,7 +48,7 @@ Local implementation is approved on the personal fork's `refactor/remove-web` br
 
 - [x] 6.1 Implement `mijia-mcp/src/client.rs` and `mijia-geek-mcp/src/files.rs`. Verify pull, status, push, dry-run, direct calls and read-only round-trip checking against a fake server. Include CRLF, embedded metadata, optional layout headers, multiple consecutive pushes, changed bases, conflicting IDs and incomplete receipts in CLI tests.
 - [ ] 6.2 Update `deploy/install-local.ps1` and `deploy/install-local.sh` for native paths without automatic takeover. Verify quiet Windows startup, macOS launchd and Linux user units in disposable environments, including paths with spaces, service identity, uninstall scope and examples that never print secrets.
-- [ ] 6.3 Add the native stages to `Dockerfile`, `deploy/docker-compose.yml`, `.dockerignore` and `deploy/.env.example`. Retain the `mijia-state` volume at `/var/lib/mijia-geek-mcp`. Verify non-root health checks, graceful shutdown, container replacement and recovery of drafts and pending operations on Linux x64 and arm64 images without Node.js or a real gateway.
+- [x] 6.3 Add the native stages to `Dockerfile`, `deploy/docker-compose.yml`, `.dockerignore` and `deploy/.env.example`. Retain the `mijia-state` volume at `/var/lib/mijia-geek-mcp`. Verify non-root health checks, graceful shutdown, container replacement and recovery of drafts and pending operations on Linux x64 and arm64 images without Node.js or a real gateway.
 - [ ] 6.4 Add native build, package and compatibility jobs under `.github/workflows/` and `.github/actions/`. Verify Windows x64, Linux x64/arm64 and macOS x64/arm64 digests and disconnected smoke results; keep macOS independent of routine checks. Verify manual and fork workflows cannot publish.
 - [x] 6.5 Update `README.md`, `deploy/README.md`, `AGENTS.md` and the repository Skill for native commands, mandatory revisions and `.rule` syntax. Document migration from `npx`, `node .../cli.js`, JS imports, stdio and shared HTTP clients. Verify distribution references point to the personal fork and `oh-my-sage-mcp` remains independent.
 
@@ -61,7 +61,7 @@ Local implementation is approved on the personal fork's `refactor/remove-web` br
 
 ## Workflow follow-up
 
-- The operator approved offline testing, the Linux test VM, commit and push on this fork branch. See [offline verification](../../../docs/native-offline-verification.md) for Windows and Linux x64 evidence. Hardware sign-off is still separate. Keep the physical connector disabled. The remaining installer, container and target-matrix checks are tracked under 6.2 to 6.4.
+- The operator approved offline testing, the Linux test VM, commit and push on this fork branch. See [offline verification](../../../docs/native-offline-verification.md) for Windows and Linux x64 evidence. Hardware sign-off is still separate. Keep the connector disabled by default and require explicit deployment opt-in, endpoint binding and verified device identity for physical writes. Linux amd64 and emulated ARM64 images passed the replacement scenarios. Track native package verification separately under 6.4. The single authorized deployment passed read-only verification. The test suite remains isolated.
 
 - The operator must separately accept the migration before 7.4. Do not remove the fallback runtime or use published tags during rehearsal.
 
