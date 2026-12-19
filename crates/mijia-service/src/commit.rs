@@ -1,5 +1,6 @@
 //! One bounded queue for an authenticated hub, shared with session transitions.
 //! Every decision is re-evaluated inside the queue. Previews use only readers.
+pub mod camera;
 mod recovery;
 
 use mijia_rules::{

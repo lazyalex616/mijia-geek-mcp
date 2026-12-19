@@ -49,14 +49,14 @@ runs:
         name="mijia-geek-mcp-$version-$target"
         printf 'name=%s\nversion=%s\nexe=%s\n' "$name" "$version" "$exe" >> "$GITHUB_OUTPUT"
         mkdir target/rehearsal target/package target/unpacked
-        cp "target/release/$exe" LICENSE target/rehearsal/
+        cp "target/release/$exe" LICENSE crates/mijia-gateway/licenses/go2rtc.txt target/rehearsal/
         if command -v sha256sum >/dev/null; then
           sha=(sha256sum)
         else
           sha=(shasum -a 256)
         fi
-        (cd target/rehearsal && "${sha[@]}" "$exe" LICENSE > SHA256SUMS)
-        tar -czf "target/package/$name.tar.gz" -C target/rehearsal "$exe" LICENSE SHA256SUMS
+        (cd target/rehearsal && "${sha[@]}" "$exe" LICENSE go2rtc.txt > SHA256SUMS)
+        tar -czf "target/package/$name.tar.gz" -C target/rehearsal "$exe" LICENSE go2rtc.txt SHA256SUMS
         (
           cd target/package
           "${sha[@]}" "$name.tar.gz" > "$name.tar.gz.sha256"

@@ -54,10 +54,17 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let operations = Operations::new(
         sessions,
         Arc::new(models),
-        Arc::new(state),
+        Arc::new(state.clone()),
         Arc::new(WallClock),
         Arc::new(RandomIds),
         gateway.address,
+    )
+    .with_camera(
+        gateway
+            .camera
+            .map(|settings| settings.bind(state))
+            .transpose()
+            .map_err(|_| std::io::Error::other("invalid camera binding"))?,
     );
     let handler = Handler::with_operations(Arc::new(operations))
         .map_err(|_| std::io::Error::other("cannot load MCP catalog"))?;

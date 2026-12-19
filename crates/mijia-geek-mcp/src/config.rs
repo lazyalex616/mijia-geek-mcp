@@ -1,3 +1,4 @@
+use crate::camera::Settings as Camera;
 use mijia_gateway::transport::WebSocketConnector;
 use mijia_mcp::{http::Options, tools::gateway_url};
 use std::collections::HashMap;
@@ -6,6 +7,7 @@ use zeroize::Zeroizing;
 pub struct Gateway {
     pub address: Option<String>,
     pub connector: Option<WebSocketConnector>,
+    pub camera: Option<Camera>,
 }
 
 pub enum Command {
@@ -78,7 +80,11 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
     } else {
         None
     };
-    let gateway = Gateway { address, connector };
+    let gateway = Gateway {
+        address,
+        connector,
+        camera: crate::camera::configured(&env)?,
+    };
     if http || env("MCP_TRANSPORT").is_some_and(|v| v.eq_ignore_ascii_case("http")) {
         return Ok(Command::Http(Options::parse(env)?, gateway));
     }
@@ -104,6 +110,8 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_AUTH_TOKEN"
                 | "MIJIA_LIVE_GATEWAY"
                 | "MIJIA_TRUSTED_HUB_DID"
+                | "MIJIA_CAMERA_CREDENTIALS"
+                | "MIJIA_CAMERA_DID"
         ) || settings.insert(name, value).is_some()
         {
             return Err("unexpected or duplicate service setting");
@@ -126,7 +134,8 @@ mod tests {
             parse(&[], |_| None),
             Ok(Command::Stdio(Gateway {
                 address: None,
-                connector: None
+                connector: None,
+                camera: None
             }))
         ));
         assert!(matches!(
@@ -135,7 +144,8 @@ mod tests {
                 _,
                 Gateway {
                     address: None,
-                    connector: None
+                    connector: None,
+                    camera: None
                 }
             ))
         ));
@@ -145,7 +155,8 @@ mod tests {
                 _,
                 Gateway {
                     address: None,
-                    connector: None
+                    connector: None,
+                    camera: None
                 }
             ))
         ));
@@ -160,10 +171,10 @@ mod tests {
         assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| "invalid".into())).is_err());
         let bare = |key: &str| (key == "GATEWAY_URL").then(|| "127.0.0.1:4321/".into());
         assert!(
-            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None})) if s=="http://127.0.0.1:4321")
         );
         assert!(
-            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None})) if s=="http://127.0.0.1:4321")
         );
         for bad in [
             "http:///missing",
@@ -182,6 +193,7 @@ mod tests {
                 "MIJIA_LIVE_GATEWAY" => Some(value.to_string()),
                 "GATEWAY_URL" => Some("http://test.invalid".into()),
                 "MIJIA_TRUSTED_HUB_DID" => None,
+                "MIJIA_CAMERA_CREDENTIALS" | "MIJIA_CAMERA_DID" => None,
                 other if other.starts_with("MCP_") => None,
                 _ => panic!("unexpected gateway setting"),
             };
@@ -220,6 +232,50 @@ mod tests {
             };
             assert_eq!(gateway.connector.is_some(), extra == "MIJIA_LIVE_GATEWAY=1");
         }
+    }
+
+    #[test]
+    fn camera_settings_are_scoped_to_the_selected_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp
+            .path()
+            .join("fixture.json")
+            .to_string_lossy()
+            .into_owned();
+        let env = |key: &str| match key {
+            "MIJIA_CAMERA_CREDENTIALS" => Some(input.clone()),
+            "MIJIA_CAMERA_DID" => Some("101".into()),
+            _ => None,
+        };
+        assert!(matches!(
+            parse(&[], env),
+            Ok(Command::Stdio(Gateway {
+                camera: Some(_),
+                ..
+            }))
+        ));
+        let path = temp.path().join("service.env");
+        let args = [
+            "--env-file".into(),
+            path.to_str().unwrap().into(),
+            "--http".into(),
+        ];
+        let base = "MCP_HTTP_HOST=127.0.0.1\nMCP_HTTP_PORT=3790\n";
+        for (extra, enabled) in [
+            ("", false),
+            (
+                &format!("MIJIA_CAMERA_CREDENTIALS={input}\nMIJIA_CAMERA_DID=101"),
+                true,
+            ),
+        ] {
+            std::fs::write(&path, format!("{base}{extra}")).unwrap();
+            let Command::Http(_, gateway) = parse(&args, env).unwrap() else {
+                panic!()
+            };
+            assert_eq!(gateway.camera.is_some(), enabled);
+        }
+        std::fs::write(path, format!("{base}MIJIA_CAMERA_DID=101")).unwrap();
+        assert!(parse(&args, env).is_err());
     }
 
     #[test]

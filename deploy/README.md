@@ -188,3 +188,7 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 `mijia_health_check` 默认忽略名称以 BAK（不区分大小写）或“备份”结尾的规则。`includeBackups=true` 显式纳入。`enabledOnly=true` 只分析启用规则，设备清单仍完整。`refresh=true` 刷新设备与规则内容。`minutes` 取 1 到 10080，省略时不请求日志。可见日志未出现活动只是一条排查线索。
 
 先看 `complete` 表示数据是否读全，再看 `summary`、`devices`、`graphs` 和 `warnings`。问题设备关联受影响的规则和卡片，并标明触发、读取或写入角色。规则结构错误、失效引用、变量表读取失败和近期无记录分开报告。检查不写入网关，也不修复或重绑设备。
+
+## 可选的 3 Pro 云台校准
+
+0.3.1 新增 `mijia_calibrate_camera`。详见[摄像机直连设置](camera.md)。未启用的安装无需修改，已有的 MIoT 常看位置规则继续照常运行。

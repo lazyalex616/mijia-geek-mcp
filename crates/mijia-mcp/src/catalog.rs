@@ -14,6 +14,16 @@ pub(crate) struct Contract {
     pub write: bool,
 }
 
+impl Contract {
+    pub fn mutating(&self, args: &Value) -> bool {
+        if self.definition.name == "mijia_calibrate_camera" {
+            args["execute"] == true
+        } else {
+            self.write && args["dryRun"] != true
+        }
+    }
+}
+
 struct Catalog {
     entries: HashMap<String, Contract>,
     tools: Arc<[Tool]>,
@@ -51,7 +61,7 @@ fn compile() -> Result<Catalog, ErrorData> {
             return Err(broken());
         }
     }
-    if entries.len() != 35 {
+    if entries.len() != 36 {
         return Err(broken());
     }
     Ok(Catalog {

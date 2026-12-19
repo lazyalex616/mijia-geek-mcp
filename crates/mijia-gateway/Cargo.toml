@@ -13,10 +13,18 @@ flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["form"] }
+base64 = "0.22"
+hex = "0.4"
+sha1 = "0.10"
+rc4 = { version = "0.1", features = ["zeroize"] }
+serde.workspace = true
+salsa20 = { version = "0.10.2", features = ["zeroize"] }
+chacha20 = { version = "0.9.1", features = ["zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = "0.7"
 url = "2.5"

@@ -1,3 +1,5 @@
+mod calibration;
+
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -23,13 +25,16 @@ pub struct FileState {
 }
 
 struct Reservation {
-    _file: File,
+    file: File,
     draft: Option<(Uuid, Arc<Cleanup>)>,
 }
 impl Owner for Reservation {}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        // A fork or a duplicated descriptor may outlive the logical owner.
+        // Release its lock now, even when another descriptor is still open.
+        let _ = self.file.unlock();
         // 另一进程可能在提交期间丢弃草稿。析构时只登记 ID，磁盘操作留在阻塞线程。
         if let Some((id, cleanup)) = &self.draft {
             cleanup.defer(*id);
@@ -183,10 +188,7 @@ impl State for FileState {
                     Error::Busy(_) => Error::Busy("another writer owns the state directory"),
                     other => other,
                 })?;
-            Ok(Box::new(Reservation {
-                _file: file,
-                draft: None,
-            }) as Box<dyn Owner>)
+            Ok(Box::new(Reservation { file, draft: None }) as Box<dyn Owner>)
         })
     }
 
@@ -211,9 +213,29 @@ impl State for FileState {
             }
             let file = atomic::lock(&root.join(format!("draft-{draft}.lock")), false)?;
             Ok(Box::new(Reservation {
-                _file: file,
+                file,
                 draft: Some((draft, cleanup)),
             }) as Box<dyn Owner>)
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_reservation_releases_even_with_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("writer.lock");
+        let file = atomic::lock(&path, false).unwrap();
+        let inherited = file.try_clone().unwrap();
+        let owner = Reservation { file, draft: None };
+        assert!(matches!(atomic::lock(&path, false), Err(Error::Busy(_))));
+        drop(owner);
+        let next = atomic::lock(&path, false).expect("previous owner released its lease");
+        drop(inherited);
+        assert!(matches!(atomic::lock(&path, false), Err(Error::Busy(_))));
+        drop(next);
     }
 }

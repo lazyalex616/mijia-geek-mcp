@@ -15,3 +15,6 @@
 **/*.rule
 **/graph-drafts.json
 **/pending-writes.json
+**/camera-private.json
+**/mijia-camera.json
+**/camera-calibration.json*

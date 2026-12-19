@@ -38,3 +38,8 @@ Thumbs.db
 /rules/
 *.rule
 !tests/fixtures/rules/*.rule
+
+# Private camera deployment inputs and cooldown records
+camera-private.json
+mijia-camera.json
+camera-calibration.json*

@@ -20,6 +20,7 @@ pub struct Fake {
 
 struct Data {
     graphs: Vec<Value>,
+    devices: Value,
     variables: Vec<Value>,
     writes: Vec<WriteMethod>,
 }
@@ -30,6 +31,11 @@ struct Peer {
 }
 
 impl Fake {
+    #[allow(dead_code)] // Camera tests change inventory between calls.
+    pub fn replace_devices(&self, devices: Value) {
+        self.peer.data.lock().unwrap().devices = devices;
+    }
+
     pub fn writes(&self) -> Vec<WriteMethod> {
         self.peer.data.lock().unwrap().writes.clone()
     }
@@ -52,9 +58,7 @@ impl HubReader for Peer {
                     .find(|g| g["id"] == params["id"])
                     .map(|g| json!({"id":g["id"],"nodes":g["nodes"]}))
                     .ok_or(Error::Unavailable("rule")),
-                ReadMethod::GetDevList => Ok(
-                    json!({"devList":{"lamp":{"name":"Light","online":false,"roomName":"卧室","model":"test.light.v1","urn":"urn:test:light"}}}),
-                ),
+                ReadMethod::GetDevList => Ok(data.devices.clone()),
                 ReadMethod::GetVarScopeList => Ok(json!(["global"])),
                 ReadMethod::GetVarList => Ok(json!(
                     data.variables
@@ -201,6 +205,7 @@ fn fixture(writable: bool, empty_graph: bool) -> (Arc<Operations>, Arc<Fake>) {
     }
     let data = Data {
         graphs: vec![graph],
+        devices: json!({"devList":{"lamp":{"name":"Light","online":false,"roomName":"卧室","model":"test.light.v1","urn":"urn:test:light"}}}),
         variables: vec![json!({"scope":"global","id":"test","type":"number","value":5})],
         writes: vec![],
     };

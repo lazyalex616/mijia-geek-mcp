@@ -112,8 +112,12 @@ Use a private temporary state directory. Leave `MIJIA_LIVE_GATEWAY` unset, and d
 ```sh
 cargo test --locked --workspace --no-fail-fast
 cargo build --locked --release -p mijia-geek-mcp --bin mijia-geek-mcp --example offline_workload
-python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.0
+python3 -I tests/fixtures/mcp/package.py target/release/mijia-geek-mcp 0.3.1
 python3 -I tests/rehearsal/workload.py target/release/examples/offline_workload
 ```
 
 The workload uses a synthetic peer. A timing difference between runs alone does not establish a code-level speedup. Testing a mock write does not exercise physical device behavior.
+
+## 0.3.1 camera checks
+
+Use the synthetic camera port in `crates/mijia-mcp/tests/camera.rs` and the local transport tests in `crates/mijia-geek-mcp/src/camera.rs`. Use only a synthetic [camera configuration](../deploy/camera.md) for automated checks. Keep the production camera and credentials out of CI. The 36-tool package fixture exercises the disabled default.

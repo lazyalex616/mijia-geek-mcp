@@ -4170,6 +4170,66 @@
         ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       }
+    },
+    {
+      "name": "mijia_calibrate_camera",
+      "title": "校准小米智能摄像机 3 Pro 云台",
+      "description": "仅允许服务端绑定的 chuangmi.camera.061a01，默认禁用。每次重新读取网关设备清单，核对完整 DID、型号和在线状态。省略 execute 或传 false 只向小米云核对设备并建立局域网摄像机会话，不转动云台。明确执行校准时传 true，要求可信网关，会使云台转动。ready 表示预检就绪，sent 只表示已下发，需查看实时画面确认到位。若返回 unknown，请核对画面，切勿自动重试。rejected 表示拒绝，cooldown 表示五分钟冷却中。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "did": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]*$",
+            "description": "服务端绑定的完整摄像机 DID，使用无前导零的十进制字符串，不接受名称或别名"
+          },
+          "execute": {
+            "type": "boolean",
+            "default": false,
+            "description": "仅 true 会下发一次云台校准指令"
+          }
+        },
+        "required": [
+          "did"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "sent",
+              "rejected",
+              "unknown",
+              "cooldown"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "message"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
     }
   ]
 }

@@ -1,0 +1,113 @@
+//! One explicitly configured camera. Calibration has no readable postcondition
+//! on the hub, so it must not enter graph recovery or replay.
+use super::{Coordinator, active_identity};
+use crate::{Error, Result, inventory::READ_TIMEOUT, ports::Operation};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
+
+pub const MODEL: &str = "chuangmi.camera.061a01";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Ready,
+    Sent,
+    Rejected,
+    Unknown,
+    Cooldown,
+}
+
+/// Only return an error for a definite failure before dispatch. A lost
+/// response after attempting a write is Status::Unknown.
+pub trait CalibrationPort: Send + Sync {
+    fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status>;
+}
+
+pub struct Camera {
+    did: String,
+    port: Box<dyn CalibrationPort>,
+}
+
+impl Camera {
+    pub fn new(did: String, port: Box<dyn CalibrationPort>) -> Result<Self> {
+        // The local camera session binds exactly one canonical decimal DID.
+        if !did
+            .parse::<u64>()
+            .is_ok_and(|id| id != 0 && id.to_string() == did)
+        {
+            return Err(Error::Invalid("MIJIA_CAMERA_DID"));
+        }
+        Ok(Self { did, port })
+    }
+}
+
+impl Coordinator {
+    pub async fn calibrate_camera(
+        &self,
+        camera: &Camera,
+        did: &str,
+        execute: bool,
+    ) -> Result<Value> {
+        if did != camera.did {
+            return Err(Error::Invalid("仅允许指定摄像机的完整 DID"));
+        }
+        // Never queue a second physical action behind an in-flight request.
+        let _turn = self
+            .connections
+            .writer()
+            .try_lock()
+            .map_err(|_| Error::Busy("网关正在处理其他操作"))?;
+        let verify = || {
+            let hub = self.hub()?;
+            if execute {
+                active_identity(hub)?;
+            } else if !hub.is_connected() {
+                return Err(Error::Disconnected);
+            }
+            Ok(())
+        };
+        verify()?;
+        // A successful fresh read also proves the authenticated hub responds.
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let devices = timeout_at(deadline, self.inventory.refresh_devices())
+            .await
+            .map_err(|_| Error::Timeout("刷新网关设备清单"))??;
+        let device = devices
+            .get(did)
+            .ok_or(Error::Unavailable("当前网关没有指定摄像机"))?;
+        if device["model"] != MODEL
+            || device
+                .get("did")
+                .is_some_and(|id| id != did && !id.as_u64().is_some_and(|n| n.to_string() == did))
+        {
+            return Err(Error::Conflict("摄像机型号或设备标识不匹配"));
+        }
+        if device["online"] != true {
+            return Err(Error::Unavailable("无法确认摄像机在线"));
+        }
+        verify()?;
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("核对摄像机状态"));
+        }
+        let status = match timeout_at(deadline, camera.port.request(did, execute)).await {
+            Ok(reply) => reply?,
+            Err(_) if execute => Status::Unknown,
+            Err(_) => return Err(Error::Timeout("摄像机预检")),
+        };
+        let status = match (execute, status) {
+            (true, Status::Ready) => Status::Unknown,
+            (false, Status::Sent) => return Err(Error::Protocol("摄像机预检响应无效")),
+            _ => status,
+        };
+        let message = match status {
+            Status::Ready => "摄像机通道已就绪，仅预检，未发送校准指令。",
+            Status::Sent => "校准指令已下发，请查看实时画面确认云台是否到位。",
+            Status::Rejected => "摄像机通道拒绝了请求。",
+            Status::Cooldown => "摄像机正在冷却，本次未发送校准指令。",
+            Status::Unknown if execute => "校准结果未知，请查看实时画面确认，切勿自动重试。",
+            Status::Unknown => "预检结果未知，未发送校准指令。",
+        };
+        Ok(json!({"status":status, "message":message}))
+    }
+}

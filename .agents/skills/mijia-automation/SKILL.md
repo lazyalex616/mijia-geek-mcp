@@ -270,3 +270,9 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - 设备同名用 `房间/名称` 或 DID 区分。`mijia_get_device` 可按能力名过滤，遇到多个匹配服务请查看 `siid`、`piid`、`aiid` 和 `eiid`，不要依赖数组顺序。
 - `mijia_device_preferences` 的 `list`、`set_device`、`set_group` 和 `delete_group` 用于当前中枢的本地偏好。别名和组不改米家设备。只在用户要求时改变偏好。管理静态组使用 `dids`，动态组使用 `filter`。收藏使用显式 `favorite` 布尔值。成员缺失时不自动替换。
 - 一般健康检查用 `mijia_health_check`，需要关注运行中的自动化时使用 `enabledOnly=true`。默认不检查备份。`complete=false` 表示有数据未读全。`quietGraphs` 不能当作执行失败。优先说明受影响的设备、规则及卡片角色。
+
+## 3 Pro 云台校准
+
+- 先检查登录并确认完整 DID 和型号。仅 `chuangmi.camera.061a01` 且服务端单独绑定的设备支持此通道。使用 `mijia_calibrate_camera` 时省略 `execute` 仅预检。
+- 只有用户明确允许云台大幅旋转和短暂离开原监控范围时才传 `execute=true`。一次操作只下发一次，`sent` 需另查画面，`unknown` 或超时不得重发。确认恢复时对比同一常看位置的固定参照物。
+- 校准后镜头可能停在默认方向。已有归位规则时先等下一次复核，不能用反复写入常看位替代机械校准。不要为该型号虚构校准动作编号。

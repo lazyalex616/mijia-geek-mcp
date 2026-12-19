@@ -4,13 +4,13 @@
 
 **用说话的方式，创建和修改米家自动化极客版规则**
 
-[![MCP](https://img.shields.io/badge/MCP-35_tools-6366f1)](#mcp-工具列表)
+[![MCP](https://img.shields.io/badge/MCP-36_tools-6366f1)](#mcp-工具列表)
 [![Rust](https://img.shields.io/badge/Rust-1.99.1-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
 
-本分支使用 Rust 实现全部 35 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
+本分支使用 Rust 实现全部 36 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
@@ -87,7 +87,7 @@ off set 客厅吸顶灯 2/1 = false
 
 ## MCP 工具列表
 
-共 35 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
+共 36 个工具。创建和修改规则的工具需要配合 `mijia-automation` Skill。
 
 <details>
 <summary><b>展开完整工具列表</b></summary>
@@ -111,7 +111,7 @@ off set 客厅吸顶灯 2/1 = false
       <td>检查连接状态（<code>verify=true</code> 实际询问网关一次，确认连接可用）</td>
     </tr>
     <tr>
-      <td rowspan="6">设备</td>
+      <td rowspan="7">设备</td>
       <td><code>mijia_get_devices</code></td>
       <td>按房间、名称、类别、在线状态、能力和分组组合筛选设备</td>
     </tr>
@@ -134,6 +134,10 @@ off set 客厅吸顶灯 2/1 = false
     <tr>
       <td><code>mijia_health_check</code></td>
       <td>只读核对设备、规则卡片、变量和执行日志，默认跳过备份</td>
+    </tr>
+    <tr>
+      <td><code>mijia_calibrate_camera</code></td>
+      <td>可选的 3 Pro 云台校准。默认只预检，<code>execute=true</code> 会转动镜头。详见<a href="deploy/camera.md">摄像机直连设置</a>。</td>
     </tr>
     <tr>
       <td rowspan="13">规则</td>

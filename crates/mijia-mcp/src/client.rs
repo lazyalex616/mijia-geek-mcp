@@ -111,7 +111,7 @@ impl Tools for Client {
     fn call<'a>(&'a self, name: &'a str, arguments: Value) -> Operation<'a, Value> {
         Box::pin(async move {
             let schema = checked_contract(name, &arguments)?;
-            let mutating = schema.write && arguments["dryRun"] != true;
+            let mutating = schema.mutating(&arguments);
             let Value::Object(args) = arguments else {
                 return Err(Error::Invalid("tool arguments"));
             };

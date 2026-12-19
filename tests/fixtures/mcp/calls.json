@@ -28,5 +28,10 @@
     "case": "conditional read of an empty graph",
     "request": {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mijia_get_graph","arguments":{"id":"demo","ifNoneMatch":"4f53cda18c2baa0c"}}},
     "response": {"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"{\"id\":\"demo\",\"unchanged\":true,\"hash\":\"4f53cda18c2baa0c\"}"}],"structuredContent":{"id":"demo","unchanged":true,"hash":"4f53cda18c2baa0c"}}}
+  },
+  {
+    "case": "camera disabled by default",
+    "request": {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mijia_calibrate_camera","arguments":{"did":"101"}}},
+    "response": {"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":"Error: unavailable: 摄像机校准未启用 (calibrate_camera)"}]}}
   }
 ]

@@ -9,7 +9,7 @@ use mijia_rules::{
 };
 use mijia_service::{
     Error, Result,
-    commit::Coordinator,
+    commit::{Coordinator, camera::Camera},
     directory,
     drafts::Drafts,
     inventory::Inventory,
@@ -41,6 +41,7 @@ pub struct Operations {
     state: Arc<dyn State>,
     drafts: Drafts,
     address: Option<String>,
+    camera: Option<Camera>,
     cache: Mutex<Option<Arc<Connected>>>,
 }
 
@@ -109,9 +110,15 @@ impl Operations {
             clock,
             ids,
             address,
+            camera: None,
             drafts,
             cache: Mutex::new(None),
         }
+    }
+
+    pub fn with_camera(mut self, camera: Option<Camera>) -> Self {
+        self.camera = camera;
+        self
     }
 
     fn connected(&self) -> Result<Arc<Connected>> {
@@ -205,7 +212,7 @@ impl Operations {
             .as_u64()
             .unwrap_or(result::DISPLAY_LIMIT as u64) as usize;
         let markdown = args["response_format"] == "markdown";
-        let mutating = contract.write && args["dryRun"] != true;
+        let mutating = contract.mutating(&args);
         let outcome = match name {
             "mijia_auth" => self.auth(&mut args).await,
             "mijia_status" => Ok(status(self.connections.as_ref(), args["verify"] == true).await),
@@ -215,6 +222,7 @@ impl Operations {
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
             "mijia_device_preferences" => self.preferences(&args).await,
+            "mijia_calibrate_camera" => self.calibrate_camera(&args).await,
             "mijia_graph_draft_begin"
             | "mijia_graph_draft_append"
             | "mijia_graph_draft_edit"
@@ -253,6 +261,17 @@ impl Operations {
             .map(|warnings| format!("{warnings}\n{value}"))
             .or_else(|| markdown.then(|| display::markdown(name, &value)).flatten());
         result::reply(value, mutating, display.as_deref(), limit)
+    }
+
+    async fn calibrate_camera(&self, args: &Value) -> Result<Value> {
+        let camera = self
+            .camera
+            .as_ref()
+            .ok_or(Error::Unavailable("摄像机校准未启用"))?;
+        self.connected()?
+            .writer
+            .calibrate_camera(camera, string(args, "did")?, args["execute"] == true)
+            .await
     }
 
     async fn preferences(&self, args: &Value) -> Result<Value> {

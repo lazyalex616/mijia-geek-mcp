@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=native-build /build/target/release/mijia-geek-mcp /usr/local/bin/mijia-geek-mcp
 COPY --from=native-build /build/target/release/SHA256SUMS /usr/share/doc/mijia-geek-mcp/SHA256SUMS
 COPY --chmod=0644 LICENSE /usr/share/doc/mijia-geek-mcp/LICENSE
+COPY --chmod=0644 crates/mijia-gateway/licenses/go2rtc.txt /usr/share/doc/mijia-geek-mcp/go2rtc.txt
 ENV MCP_TRANSPORT=http MCP_HTTP_HOST=0.0.0.0 MCP_HTTP_PORT=3790 OH_MY_SAGE_STATE_DIR=/var/lib/mijia-geek-mcp
 USER 1000:1000
 STOPSIGNAL SIGTERM
