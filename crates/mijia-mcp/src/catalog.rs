@@ -16,7 +16,10 @@ pub(crate) struct Contract {
 
 impl Contract {
     pub fn mutating(&self, args: &Value) -> bool {
-        if self.definition.name == "mijia_calibrate_camera" {
+        if matches!(
+            self.definition.name.as_ref(),
+            "mijia_calibrate_camera" | "mijia_camera_ptz" | "mijia_camera_presets"
+        ) {
             args["execute"] == true
         } else {
             self.write && args["dryRun"] != true
@@ -61,7 +64,7 @@ fn compile() -> Result<Catalog, ErrorData> {
             return Err(broken());
         }
     }
-    if entries.len() != 36 {
+    if entries.len() != 38 {
         return Err(broken());
     }
     Ok(Catalog {

@@ -20,6 +20,19 @@ struct Probe {
 }
 
 impl CalibrationPort for Probe {
+    fn control<'a>(&'a self, did: &'a str, args: &'a Value) -> Operation<'a, Value> {
+        assert_eq!(did, DID);
+        self.calls.lock().unwrap().push(args["execute"] == true);
+        Box::pin(async move {
+            match args["op"].as_str() {
+                Some("position") => {
+                    Ok(json!({"status":"ok","position":{"angle":50,"elevation":50}}))
+                }
+                Some("list") => Ok(json!({"status":"ok","presets":[]})),
+                _ => Ok(json!({"status":if args["execute"]==true{"sent"}else{"preview"}})),
+            }
+        })
+    }
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status> {
         assert_eq!(did, DID);
         self.calls.lock().unwrap().push(execute);
@@ -165,5 +178,71 @@ async fn sent_does_not_claim_completion_and_lost_receipts_are_not_replayed() {
         *probe.reply.lock().unwrap() = reply;
         denied(&ops, json!({"did":DID})).await;
     }
+    assert!(hub.writes().is_empty());
+}
+
+#[tokio::test]
+async fn camera_control_is_explicitly_bound_and_typed() {
+    let ptz = "mijia_camera_ptz";
+    let marks = "mijia_camera_presets";
+    let (ops, hub, probe) = fixture(true);
+    login(&ops).await;
+    for (tool, args) in [
+        (ptz, json!({"did":DID,"op":"position","execute":true})),
+        (ptz, json!({"did":DID,"op":"list"})),
+        (ptz, json!({"did":DID,"op":"nudge","direction":"clockwise"})),
+        (
+            ptz,
+            json!({"did":DID,"op":"nudge","direction":"up","steps":2}),
+        ),
+        (
+            ptz,
+            json!({"did":"102","op":"nudge","direction":"down","execute":true}),
+        ),
+        (marks, json!({"did":DID,"op":"list","execute":true})),
+        (marks, json!({"did":DID,"op":"goto","index":0})),
+        (
+            marks,
+            json!({"did":DID,"op":"add","name":"test","angle":12,"elevation":102}),
+        ),
+        (
+            marks,
+            json!({"did":DID,"op":"add","name":"test","angle":12,"elevation":1,"index":1}),
+        ),
+        (
+            marks,
+            json!({"did":DID,"op":"goto","index":1,"execute":"true"}),
+        ),
+    ] {
+        assert_eq!(ops.invoke(tool, args).await.is_error, Some(true));
+    }
+    assert!(probe.calls.lock().unwrap().is_empty());
+    for (tool, args, status) in [
+        (ptz, json!({"did":DID,"op":"position"}), "ok"),
+        (
+            ptz,
+            json!({"did":DID,"op":"nudge","direction":"right"}),
+            "preview",
+        ),
+        (
+            ptz,
+            json!({"did":DID,"op":"nudge","direction":"up","execute":true}),
+            "sent",
+        ),
+        (marks, json!({"did":DID,"op":"list"}), "ok"),
+        (marks, json!({"did":DID,"op":"goto","index":1}), "preview"),
+        (
+            marks,
+            json!({"did":DID,"op":"add","name":"test","angle":12,"elevation":1}),
+            "preview",
+        ),
+    ] {
+        let result = ops.invoke(tool, args).await;
+        assert_eq!(result.structured_content.unwrap()["status"], status);
+    }
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [false, false, true, false, false, false]
+    );
     assert!(hub.writes().is_empty());
 }

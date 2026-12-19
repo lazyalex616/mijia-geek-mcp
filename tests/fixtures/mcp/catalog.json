@@ -4239,6 +4239,306 @@
         "additionalProperties": false,
         "$schema": "http://json-schema.org/draft-07/schema#"
       }
+    },
+    {
+      "name": "mijia_camera_ptz",
+      "title": "读取云台坐标或点动一次",
+      "description": "仅限绑定的 3 Pro。position 读取相机报告的水平和俯仰坐标，数值是设备内部刻度。nudge 指定 left、right、up 或 down，默认预览，execute=true 时仅发一次短按并尝试读回坐标。sent 不保证物理到位，unknown 时勿自动重发。不会编辑常看位。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "did": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]*$",
+            "description": "服务端绑定的完整摄像机 DID，使用无前导零的十进制字符串，不接受名称或别名"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "position",
+              "nudge"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "up",
+              "down"
+            ]
+          },
+          "execute": {
+            "type": "boolean",
+            "default": false,
+            "description": "默认仅预览。实际移动或写入需显式传 true。"
+          }
+        },
+        "required": [
+          "did",
+          "op"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "op": {
+                "const": "position"
+              },
+              "direction": false,
+              "execute": {
+                "const": false
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "nudge"
+              }
+            },
+            "required": [
+              "op",
+              "direction"
+            ]
+          }
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "sent",
+              "preview",
+              "verified",
+              "unknown"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "position": {
+            "type": "object",
+            "properties": {
+              "angle": {
+                "type": "integer"
+              },
+              "elevation": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "angle",
+              "elevation"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "up",
+              "down"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": true,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "mijia_camera_presets",
+      "title": "读取、新增或切换相机常看位置",
+      "description": "仅限绑定的 3 Pro。list 读取米家常看位编号、名称和设备坐标。goto 按 index 切换。add 根据 name、angle、elevation 追加常看位，最多 6 个，拒绝重名、重复坐标和覆盖。写入前请先预览，仅 execute=true 执行。verified 表示已回读设备属性，仍需看画面确认物理位置。unknown 时先重新读表，不自动重发。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "did": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]*$",
+            "description": "服务端绑定的完整摄像机 DID，使用无前导零的十进制字符串，不接受名称或别名"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "list",
+              "goto",
+              "add"
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8
+          },
+          "angle": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 101
+          },
+          "elevation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 101
+          },
+          "execute": {
+            "type": "boolean",
+            "default": false,
+            "description": "默认仅预览。实际移动或写入需显式传 true。"
+          }
+        },
+        "required": [
+          "did",
+          "op"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "op": {
+                "const": "list"
+              },
+              "index": false,
+              "name": false,
+              "angle": false,
+              "elevation": false,
+              "execute": {
+                "const": false
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "goto"
+              },
+              "name": false,
+              "angle": false,
+              "elevation": false
+            },
+            "required": [
+              "op",
+              "index"
+            ]
+          },
+          {
+            "properties": {
+              "op": {
+                "const": "add"
+              },
+              "index": false
+            },
+            "required": [
+              "op",
+              "name",
+              "angle",
+              "elevation"
+            ]
+          }
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "sent",
+              "preview",
+              "verified",
+              "unknown"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "presets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "angle": {
+                  "type": "integer"
+                },
+                "elevation": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "angle",
+                "elevation"
+              ]
+            }
+          },
+          "activeIndex": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
+          },
+          "preset": {
+            "type": "object",
+            "properties": {
+              "angle": {
+                "type": "integer"
+              },
+              "elevation": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "angle",
+              "elevation"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": true,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
     }
   ]
 }

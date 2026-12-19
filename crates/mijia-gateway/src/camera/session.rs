@@ -1,4 +1,4 @@
-//! One authenticated LAN session for 3 Pro calibration. Wire format adapted
+//! Authenticated LAN session for the 3 Pro pan/tilt controls. Wire format adapted
 //! from AlexxIT/go2rtc v1.9.14, pkg/xiaomi/{miss,miss/cs2,crypto}.
 //!
 //! MIT License
@@ -51,9 +51,12 @@ const MAX_FRAME: usize = 4096;
 const PING: [u8; 12] = [0, 4, 0x68, 0, 0, 0, 0, 0, 0xf1, 0xe0, 0, 0];
 const PONG: [u8; 12] = [0, 4, 0x68, 0, 0, 0, 0, 0, 0xf1, 0xe1, 0, 0];
 
-pub(super) struct Session {
-    stream: TcpStream,
+mod motor;
+
+pub(super) struct Session<S = TcpStream> {
+    stream: S,
     key: Zeroizing<[u8; 32]>,
+    next_seq: Option<u16>,
 }
 
 pub(super) async fn connect(
@@ -79,7 +82,11 @@ pub(super) async fn connect(
     timeout(Duration::from_secs(5), login(&mut stream, &request))
         .await
         .map_err(|_| LOGIN)??;
-    Ok(Session { stream, key })
+    Ok(Session {
+        stream,
+        key,
+        next_seq: Some(1),
+    })
 }
 
 fn session_key(
@@ -171,7 +178,7 @@ fn login_frame(client: &str, sign: &str) -> Result<Zeroizing<Vec<u8>>, &'static 
 
 enum Step {
     Login,
-    Calibration,
+    Motor(u16),
 }
 
 impl Step {
@@ -179,7 +186,7 @@ impl Step {
         // CS2 TCP prefix, DRW channel zero, then a length-prefixed MISS command.
         let (seq, command): (u16, u32) = match self {
             Self::Login => (0, 0x100),
-            Self::Calibration => (1, 0x1001),
+            Self::Motor(seq) => (seq, 0x1001),
         };
         let n = frame.len() as u16;
         frame[..2].copy_from_slice(&(n - 8).to_be_bytes());
@@ -263,27 +270,28 @@ async fn login(
     Err(FRAME)
 }
 
-impl Session {
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// Consume the session even on an ambiguous write. Success means sent only.
     pub(super) async fn calibrate(mut self) -> Result<(), &'static str> {
-        send_once(&mut self.stream, &self.key).await
+        let seq = self.next_seq.ok_or(UNKNOWN)?;
+        send_once(&mut self.stream, &self.key, seq).await
+    }
+
+    pub(super) async fn nudge(&mut self, direction: &str) -> Result<(), &'static str> {
+        self.tap(direction).await
+    }
+
+    pub(super) async fn position(&mut self) -> Result<(i32, i32), &'static str> {
+        self.current_position().await
     }
 }
 
 async fn send_once(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     key: &[u8; 32],
+    seq: u16,
 ) -> Result<(), &'static str> {
-    const CALIBRATE: &[u8] = b"\x00\x00\x01\x12{\"operation\":5}";
-    let mut frame = [0; HEADER + 8 + CALIBRATE.len()];
-    Step::Calibration.header(&mut frame);
-    let mut nonce = [0; 12];
-    OsRng
-        .try_fill_bytes(&mut nonce[4..])
-        .map_err(|_| "摄像机随机数生成失败")?;
-    frame[HEADER..HEADER + 8].copy_from_slice(&nonce[4..]);
-    frame[HEADER + 8..].copy_from_slice(CALIBRATE);
-    ChaCha20::new(key.into(), (&nonce).into()).apply_keystream(&mut frame[HEADER + 8..]);
+    let frame = motor::Operation::Calibrate.frame(key, seq)?;
     timeout(Duration::from_secs(3), stream.write_all(&frame))
         .await
         .map_err(|_| UNKNOWN)?
@@ -353,6 +361,118 @@ mod tests {
         frame
     }
 
+    fn synthetic_session() -> (Session<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (stream, peer) = tokio::io::duplex(1024);
+        (
+            Session {
+                stream,
+                key: Zeroizing::new([7; 32]),
+                next_seq: Some(1),
+            },
+            peer,
+        )
+    }
+
+    fn motor_reply(json: &[u8], encrypted: bool) -> Vec<u8> {
+        let mut data = 0x113_u32.to_be_bytes().to_vec();
+        data.extend_from_slice(json);
+        if encrypted {
+            let mut wrapped = 0x1001_u32.to_le_bytes().to_vec();
+            let nonce = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            wrapped.extend_from_slice(&nonce[4..]);
+            ChaCha20::new((&[7; 32]).into(), (&nonce).into()).apply_keystream(&mut data);
+            wrapped.extend_from_slice(&data);
+            data = wrapped;
+        }
+        let mut message = (data.len() as u32).to_be_bytes().to_vec();
+        message.extend_from_slice(&data);
+        message
+    }
+
+    fn check_operation(frame: &[u8], seq: u16, op: u8) {
+        assert_eq!(frame.len(), 51);
+        assert_eq!(frame[14..16], seq.to_be_bytes());
+        assert_eq!(frame[20..24], 0x1001_u32.to_be_bytes());
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&frame[24..32]);
+        let mut payload = frame[32..].to_vec();
+        ChaCha20::new((&[7; 32]).into(), (&nonce).into()).apply_keystream(&mut payload);
+        assert_eq!(payload[..4], 0x112_u32.to_be_bytes());
+        assert_eq!(&payload[4..], format!(r#"{{"operation":{op}}}"#).as_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tap_sends_one_packet_and_drains_reports_before_readback() {
+        for (direction, op) in [("left", 1), ("right", 2), ("up", 3), ("down", 4)] {
+            let (mut session, mut peer) = synthetic_session();
+            let stale = motor_reply(br#"{"ret":0,"angle":3,"elevation":5}"#, false);
+            peer.write_all(&fragment(&stale)).await.unwrap();
+            let start = Instant::now();
+            session.nudge(direction).await.unwrap();
+            assert!(start.elapsed() >= Duration::from_secs(1));
+            let latest = motor_reply(br#"{"angle":"31","elevation":66,"ret":"0"}"#, true);
+            let delayed = motor_reply(br#"{"operation":1,"angle":12,"elevation":6}"#, false);
+            peer.write_all(&fragment(&[delayed, latest[..5].to_vec()].concat()))
+                .await
+                .unwrap();
+            peer.write_all(&PING).await.unwrap();
+            peer.write_all(&fragment(&latest[5..])).await.unwrap();
+            assert_eq!(session.position().await.unwrap(), (31, 66));
+            drop(session);
+            let mut sent = Vec::new();
+            peer.read_to_end(&mut sent).await.unwrap();
+            check_operation(&sent[..51], 1, op);
+            check_operation(&sent[51..102], 2, 6);
+            assert_eq!(&sent[102..], &PONG);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_takes_latest_valid_position_in_burst() {
+        let (mut session, mut peer) = synthetic_session();
+        let stale = motor_reply(br#"{"angle":1,"elevation":1}"#, false);
+        let fresh = motor_reply(br#"{"angle":101,"elevation":0}"#, false);
+        peer.write_all(&fragment(&[stale, fresh].concat()))
+            .await
+            .unwrap();
+        assert_eq!(session.position().await.unwrap(), (101, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_invalid_coordinates_and_negative_replies() {
+        for body in [
+            &br#"{"angle":-1,"elevation":101}"#[..],
+            br#"{"angle":1,"elevation":102}"#,
+            br#"{"angle":null,"elevation":5}"#,
+            br#"{"angle":0,"elevation":1,"ret":-5}"#,
+            br#"{"angle":true,"elevation":5}"#,
+        ] {
+            let (mut session, mut peer) = synthetic_session();
+            peer.write_all(&fragment(&motor_reply(body, true)))
+                .await
+                .unwrap();
+            assert!(session.position().await.is_err());
+            assert!(session.nudge("right").await.is_err());
+            drop(session);
+            let mut sent = Vec::new();
+            peer.read_to_end(&mut sent).await.unwrap();
+            check_operation(&sent, 1, 6);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_retry_or_movement_on_invalid_direction_or_query_timeout() {
+        let (mut session, mut peer) = synthetic_session();
+        assert!(session.nudge("5").await.is_err());
+        assert!(session.nudge("stop").await.is_err());
+        assert!(session.position().await.is_err());
+        assert!(session.nudge("up").await.is_err());
+        drop(session);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        check_operation(&sent, 1, 6);
+    }
+
     #[tokio::test]
     async fn fragmented_login_with_ping_sends_no_operation() {
         let (mut client, mut peer) = tokio::io::duplex(1024);
@@ -403,7 +523,7 @@ mod tests {
         let (mut client, mut peer) = tokio::io::duplex(1024);
         let start = Instant::now();
         let key = [7; 32];
-        send_once(&mut client, &key).await.unwrap();
+        send_once(&mut client, &key, 1).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(1200));
         drop(client);
         let mut sent = Vec::new();
@@ -425,7 +545,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ambiguous_partial_write_stops_at_deadline() {
         let (mut client, mut peer) = tokio::io::duplex(9);
-        assert_eq!(send_once(&mut client, &[7; 32]).await, Err(UNKNOWN));
+        assert_eq!(send_once(&mut client, &[7; 32], 1).await, Err(UNKNOWN));
         drop(client);
         let mut sent = Vec::new();
         peer.read_to_end(&mut sent).await.unwrap();

@@ -53,11 +53,10 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let models = Miot::new().map_err(std::io::Error::other)?;
     let maintain = sessions.clone();
     let auto = gateway.automatic.zip(gateway.address.clone());
-    let startup = move || {
-        if let Some((source, address)) = auto {
-            tokio::spawn(maintain.maintain(address, Arc::new(source)));
-        }
-    };
+    let mut camera = gateway.camera;
+    let schedule = camera
+        .as_mut()
+        .and_then(|settings| settings.schedule.take());
     let operations = Operations::new(
         sessions,
         Arc::new(models),
@@ -67,13 +66,22 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         gateway.address,
     )
     .with_camera(
-        gateway
-            .camera
+        camera
             .map(|settings| settings.bind(state))
             .transpose()
             .map_err(|_| std::io::Error::other("invalid camera binding"))?,
     );
-    let handler = Handler::with_operations(Arc::new(operations))
+    let operations = Arc::new(operations);
+    let worker = operations.clone();
+    let startup = move || {
+        if let Some((source, address)) = auto {
+            tokio::spawn(maintain.maintain(address, Arc::new(source)));
+        }
+        if let Some(entry) = schedule {
+            tokio::spawn(worker.run_camera_schedule(entry.graph, entry.hour, entry.minute));
+        }
+    };
+    let handler = Handler::with_operations(operations)
         .map_err(|_| std::io::Error::other("cannot load MCP catalog"))?;
     match options {
         None => {

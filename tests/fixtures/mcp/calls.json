@@ -33,5 +33,15 @@
     "case": "camera disabled by default",
     "request": {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mijia_calibrate_camera","arguments":{"did":"101"}}},
     "response": {"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":"Error: unavailable: 摄像机校准未启用 (calibrate_camera)"}]}}
+  },
+  {
+    "case": "camera ptz disabled by default",
+    "request": {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mijia_camera_ptz","arguments":{"did":"101","op":"position"}}},
+    "response": {"jsonrpc":"2.0","id":8,"result":{"isError":true,"content":[{"type":"text","text":"Error: unavailable: 摄像机直连未启用 (camera_ptz)"}]}}
+  },
+  {
+    "case": "camera presets disabled by default",
+    "request": {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mijia_camera_presets","arguments":{"did":"101","op":"list"}}},
+    "response": {"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"text","text":"Error: unavailable: 摄像机直连未启用 (camera_presets)"}]}}
   }
 ]

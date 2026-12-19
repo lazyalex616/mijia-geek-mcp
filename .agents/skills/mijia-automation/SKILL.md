@@ -276,3 +276,6 @@ Use both validators for small graphs or if draft tools are unavailable. If a com
 - 先检查登录并确认完整 DID 和型号。仅 `chuangmi.camera.061a01` 且服务端单独绑定的设备支持此通道。使用 `mijia_calibrate_camera` 时省略 `execute` 仅预检。
 - 只有用户明确允许云台大幅旋转和短暂离开原监控范围时才传 `execute=true`。一次操作只下发一次，`sent` 需另查画面，`unknown` 或超时不得重发。确认恢复时对比同一常看位置的固定参照物。
 - 校准后镜头可能停在默认方向。已有归位规则时先等下一次复核，不能用反复写入常看位替代机械校准。不要为该型号虚构校准动作编号。
+
+- 使用 `mijia_camera_ptz` 的 `position` 读坐标，`nudge` 单次点动。使用 `mijia_camera_presets` 的 `list` 读常看位，`goto` 按编号定位，`add` 仅追加。实际写入显式指定 `execute=true`。先记录激活位、坐标及取景参照物。返回设备坐标或激活编号相同也要用画面确认回位。
+- 启用规则定时校准时，核对服务端 `MIJIA_CAMERA_CALIBRATION` 的规则编号和时间，网关定时卡片写本规则数字变量 `cameraCalAt=now()`。时间戳并非校准完成证据。按实际耗时设置延迟，再读门磁并调用常看位，不要补发错过的动作。

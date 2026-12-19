@@ -215,6 +215,6 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 先看 `complete` 表示数据是否读全，再看 `summary`、`devices`、`graphs` 和 `warnings`。问题设备关联受影响的规则和卡片，并标明触发、读取或写入角色。规则结构错误、失效引用、变量表读取失败和近期无记录分开报告。检查不写入网关，也不修复或重绑设备。
 
-## 可选的 3 Pro 云台校准
+## 可选的 3 Pro 云台与常看位
 
-0.3.1 新增 `mijia_calibrate_camera`。详见[摄像机直连设置](camera.md)。未启用的安装无需修改，已有的 MIoT 常看位置规则继续照常运行。
+0.3.1 新增 `mijia_calibrate_camera`。0.3.3 增加 `mijia_camera_ptz`、`mijia_camera_presets` 和规则触发的定时校准。详见[摄像机直连设置](camera.md)。未启用的安装无需修改，已有的 MIoT 常看位置规则继续照常运行。

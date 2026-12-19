@@ -36,7 +36,7 @@ def check(exchange, version, build, mode):
     rpc("notifications/initialized", {}, True)
     tools = rpc("tools/list", {})["tools"]
     reference = {item["name"]: item for item in source("catalog.json")["tools"]}
-    assert len(tools) == len(reference) == len({item["name"] for item in tools}) == 36
+    assert len(tools) == len(reference) == len({item["name"] for item in tools}) == 38
     for item in tools:
         for key in ("title", "description", "annotations", "inputSchema", "outputSchema"):
             assert item[key] == reference[item["name"]][key], (item["name"], key)
@@ -59,7 +59,7 @@ def check(exchange, version, build, mode):
         assert call("graph_draft_append", draftId=draft, nodes=[node])["appended"] == expected
     assert call("graph_draft_status", draftId=draft)["nodeCount"] == 1
     assert call("graph_draft_discard", draftId=draft)["discarded"]
-    print(f"{mode} {version}: 36 tools, disconnected calls, validation and isolated drafts accepted")
+    print(f"{mode} {version}: 38 tools, disconnected calls, validation and isolated drafts accepted")
 
 
 def lines(stream):

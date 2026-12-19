@@ -13,13 +13,13 @@ use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Credentials {
-    account: String,
-    pass_token: String,
-    did: String,
-    model: String,
-    ip: Ipv4Addr,
-    mac: String,
+pub(crate) struct Credentials {
+    pub(crate) account: String,
+    pub(crate) pass_token: String,
+    pub(crate) did: String,
+    pub(crate) model: String,
+    pub(crate) ip: Ipv4Addr,
+    pub(crate) mac: String,
 }
 
 impl Drop for Credentials {
@@ -29,7 +29,7 @@ impl Drop for Credentials {
     }
 }
 
-fn parse(raw: &[u8], did: &str) -> Result<Credentials, &'static str> {
+pub(crate) fn parse(raw: &[u8], did: &str) -> Result<Credentials, &'static str> {
     const INVALID: &str = "invalid private camera configuration";
     let c: Credentials = serde_json::from_slice(raw).map_err(|_| INVALID)?;
     if !c
@@ -76,6 +76,15 @@ pub async fn connect(raw: &[u8], did: &str) -> Result<Connected, &'static str> {
 }
 
 impl Connected {
+    /// Raw coordinates used by the Mi Home position selector, not degrees.
+    pub async fn position(&mut self) -> Result<(i32, i32), &'static str> {
+        self.0.position().await
+    }
+    /// A single press, never a continuous motor command.
+    pub async fn nudge(&mut self, direction: &str) -> Result<(), &'static str> {
+        self.0.nudge(direction).await
+    }
+
     /// Consume the session. Any transport failure after this call is indeterminate.
     pub async fn calibrate(self) -> Result<(), &'static str> {
         self.0.calibrate().await

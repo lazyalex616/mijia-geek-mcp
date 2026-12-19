@@ -21,6 +21,9 @@ pub enum Status {
 /// Only return an error for a definite failure before dispatch. A lost
 /// response after attempting a write is Status::Unknown.
 pub trait CalibrationPort: Send + Sync {
+    fn control<'a>(&'a self, _did: &'a str, _args: &'a Value) -> Operation<'a, Value> {
+        Box::pin(async { Err(Error::Unavailable("camera controls disabled")) })
+    }
     fn request<'a>(&'a self, did: &'a str, execute: bool) -> Operation<'a, Status>;
 }
 
@@ -30,6 +33,10 @@ pub struct Camera {
 }
 
 impl Camera {
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
     pub fn new(did: String, port: Box<dyn CalibrationPort>) -> Result<Self> {
         // The local camera session binds exactly one canonical decimal DID.
         if !did
@@ -43,12 +50,12 @@ impl Camera {
 }
 
 impl Coordinator {
-    pub async fn calibrate_camera(
+    async fn prepare_camera(
         &self,
         camera: &Camera,
         did: &str,
         execute: bool,
-    ) -> Result<Value> {
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, Instant)> {
         if did != camera.did {
             return Err(Error::Invalid("仅允许指定摄像机的完整 DID"));
         }
@@ -90,6 +97,33 @@ impl Coordinator {
         if Instant::now() >= deadline {
             return Err(Error::Timeout("核对摄像机状态"));
         }
+        Ok((_turn, deadline))
+    }
+
+    pub async fn camera_control(&self, camera: &Camera, did: &str, args: &Value) -> Result<Value> {
+        let execute = args["execute"] == true;
+        match args["op"].as_str() {
+            Some("list" | "position") if !execute => (),
+            Some("nudge" | "add" | "goto") => (),
+            _ => return Err(Error::Invalid("camera operation")),
+        }
+        let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
+        match timeout_at(deadline, camera.port.control(did, args)).await {
+            Ok(v) => v,
+            Err(_) if execute => Ok(
+                json!({"status":"unknown","message":"可能已执行，请核对实际画面或常看位，勿自动重发。"}),
+            ),
+            Err(_) => Err(Error::Timeout("camera query")),
+        }
+    }
+
+    pub async fn calibrate_camera(
+        &self,
+        camera: &Camera,
+        did: &str,
+        execute: bool,
+    ) -> Result<Value> {
+        let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
         let status = match timeout_at(deadline, camera.port.request(did, execute)).await {
             Ok(reply) => reply?,
             Err(_) if execute => Status::Unknown,

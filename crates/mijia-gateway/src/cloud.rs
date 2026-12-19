@@ -41,6 +41,8 @@ use zeroize::Zeroizing;
 use mijia_service::commit::camera::MODEL;
 use mijia_service::{Error, ports::LoginCode};
 
+pub mod presets;
+
 const LOGIN: &str = "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio";
 const API: &str = "https://api.io.mi.com/app";
 const LIST: &str = "/v2/home/device_list_page";

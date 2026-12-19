@@ -1,12 +1,11 @@
 //! Tool implementations shared by stdio and HTTP with injected adapters.
 mod display;
 mod read;
+mod schedule;
 mod write;
 
-use mijia_rules::{
-    GraphId,
-    text::{self, Context},
-};
+pub use mijia_rules::GraphId;
+use mijia_rules::text::{self, Context};
 use mijia_service::{
     Error, Result,
     commit::{Coordinator, camera::Camera},
@@ -21,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -42,6 +41,7 @@ pub struct Operations {
     drafts: Drafts,
     address: Option<String>,
     camera: Option<Camera>,
+    camera_window: AtomicU64,
     cache: Mutex<Option<Arc<Connected>>>,
 }
 
@@ -111,6 +111,7 @@ impl Operations {
             ids,
             address,
             camera: None,
+            camera_window: AtomicU64::new(0),
             drafts,
             cache: Mutex::new(None),
         }
@@ -229,6 +230,7 @@ impl Operations {
                 .map(|()| json!({"success":true,"connected":false})),
             "mijia_device_preferences" => self.preferences(&args).await,
             "mijia_calibrate_camera" => self.calibrate_camera(&args).await,
+            "mijia_camera_ptz" | "mijia_camera_presets" => self.camera_control(&args).await,
             "mijia_graph_draft_begin"
             | "mijia_graph_draft_append"
             | "mijia_graph_draft_edit"
@@ -267,6 +269,17 @@ impl Operations {
             .map(|warnings| format!("{warnings}\n{value}"))
             .or_else(|| markdown.then(|| display::markdown(name, &value)).flatten());
         result::reply(value, mutating, display.as_deref(), limit)
+    }
+
+    async fn camera_control(&self, args: &Value) -> Result<Value> {
+        let camera = self
+            .camera
+            .as_ref()
+            .ok_or(Error::Unavailable("摄像机直连未启用"))?;
+        self.connected()?
+            .writer
+            .camera_control(camera, string(args, "did")?, args)
+            .await
     }
 
     async fn calibrate_camera(&self, args: &Value) -> Result<Value> {
