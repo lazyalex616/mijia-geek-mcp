@@ -1,6 +1,6 @@
 # Tasks
 
-Local implementation is approved on the personal fork's `refactor/remove-web` branch. Every path is relative to the repository root unless a crate is named. During development the agent may perform static checks only. The operator or approved CI runs executable tests using synthetic data, isolated state and fake peers. Commits, pushes, live login, physical devices, release, cutover and archival require separate decisions.
+Every path is relative to the repository root unless a crate is named. Follow the standing authorization in [AGENTS.md](../../../AGENTS.md) for local implementation, isolated tests, builds, commits, pushes and CI on the personal fork's `refactor/remove-web` branch. Use synthetic data, isolated state and fake peers for tests. Keep live hardware actions, release, cutover, retirement and archival separate.
 
 ## 1. Freeze compatibility before changing runtimes
 
@@ -47,9 +47,9 @@ Local implementation is approved on the personal fork's `refactor/remove-web` br
 ## 6. Replace operational tooling and packaging
 
 - [x] 6.1 Implement `mijia-mcp/src/client.rs` and `mijia-geek-mcp/src/files.rs`. Verify pull, status, push, dry-run, direct calls and read-only round-trip checking against a fake server. Include CRLF, embedded metadata, optional layout headers, multiple consecutive pushes, changed bases, conflicting IDs and incomplete receipts in CLI tests.
-- [ ] 6.2 Update `deploy/install-local.ps1` and `deploy/install-local.sh` for native paths without automatic takeover. Verify quiet Windows startup, macOS launchd and Linux user units in disposable environments, including paths with spaces, service identity, uninstall scope and examples that never print secrets.
+- [x] 6.2 Update `deploy/install-local.ps1` and `deploy/install-local.sh` for native paths without automatic takeover. Verify quiet Windows startup, macOS launchd and Linux user units in disposable environments, including paths with spaces, service identity, uninstall scope and examples that never print secrets.
 - [x] 6.3 Add the native stages to `Dockerfile`, `deploy/docker-compose.yml`, `.dockerignore` and `deploy/.env.example`. Retain the `mijia-state` volume at `/var/lib/mijia-geek-mcp`. Verify non-root health checks, graceful shutdown, container replacement and recovery of drafts and pending operations on Linux x64 and arm64 images without Node.js or a real gateway.
-- [ ] 6.4 Add native build, package and compatibility jobs under `.github/workflows/` and `.github/actions/`. Verify Windows x64, Linux x64/arm64 and macOS x64/arm64 digests and disconnected smoke results; keep macOS independent of routine checks. Verify manual and fork workflows cannot publish.
+- [x] 6.4 Add native build, package and compatibility jobs under `.github/workflows/` and `.github/actions/`. Verify Windows x64, Linux x64/arm64 and macOS x64/arm64 digests and disconnected smoke results; keep macOS independent of routine checks. Verify manual and fork workflows cannot publish.
 - [x] 6.5 Update `README.md`, `deploy/README.md`, `AGENTS.md` and the repository Skill for native commands, mandatory revisions and `.rule` syntax. Document migration from `npx`, `node .../cli.js`, JS imports, stdio and shared HTTP clients. Verify distribution references point to the personal fork and `oh-my-sage-mcp` remains independent.
 
 ## 7. Integration and retirement gates
@@ -61,7 +61,7 @@ Local implementation is approved on the personal fork's `refactor/remove-web` br
 
 ## Workflow follow-up
 
-- The operator approved offline testing, the Linux test VM, commit and push on this fork branch. See [offline verification](../../../docs/native-offline-verification.md) for Windows and Linux x64 evidence. Hardware sign-off is still separate. Keep the connector disabled by default and require explicit deployment opt-in, endpoint binding and verified device identity for physical writes. Linux amd64 and emulated ARM64 images passed the replacement scenarios. Track native package verification separately under 6.4. The single authorized deployment passed read-only verification. The test suite remains isolated.
+- The owner approved routine isolated testing, the Linux test VM, branch commits and pushes, packaging and five-platform CI including macOS and retries. See [verification evidence](../../../docs/native-offline-verification.md) for actual service manager checks and their limits. Linux amd64 and native ARM64 containers passed replacement. The approved deployment passed read-only verification. Keep physical writes outside these tests and require explicit deployment opt-in, endpoint binding and verified device identity.
 
 - The operator must separately accept the migration before 7.4. Do not remove the fallback runtime or use published tags during rehearsal.
 

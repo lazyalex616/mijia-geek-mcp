@@ -36,10 +36,10 @@ ESLint, both TypeScript configurations, in-memory emit, Node syntax, Bash syntax
 
 ## Implementation and gates
 
-OpenSpec reports **33/36** complete. [Offline verification](docs/native-offline-verification.md) records the Windows and Ubuntu x64 results. Both transports list 32 definitions. By default the executable injects `Offline`. Explicit [gateway setup](deploy/README.md#physical-gateway-opt-in) enables the connector and verifies a preconfigured hub ID. The `rules` client can reach a separately configured HTTP endpoint.
+See the [OpenSpec checklist](openspec/changes/rewrite-mijia-in-rust/tasks.md) and [verification evidence](docs/native-offline-verification.md) for the current gates. Both transports list 32 definitions. By default the executable injects `Offline`. Explicit [gateway setup](deploy/README.md#physical-gateway-opt-in) enables the connector and verifies a preconfigured hub ID. The `rules` client can reach a separately configured HTTP endpoint.
 
-- **6.2** still needs real scheduler and login-start evidence on the outstanding platforms. The Ubuntu run used a disposable user unit. Windows and launchd control paths used command substitutes.
-- **6.3** passed on Linux amd64 and under ARM64 emulation. **6.4** still needs native ARM64 and macOS packaging checks. The personal branch includes a read-only rehearsal. macOS is manual only. Never push release tags.
+- **6.2** passed with disposable Windows Task Scheduler, Linux systemd and macOS launchd installations. Windows started the registered task in the existing login session. No sign-out was performed.
+- **6.3** passed on native Linux amd64 and arm64. **6.4** uses a read-only rehearsal on the fork. A dedicated `[native-check] ` commit requests all five native targets, including both Mac architectures. Ordinary branch pushes do not allocate macOS runners. Never push release tags.
 - **7.4** requires explicit acceptance. Retain TypeScript, the existing Docker default, the reference contracts and the upstream MIT attribution.
 - **Separate hardware gate.** Synthetic transport review does not establish a stable physical hub identity. Keep live credentials and devices out of the test suite. Do not enable writes based on a URL, IP address, connection generation or protocol session ID.
 

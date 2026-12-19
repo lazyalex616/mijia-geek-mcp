@@ -45,7 +45,9 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Check the frozen MCP catalog
-        run: node tests/fixtures/mcp/generate.mjs
+        run: |
+          node tests/fixtures/verify-sources.mjs
+          node tests/fixtures/mcp/generate.mjs
       - name: Install Rust 1.99.1
         run: |
           sudo apt-get update

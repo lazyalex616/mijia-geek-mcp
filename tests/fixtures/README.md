@@ -8,6 +8,8 @@ The npm metadata for `oh-my-sage-mcp@0.2.0` identifies `6c3515998fef8e2be4dd83e3
 
 Each digest is SHA-256 of the concatenation, in ascending relative path order, of UTF-8 slash-separated path, NUL, and the 32 raw SHA-256 bytes of that file in UTF-8 without BOM with CRLF normalized to LF.
 
+Run `node tests/fixtures/verify-sources.mjs` to compare all four groups with the working copy. A mismatch prints a proposed row for review and fails the check. The command never updates the snapshot.
+
 | Sources | Files | SHA-256 |
 | --- | ---: | --- |
 | `src/**/*.ts` | 34 | `09dcf89ef486fc134856790a0d72f653624193290ea780a6cd9ce0902f7d5301` |

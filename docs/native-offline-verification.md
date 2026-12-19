@@ -2,13 +2,24 @@
 
 On 2026-12-19 we verified the fork on Windows x64 (Rust 1.99.1, Node 26.12.1) and Ubuntu 26.10 x64 (Rust 1.100.1, Node 26.14.0). We tested the extracted release builds of `0.2.0-dev.1` with the locked MCP SDK 1.29.0. All hub peers, drafts and rule files were synthetic.
 
-## Follow-up verification on 2026-12-19
+## Maintenance verification on 2026-12-19
 
-The following results supersede the initial measurements below. The early run is retained for comparison.
+The [native rehearsal for 8f07a6c](https://github.com/lazyalex616/mijia-geek-mcp/actions/runs/50467231004) used the Rust changes in `a9e51a2`. All seven jobs passed. Windows x64, Linux x64 and ARM64, and macOS Intel and Apple silicon each passed 143 Rust tests and four compatibility cases against the extracted binary. Each package passed archive, executable and license checksums. We also verified the downloaded ZIP against its GitHub artifact digest. Both macOS jobs passed the real launchd check. Windows x64 passed the same Rust suite locally. The subsequent legacy changes in `476ee5f` passed 325 Node tests on both Windows x64 and Ubuntu x64. A clean local installation of the private npm tarball passed the stdio and HTTP smoke tests. No package was published.
+
+- A disposable Windows task launched a binary from a path with spaces through `conhost --headless`. The task used a limited interactive principal, a logon trigger and a one-minute watchdog. Neither host nor child had a visible main window. The child's PID owned the loopback listener. Authenticated CLI status was disconnected. Uninstallation removed the task, configuration, listener and process. Startup was invoked by Task Scheduler in the existing session. We did not sign out of the user's desktop.
+- On Ubuntu, the extracted x64 CI package passed both checksum checks and the actual systemd user installer. We checked the generated unit, its private mode, enablement, active state, executable, user ID, authenticated status and removal of the unit, process, enablement link and port binding.
+- On macOS, the [launchd test](../tests/install/launchd.sh) checked the packaged binary, a path with spaces, plist mode and syntax, RunAtLoad, running job, secret redaction, authenticated CLI status and removal on a disposable runner. Both Linux architectures passed the isolated container replacement check on native runners.
+- The updated file client checked all rules on the approved pilot through reads only. Keep deployment details and gateway data outside the repository. Production uses the earlier native build until a separate cutover.
+
+For a repeat of the Windows workload, the median across 36 six-call sequences was 35.11 ms in Rust and 7.72 ms in TypeScript. The corresponding peak working sets were 16.86 and 112.09 MiB. Timing varies with local storage and host activity. These samples do not isolate individual code changes.
+
+## Earlier follow-up on 2026-12-19
+
+The following measurements predate the maintenance run above and are retained for comparison.
 
 - Rust passed 127 tests on Windows x64 and 127 on Ubuntu x64. This includes rejecting incorrect endpoint bindings, keeping unbound physical connections read-only, and preserving another hub’s unresolved entry when clearing the journal.
 - The opt-in physical connector was deployed to one approved host. The new service retained its HTTP endpoint and access controls. Live login, responsive status, inventory, global variable reads and every saved graph with both revisions were verified. No hardware mutation, rule save or variable change was performed.
-- Docker Engine 29.7.2 ran two generations of each isolated, non-root Linux image with no network, no Node runtime, a read-only root and a private volume. The health check, unauthenticated rejection, draft restoration, duplicate suppression, pending bytes, permissions and SIGTERM exit passed. The native amd64 executable is identical to the deployed image. The AArch64 ELF was cross-compiled and tested under an in-image QEMU interpreter on amd64. The test-only image uses [a separate Dockerfile](../tests/container/Dockerfile.arm64-rehearsal). Native ARM64 hardware verification remains open.
+- Docker Engine 29.7.2 ran two generations of each isolated, non-root Linux image with no network, no Node runtime, a read-only root and a private volume. The health check, unauthenticated rejection, draft restoration, duplicate suppression, pending bytes, permissions and SIGTERM exit passed. The native amd64 executable in that run matched the deployed image. The AArch64 ELF was cross-compiled and tested under an in-image QEMU interpreter on amd64. The test-only image uses [a separate Dockerfile](../tests/container/Dockerfile.arm64-rehearsal).
 - The legacy SDK accepted the four protocol and transport combinations on Windows amd64, Linux amd64 and emulated Linux ARM64.
 
 ### Persistence cost
