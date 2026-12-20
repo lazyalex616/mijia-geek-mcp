@@ -87,6 +87,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         Arc::new(RandomIds),
         gateway.address,
     )
+    .with_monitoring(gateway.monitoring)
     .with_activity(gateway.activity)
     .with_reader(gateway.reader)
     .with_bridge(gateway.bridge, gateway.automation.1.clone())

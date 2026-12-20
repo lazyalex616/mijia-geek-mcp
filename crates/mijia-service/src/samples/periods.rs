@@ -23,7 +23,7 @@ impl Bucket {
             })),
         }
     }
-    fn period(self, at: u64) -> Option<(String, u64, u64)> {
+    pub(super) fn period(self, at: u64) -> Option<(String, u64, u64)> {
         let zone = TimeZone::fixed(Offset::constant(8));
         let local = zone.to_datetime(Timestamp::from_millisecond(at.try_into().ok()?).ok()?);
         let date = local.date();

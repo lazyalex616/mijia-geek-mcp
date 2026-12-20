@@ -218,6 +218,33 @@ The observer reads at most 32 distinct properties and 128 event bindings.
 It does not send a device command. A signal ring cannot guarantee complete
 coverage. Review the final comparison and the per-window counts at exit.
 
+### Reading replay and shadow comparisons
+
+`rules replay` returns an `intentSummary`. For `rules shadow`, inspect
+`last.intentSummary` and `windows[].intentTotals`. Each window is independent.
+Overlapping windows can include the same inputs, so never sum their counts.
+
+- `targets` groups simulated commands by device, service and property or
+  action ID. `totals` aggregates those groups. Single-graph replay includes
+  only `after`. With two graphs, compare `before`, `after` and `timing`.
+- `on` and `off` count boolean true and false writes. Check the property
+  meaning first. A mute flag is also boolean. Numeric 0 and 1 don't count.
+  Consecutive identical payloads within each target count as `repeated`,
+  including the subset `repeatedWithin30s`. A different payload increments
+  `valueTransitions`. These counts cannot establish physical state changes,
+  actual execution, an unwanted shutdown or its cause.
+- Equal-length streams are paired by ordinal within a target. A changed
+  payload counts as `changedValues`. Matching payloads can be earlier or
+  later. `earlierOff` and `laterOff` count the corresponding false writes.
+  For example, a false write moving from 60000 to 45000 ms yields
+  `deltaMs = -15000`. Each target includes up to eight examples. Different
+  lengths contribute only net additions or removals and `unpairedTargets`.
+- Review `suggestions` and `uncoveredBranches` before drawing conclusions.
+  Missing records, clipping, outstanding timers and uncertain live event
+  retention prevent an equivalence verdict. Even a complete replay describes
+  only the supplied inputs. Check the rule's other branches with additional
+  `rules cases` and `rules test` scenarios.
+
 ### Guarding a private batch
 
 `mijia rules guard BATCH.json SUITE.json` verifies the private undo plan and

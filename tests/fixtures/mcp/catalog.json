@@ -5148,6 +5148,33 @@
             "type": "object",
             "properties": {},
             "additionalProperties": true
+          },
+          "exceptions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "did": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "did",
+                "name",
+                "model",
+                "kind"
+              ]
+            }
           }
         },
         "additionalProperties": false,

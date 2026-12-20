@@ -215,7 +215,9 @@ class Monitor:
 
 
 def report(db, n):
-    sensors = [dict(device=d, lastSeen=t, rssi=r, quiet=bool(q)) for d, t, r, q in
+    sensors = [dict(device=d, lastSeen=t, rssi=r, quiet=bool(q),
+                    reception="never_heard" if t is None else "quiet" if q else "heard")
+               for d, t, r, q in
                db.execute("SELECT device,last,rssi,quiet FROM heard ORDER BY device")]
     events = [dict(observedAt=t, kind=k, subject=d) for t, k, d in
               db.execute("SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (n,))]

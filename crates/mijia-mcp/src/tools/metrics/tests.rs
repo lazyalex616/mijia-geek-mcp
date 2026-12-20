@@ -69,6 +69,7 @@ fn observations_and_qualification_are_not_executions() {
             Some(&digest(HUB, "hub", "private.id")),
             false,
             true,
+            &Default::default(),
         )
         .unwrap();
     assert_eq!(report["devices"][0]["portCount"], 3);
@@ -122,7 +123,9 @@ fn timeout_counts_whole_calls_and_ignores_unsupported_sources() {
     assert_eq!(b.total.timeouts, 3);
     assert_eq!(b.total.calls, 3);
     assert_eq!(b.total.read_samples, 0);
-    let report = view(b).view(5, &Index::new(), None, true, true).unwrap();
+    let report = view(b)
+        .view(5, &Index::new(), None, true, true, &Default::default())
+        .unwrap();
     assert_eq!(report["summary"]["repeatedFailures"], 1);
     assert_eq!(report["summary"]["timeoutPercent"], 100.0);
     assert_eq!(report["devices"], json!([]));

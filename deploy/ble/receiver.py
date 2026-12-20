@@ -37,8 +37,8 @@ def pairs(items):
     return result
 
 
-def parse(raw):
-    if not 0 < len(raw) <= LIMIT:
+def parse(raw, limit=LIMIT):
+    if not 0 < len(raw) <= limit:
         raise ValueError()
     return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
 
@@ -65,7 +65,7 @@ def private_windows(file):
             raise ValueError()
 
 
-def private(path, expected_sha256=None):
+def private(path, expected_sha256=None, *, limit=LIMIT):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError()
     for ancestor in (path, *path.parents):
@@ -83,10 +83,10 @@ def private(path, expected_sha256=None):
             private_windows(file)
         elif opened.st_uid != os.geteuid() or opened.st_mode & 0o077:
             raise ValueError()
-        contents = file.read(LIMIT + 1)
+        contents = file.read(limit + 1)
         if expected_sha256 is not None and hashlib.sha256(contents).hexdigest() != expected_sha256:
             raise ValueError()
-        return parse(contents)
+        return parse(contents, limit)
 
 
 def inventory(config):

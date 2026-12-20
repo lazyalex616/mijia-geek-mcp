@@ -33,3 +33,24 @@ Check gaps, retentionLimited and truncated before interpreting the time window. 
 - `mijia bridge plan DID` builds candidate [Geek bindings](geek-bridge.md). Combined reads are limited to eight ports on the same device per set. Each command still requires a dedicated verified binding. Use `mijia bridge doctor` before manual fallback. No automatic failover for ambiguous writes.
 - [Client grants, homes, audit and optional GET routes](access.md) are opt-in. The owner credential retains existing access. Keep separate grants for secondary clients.
 - [BLE reception](../deploy/ble/README.md), [Apple Home](../deploy/apple/README.md), [LAN lighting and stream checks](lan.md) each require their own local configuration. Running the main service does not pair a device or publish any accessory.
+
+## Interpreting device health
+
+Use `mijia health report --json`, `mijia energy --days 7` and `mijia journal report` in a terminal or ask the connected Agent. The server has no web dashboard. For a known local exception, point MIJIA_HEALTH_POLICY_FILE at an absolute private JSON file (0600 on Unix). Supply a verified hubKey from status, one exact device ID and model per entry. Restart the service after reviewing the file.
+
+```json
+{
+  "hubKey": "0000000000000000000000000000000000000000000000000000000000000000",
+  "devices": [
+    {"did":"printer","model":"example.printer","kind":"local_unreachable"},
+    {"did":"key","model":"example.button","kind":"event_only"},
+    {"did":"socket","model":"cuco.plug.v3","kind":"metered_plug"}
+  ]
+}
+```
+
+The alternative removable kind is for occasionally disconnected devices without metering. Exact matches only. An exception is never treated as online or writable. health_check keeps the raw hubOfflineDevices count and separates exceptions from offlineDevices. Device lists and transport diagnostics retain the unmodified local view. Neither the App nor a cloud source is polled to infer availability. Event-only controls retain raw timeout evidence. Expected missing reads do not trigger a repeated-read alarm.
+
+A metered_plug explicitly opts into a local power, relay and fault check during health sampling. This mapping is specific to cuco.plug.v3. The status no_measured_load requires fresh evidence of an energized relay, zero watts and zero fault code. It cannot identify what is plugged in. Missing evidence cannot clear an existing fault. Check lastPowerSample and monthly per channel when viewing energy. Reports group channels by current room and never sum overlapping meters. Only the observed watt channel is integrated if the cumulative counter lacks units.
+
+The optional health task verifies the existing Geek bindings without pulsing variables. Only confirmed configuration drift can raise the drift notification. Missing samples, a stale value or an inaccessible hub cannot prove drift. The journal includes a private home fingerprint for [local BLE comparison](../deploy/ble/README.md). Keep it with the original home. Long-on observations require a contiguous series of on samples with gaps no longer than ten minutes. Enabled rules without matching log evidence may simply have been outside the recording window.

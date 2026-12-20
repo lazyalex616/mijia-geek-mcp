@@ -52,6 +52,55 @@ class Notifications(unittest.TestCase):
         report.update(battery=battery, offline=offline, geekConnected=connected)
         return health.tick(self.state, json.dumps(report).encode(), now, Path("/synthetic"))
 
+    def detailed(self, offset, **fields):
+        now = DAY + offset
+        body = json.loads(sample(now))
+        body.update(geekConnected=True)
+        body.update(fields)
+        return health.tick(self.state, json.dumps(body).encode(), now, Path("/synthetic"))
+
+    def test_meter_and_bridge_require_evidence_and_redact_everything_else(self):
+        bad = dict(status="fault", fault=23, watts=0, did="DO_NOT_SHARE", name="DO_NOT_SHARE")
+        for t in [0, 300, 600]:
+            result = self.detailed(t, metering=[bad, {"status": "unavailable"}], bridgeProblems=2)
+        self.assertEqual(result, "pushed")
+        self.assertEqual(self.state["reported"], ["bridge_drift", "meter_fault"])
+        self.assertIn("1 台计量设备", str(self.runner.call_args))
+        self.assertIn("2 处桥接绑定异常", str(self.runner.call_args))
+        self.assertNotIn("DO_NOT_SHARE", str(self.runner.call_args))
+        self.assertNotIn("DO_NOT_SHARE", str(self.state))
+        for t, meters in enumerate([None, [], [{"status":"unknown","fault":0}],
+                                    [{"status":"off","fault":False}], [None],
+                                    [{"status":"unavailable","fault":0}], [dict(bad, fault=None)]]):
+            self.assertEqual(self.detailed(900 + t*300, metering=meters, bridgeProblems=None), "quiet")
+        self.assertEqual(self.state["reported"], ["bridge_drift", "meter_fault"])
+        ok = [dict(status=s, watts=0, fault=0) for s in ("off", "loaded", "no_measured_load")]
+        self.assertEqual(self.detailed(3000, metering=ok, bridgeProblems=0), "quiet")
+        self.assertEqual(self.detailed(3300, metering=ok, bridgeProblems=0), "pushed")
+        self.assertEqual(self.state["reported"], [])
+
+    def test_unverified_codes_and_malformed_counts_are_unknown(self):
+        codes = {"bridge_drift", "meter_fault", "device_offline"}
+        for value in (None, -1, False, "DO_NOT_SHARE", [], {}):
+            report = json.loads(sample(DAY, codes))
+            report.update(metering=[{"status":"fault","fault":value}], bridgeProblems=value,
+                          offline={"count":value}, geekConnected=True)
+            actual, _, unknown, _ = health.sample(json.dumps(report).encode(), DAY)
+            self.assertFalse(actual & codes)
+            self.assertTrue(codes <= unknown)
+
+    def test_exclusions_clear_old_alerts_without_claiming_device_recovery(self):
+        for key in ["hubOnly", "removable"]:
+            self.state = health.empty()
+            self.state["reported"] = ["device_offline"]
+            report = {"count":0, "complete":True, key:1}
+            for t in [0, 300]:
+                result = self.report(t, offline=report, codes=("device_offline",))
+            self.assertEqual(result, "pushed")
+            self.assertEqual(self.state["reported"], [])
+            self.assertIn("不再计入离线故障", str(self.runner.call_args))
+            self.assertNotIn("恢复", str(self.runner.call_args))
+
     def test_partial_battery_data_warns_but_never_clears(self):
         partial = dict(expected=5, observed=3, low=1, belowPercent=20, complete=False)
         for offset in [0, 300, 600]:
@@ -93,7 +142,7 @@ class Notifications(unittest.TestCase):
         self.assertNotIn("涉及", str(self.runner.call_args))
 
     def test_aggregate_debounce_and_recovery(self):
-        bad = ("hub_offline", "device_offline", "automation")
+        bad = ("hub_offline", "subscriptions", "automation")
         self.assertEqual(self.step(DAY, *bad), "quiet")
         self.assertEqual(self.step(DAY + 300, *bad), "quiet")
         self.assertEqual(self.step(DAY + 600, *bad), "pushed")

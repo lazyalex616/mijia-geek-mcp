@@ -9,6 +9,8 @@ mod display;
 mod journal;
 mod local;
 mod metrics;
+mod monitoring;
+pub use monitoring::Monitoring;
 mod observe;
 mod read;
 mod return_signal;
@@ -47,6 +49,7 @@ struct Connected {
 
 pub struct Operations {
     activity: bool,
+    monitoring: Monitoring,
     connections: Arc<dyn Connections>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdSource>,
@@ -145,6 +148,7 @@ impl Operations {
             ids,
             address,
             activity: false,
+            monitoring: Monitoring::default(),
             reader: None,
             camera: None,
             camera_window: AtomicU64::new(0),

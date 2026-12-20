@@ -117,7 +117,13 @@ impl Operations {
                 Ok(info)
             }
             "mijia_health_check" => {
-                let mut report = health::check(inventory, args, self.clock.millis()).await?;
+                let mut report = health::check_with_policy(
+                    inventory,
+                    args,
+                    self.clock.millis(),
+                    &self.monitoring.rules(hub.identity()),
+                )
+                .await?;
                 if args["withReadings"] == true {
                     let mut options = args.clone();
                     options["refresh"] = json!(false);

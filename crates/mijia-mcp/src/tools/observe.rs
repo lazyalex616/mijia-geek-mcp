@@ -391,6 +391,11 @@ impl Operations {
             return Ok(view);
         }
         let mut faults = vec![];
+        let (excluded, monitored, metering) = self.monitored(reader.identity()).await;
+        self.native_allowed(reader)?;
+        if metering.iter().any(|d| d["status"] == "fault") {
+            faults.push("meter_fault")
+        }
         let mut lost = 0usize;
         let mut sensors = Value::Null;
         let mut units = vec![];
@@ -416,7 +421,10 @@ impl Operations {
                     if let Some(did) = row["did"].as_str() {
                         if row["online"] == true && seen.len() < 2048 {
                             seen.insert(did.to_string());
-                        } else if row["online"] == false && seen.contains(did) {
+                        } else if row["online"] == false
+                            && seen.contains(did)
+                            && !excluded.contains(did)
+                        {
                             lost += 1
                         }
                     }
@@ -521,7 +529,7 @@ impl Operations {
         faults.sort_unstable();
         faults.dedup();
         Ok(
-            json!({"at":now,"issues":faults,"metrics":metrics["summary"],"newlyOffline":lost,"thermometers":sensors,"nativeHub":hub,"hubTransport":routes["hubTransport"],
+            json!({"at":now,"monitoring":monitored,"metering":metering,"issues":faults,"metrics":metrics["summary"],"newlyOffline":lost,"thermometers":sensors,"nativeHub":hub,"hubTransport":routes["hubTransport"],
          "vrfTransport":routes["vrfTransport"],"vrf":units,"subscriptions":routes["subscriptions"],
          "geekConnected":self.connections.active().is_some(),"standbyRoster":self.native.has_roster(),
          "automation":automation,"history":self.state.archive().is_some()}),

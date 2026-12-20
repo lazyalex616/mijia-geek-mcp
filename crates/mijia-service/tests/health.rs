@@ -1,6 +1,12 @@
 //! Synthetic hub with deliberately mixed health. Any write or unsupported RPC fails the test.
-use mijia_service::{Error, health::check, inventory::Inventory, ports::*};
+use mijia_service::{
+    Error,
+    health::{check, check_with_policy},
+    inventory::Inventory,
+    ports::*,
+};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +18,7 @@ const BROKEN: &str = "urn:miot-spec-v2:device:light:0000A001:absent:1";
 struct Fake {
     calls: Mutex<Vec<String>>,
     simple: bool,
+    exceptions: bool,
     fail_devices: bool,
     fail_graphs: bool,
     missing_enable: bool,
@@ -100,6 +107,14 @@ impl HubReader for Fake {
                 {
                     Err(Error::Disconnected)
                 }
+                GetDevList if self.exceptions => Ok(json!({"devList":{
+                    "off":{"urn":LIGHT,"online":false,"name":"Lamp","model":"test.light"},
+                    "other":{"urn":LIGHT,"online":false,"name":"Other","model":"test.light"},
+                    "unknown":{"urn":LIGHT,"online":false},
+                    "active":{"urn":LIGHT,"online":true,"model":"test.light"},
+                    "unreported":{"urn":LIGHT,"model":"test.light"},
+                    "broken":{"urn":BROKEN,"online":false,"model":"test.broken"}
+                }})),
                 GetDevList if self.simple => {
                     Ok(json!({"devList":{"active":{"online":true,"urn":LIGHT}}}))
                 }
@@ -112,6 +127,10 @@ impl HubReader for Fake {
                 }})),
                 GetGraphList if self.fail_graphs => Err(Error::Unavailable("private-list-error")),
                 GetGraphList if self.missing_enable => Ok(json!([{"id":"disabled"}])),
+                GetGraphList if self.exceptions => Ok(json!([
+                    summary("off", "One", true),
+                    summary("broken", "Two", true)
+                ])),
                 GetGraphList if self.simple => Ok(json!([
                     summary("quiet", "Quiet", true),
                     summary("old", "old_BAK", true)
@@ -128,6 +147,11 @@ impl HubReader for Fake {
                 ])),
                 GetGraph => {
                     let nodes = match p["id"].as_str().unwrap() {
+                        did @ ("off" | "broken") => vec![card(
+                            "power",
+                            "deviceOutput",
+                            json!({"did":did,"siid":2,"piid":1,"value":true}),
+                        )],
                         "a" => vec![
                             card("missing", "deviceInput", json!({"did":"gone"})),
                             card(
@@ -462,4 +486,92 @@ async fn bad_time_window_never_queries_the_hub() {
         assert!(check(&inv, &json!({"minutes":n}), NOW).await.is_err());
     }
     assert!(f.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn policy_only_exempts_matching_offline_evidence_and_its_rule_impact() {
+    let f = Arc::new(Fake {
+        exceptions: true,
+        ..Fake::default()
+    });
+    let inv = inventory(&f);
+    let args = json!({});
+    let baseline = check(&inv, &args, NOW).await.unwrap();
+    assert_eq!(baseline["summary"]["hubOfflineDevices"], 4);
+    assert_eq!(baseline["summary"]["offlineDevices"], 4);
+    assert_eq!(baseline["summary"]["affectedGraphs"], 2);
+    assert_eq!(baseline["exceptions"], json!([]));
+    for kind in [
+        "local_unreachable",
+        "removable",
+        "event_only",
+        "metered_plug",
+    ] {
+        let policy = BTreeMap::from([
+            ("off".into(), ("test.light".into(), kind.into())),
+            ("broken".into(), ("test.broken".into(), kind.into())),
+            ("active".into(), ("test.light".into(), kind.into())),
+            ("unreported".into(), ("test.light".into(), kind.into())),
+            ("unknown".into(), ("test.light".into(), kind.into())),
+            ("absent".into(), ("test.light".into(), kind.into())),
+        ]);
+        let result = check_with_policy(&inv, &args, NOW, &policy).await.unwrap();
+        assert_eq!(result["summary"]["hubOfflineDevices"], 4);
+        assert_eq!(result["summary"]["offlineDevices"], 2);
+        assert_eq!(result["summary"]["unreportedDevices"], 1);
+        assert_eq!(result["summary"]["affectedGraphs"], 1);
+        assert_eq!(result["graphs"][0]["id"], "broken");
+        assert_eq!(
+            result["exceptions"],
+            json!([
+                {"did":"broken","name":"broken","model":"test.broken","kind":kind},
+                {"did":"off","name":"Lamp","model":"test.light","kind":kind}
+            ])
+        );
+        assert!(
+            result["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["did"] != "off")
+        );
+        let broken = finding(&result["devices"], "did", "broken");
+        assert_eq!(broken["status"], "hub_offline_exception");
+        assert_eq!(
+            broken["issues"],
+            json!(["spec_unavailable", "urn_mismatch"])
+        );
+        assert_eq!(broken["graphs"][0]["graphId"], "broken");
+        assert_eq!(
+            finding(&result["devices"], "did", "other")["status"],
+            "offline"
+        );
+        assert_eq!(
+            finding(&result["devices"], "did", "unknown")["status"],
+            "offline"
+        );
+        assert_eq!(result["complete"], false);
+    }
+    assert_eq!(check(&inv, &args, NOW).await.unwrap(), baseline);
+}
+
+#[tokio::test]
+async fn stale_models_and_unrecognized_policy_kinds_do_not_hide_devices() {
+    let f = Arc::new(Fake {
+        exceptions: true,
+        ..Fake::default()
+    });
+    let inv = inventory(&f);
+    let baseline = check(&inv, &json!({}), NOW).await.unwrap();
+    for (model, kind) in [
+        ("test.Light", "removable"),
+        ("", "event_only"),
+        ("test.light", "skip"),
+    ] {
+        let policy = BTreeMap::from([("off".into(), (model.into(), kind.into()))]);
+        let result = check_with_policy(&inv, &json!({}), NOW, &policy)
+            .await
+            .unwrap();
+        assert_eq!(result, baseline);
+    }
 }

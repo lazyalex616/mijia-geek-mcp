@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 pub struct Gateway {
     pub history: (u32, u32),
     pub activity: bool,
+    pub monitoring: mijia_mcp::tools::Monitoring,
     pub network: mijia_gateway::network::Policy,
     pub bridge: Option<String>,
     pub automation: (Option<String>, Option<String>),
@@ -181,7 +182,19 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
         Some("1") if days > 0 => true,
         _ => return Err("MIJIA_ACTIVITY_LOG requires 0 or 1 and enabled history"),
     };
+    let monitoring = if let Some(file) = env("MIJIA_HEALTH_POLICY_FILE") {
+        let path = std::path::Path::new(&file);
+        if !path.is_absolute() {
+            return Err("private health policy requires an absolute path");
+        }
+        let data = crate::account::read_bounded(path, 65536)
+            .map_err(|_| "cannot read private health policy")?;
+        mijia_mcp::tools::Monitoring::parse(&data).map_err(|_| "invalid private health policy")?
+    } else {
+        Default::default()
+    };
     let gateway = Gateway {
+        monitoring,
         activity,
         history: (days, rows),
         network: mijia_gateway::network::Policy::parse(&env)?,
@@ -222,6 +235,7 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MIJIA_ACCESS_DIR"
                 | "MIJIA_LOCAL_API"
                 | "MIJIA_ACTIVITY_LOG"
+                | "MIJIA_HEALTH_POLICY_FILE"
                 | "OH_MY_SAGE_HISTORY_DAYS"
                 | "OH_MY_SAGE_HISTORY_MAX_ROWS"
                 | "MIJIA_STRICT_LOCAL"
@@ -356,6 +370,7 @@ mod tests {
                 | "MIJIA_ACCESS_DIR"
                 | "MIJIA_LOCAL_API"
                 | "MIJIA_ACTIVITY_LOG"
+                | "MIJIA_HEALTH_POLICY_FILE"
                 | "OH_MY_SAGE_HISTORY_DAYS"
                 | "OH_MY_SAGE_HISTORY_MAX_ROWS"
                 | "MIJIA_STRICT_LOCAL"

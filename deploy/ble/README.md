@@ -103,3 +103,24 @@ The only supported plan is a reviewed, single-device local lighting step. Use an
 3. Start the monitor with its normal arguments and `--execute --cli /absolute/path/to/mijia`. The program checks its private policy, the hub fingerprint and the age of the validated frame before dispatch. It creates a pending record before attempting the command. A missing receipt or timeout leaves the rule blocked. Inspect actual state before manually retiring an unresolved configuration. Never replay it automatically.
 
 Run `python -IB deploy/ble/test_receiver.py` to exercise the monitor with synthetic radio and CLI peers. A successful offline run does not validate the sensor firmware, live reception, real scene execution or signal coverage.
+
+### Passive discovery and offline comparison
+
+Use `watch.py --status --state /private/ble-state` to check reception for the existing allowlist. Each alias has `reception` set to `never_heard`, `heard` or `quiet` as of the monitor's last update. No scan is started by this command. Only authenticated packets seen by the running passive monitor update the list. Nearby unlisted devices are ignored.
+
+On the Linux receiver, supply a private journal export and a separate owner-only binding file. Use absolute paths. Pin the actual 64-character installation fingerprint from `mijia status --json`. Verify the device ID, port, units and meaning of boolean states yourself. The example uses placeholders.
+
+```json
+{"hubKey":"<installation fingerprint>","toleranceSeconds":30,"quietSeconds":3600,
+ "bindings":[{"device":"study","property":"temperature","did":"fixture","siid":2,"piid":1}]}
+```
+
+```sh
+mijia journal export --days 1 --out /private/day.json
+python -IB deploy/ble/compare.py --state /private/ble-state \
+  --bindings /private/bindings.json --journal /private/day.json
+```
+
+The second command reads SQLite in read-only mode. No keys, radio, network or actions are used. It pairs the earliest compatible observations in time order, once each, inside the export window. Numeric bias is BLE minus hub in Celsius or percentage points. Contact and motion use boolean disagreement counts. Coverage is the fraction matched on each side, or null for an empty series. Duplicates count identical timestamp/value rows after packet deduplication. Conflicting rows are rejected. RSSI summarizes retained BLE samples in dBm.
+
+Quiet intervals include both window edges. Silence, clock drift, a change-only journal and retention limits can all reduce coverage. Check the export's gap count and truncation flags. These observations cannot establish packet loss or an outage. Keep bindings, clock settings and the state directory specific to one home.

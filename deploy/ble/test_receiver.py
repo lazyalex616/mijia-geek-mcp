@@ -149,6 +149,7 @@ class MonitorTests(unittest.TestCase):
         self.monitor()
         self.assertFalse(self.frame(b"invalid", None))
         self.assertIsNone(watch.report(self.db, 5)["sensors"][0]["lastSeen"])
+        self.assertEqual(watch.report(self.db, 5)["sensors"][0]["reception"], "never_heard")
         self.frame(b"first", 41)
         first = self.now
         self.frame(b"first", 41)
@@ -157,11 +158,13 @@ class MonitorTests(unittest.TestCase):
         self.service.tick(self.now)
         self.service.tick(self.now)
         self.assertEqual(len(watch.report(self.db, 5)["events"]), 1)
+        self.assertEqual(watch.report(self.db, 5)["sensors"][0]["reception"], "quiet")
         self.assertFalse(self.frame(b"second", 66))
         report = watch.report(self.db, 8)
         self.assertEqual([e["kind"] for e in report["events"]], ["frames_resumed", "no_recent_frames"])
         self.assertEqual(len(report["samples"]), 2)
         self.assertEqual(report["sensors"][0]["rssi"], -51)
+        self.assertEqual(report["sensors"][0]["reception"], "heard")
         self.assertNotIn(address, json.dumps(report))
         self.service.tick(self.now + 2 * watch.DAY + 1)
         self.assertEqual(watch.report(self.db, 8)["samples"], [])
@@ -248,6 +251,75 @@ class MonitorTests(unittest.TestCase):
             status = watch.run(Obj(state=root, status=True, execute=False, cli=None, config=None,
                                    keys=None, policy=None, limit=25))
             self.assertEqual(status["sensors"][0]["device"], "example")
+
+compare_spec = importlib.util.spec_from_file_location("comparison", source.with_name("compare.py"))
+comparison = importlib.util.module_from_spec(compare_spec)
+compare_spec.loader.exec_module(comparison)
+
+
+class ComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.db = watch.sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.monitor = watch.Monitor(self.db, inventory, {}, 1000)
+        port = dict(did="private-id", siid=2, piid=1)
+        self.cfg = dict(hubKey="f"*64, toleranceSeconds=1, quietSeconds=5,
+                        bindings=[dict(port, device="example", property="temperature")])
+        sample1 = dict(port, value=20, unit="celsius", observedAt=2000)
+        self.export = dict(hubKey="f"*64, execute=False, localOnly=True, measurement="observations_only",
+                           gaps=1, retentionLimited=False, truncated=True, to=15000, counts={"readings":4},
+                           readings=[sample1, sample1, dict(sample1, observedAt=6000),
+                                     dict(sample1, did="other")])
+        self.export["from"] = 1000
+        self.db.executemany("INSERT INTO samples VALUES(?,?,?,?,?)", [
+            ("example","temperature",str(value),at,rssi)
+            for value, at, rssi in [(21,1500,-71),(19,2200,-51),(23,6500,-49),(30,20000,-33)]])
+
+    def test_pairing_is_bounded_one_to_one_and_redacted(self):
+        result = comparison.compare(self.db, self.cfg, self.export)
+        self.assertNotIn("private-id", json.dumps(result))
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["hubGaps"], 1)
+        row = result["bindings"][0]
+        self.assertEqual(row["matched"], 2)
+        self.assertEqual(row["meanBias"], 2)
+        self.assertEqual(row["bleCoverage"], 2/3)
+        self.assertEqual(row["hubCoverage"], 1)
+        self.assertEqual(row["ble"]["rssiDbm"]["max"], -49)
+        self.assertEqual(row["hub"]["duplicates"], 1)
+        self.assertEqual(row["ble"]["longestSilenceMs"], 8500)
+        self.assertEqual(row["hub"]["quietIntervals"], 1)
+        self.assertEqual(comparison.match([(1,True)],[(1,False)],0,True)["disagreements"],1)
+        self.assertIsNone(comparison.match([],[],0,False)["hubCoverage"])
+
+    def test_bad_bindings_units_and_conflicts_are_refused(self):
+        entry = self.cfg["bindings"][0]
+        for config in [dict(self.cfg, hubKey="a"*64), dict(self.cfg, bindings=[entry,entry]),
+                       dict(self.cfg, bindings=[dict(entry, device="unlisted")])]:
+            with self.assertRaises(ValueError):
+                comparison.compare(self.db, config, self.export)
+        for changes in [dict(value=21), dict(unit="fahrenheit"), dict(value=True)]:
+            journal = dict(self.export, readings=self.export["readings"].copy())
+            journal["readings"][1] = dict(journal["readings"][1], **changes)
+            with self.assertRaises(ValueError):
+                comparison.compare(self.db, self.cfg, journal)
+
+    def test_private_cli_uses_only_read_only_database(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            file = root / "monitor.sqlite3"
+            with watch.contextlib.closing(watch.sqlite3.connect(file)) as target:
+                self.db.commit()
+                self.db.backup(target)
+            before = file.read_bytes()
+            with patch.object(sys, "argv", ["compare.py", "--bindings", "config", "--state", str(root),
+                                             "--journal", "journal"]), patch.object(
+                    comparison.watch, "state_file", return_value=file), patch.object(
+                    comparison.watch.radio, "private", side_effect=[self.cfg, self.export]), patch("builtins.print") as out:
+                self.assertEqual(comparison.main(),0)
+                self.assertEqual(json.loads(out.call_args.args[0])["bindings"][0]["matched"],2)
+            self.assertEqual(before, file.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

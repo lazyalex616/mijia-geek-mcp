@@ -581,6 +581,8 @@ fn battery_report(snapshot: &Value) -> Value {
 fn offline_report(health: &Value, audit: &Value) -> Value {
     let summary = &audit["summary"];
     let mut impacted = std::collections::BTreeSet::new();
+    let exceptions = audit["exceptions"].as_array().cloned().unwrap_or_default();
+    let count_kind = |k: &str| exceptions.iter().filter(|d| d["kind"] == k).count();
     for device in audit["devices"]
         .as_array()
         .into_iter()
@@ -603,6 +605,8 @@ fn offline_report(health: &Value, audit: &Value) -> Value {
         .as_array()
         .is_some_and(|a| !a.iter().any(|v| v == "hub_offline"));
     json!({"count":(known||lost>0).then_some(offline.max(lost)),
+        "hubOnly":count_kind("local_unreachable"),"removable":count_kind("removable")+count_kind("metered_plug"),
+        "eventOnly":count_kind("event_only"),"exceptions":exceptions,"appStateChecked":false,
         "complete":known && hub_ok && summary["unreportedDevices"]==0 && summary["missingDevices"]==0,
         "affectedEnabledRules":known.then_some(impacted.len()),
         "rulesComplete":known && audit["complete"]==true && lost<=offline})
@@ -638,6 +642,30 @@ async fn health_report(client: &dyn Tools) -> Result<Value> {
         h["activity"] = counts;
     }
     h["offline"] = offline_report(&h, &audit);
+    if h["geekConnected"] == true
+        && let Ok(b) = status(client, json!({"section":"bridge"})).await
+        && b["configured"] == true
+        && let Some(rows) = b["bindings"].as_array()
+    {
+        let drift = rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["reason"].as_str(),
+                    Some(
+                        "Geek bridge graph changed"
+                            | "Geek bridge variable type or scope changed"
+                            | "Geek bridge wiring or port mismatch"
+                            | "Geek bridge device or property changed"
+                            | "Geek bridge hub changed"
+                    )
+                )
+            })
+            .count();
+        if drift > 0 || rows.iter().all(|r| r["ready"] == true) {
+            h["bridgeProblems"] = json!(drift);
+        }
+    }
     Ok(h)
 }
 pub(super) async fn run(client: &dyn Tools, args: &Value) -> Result<Value> {

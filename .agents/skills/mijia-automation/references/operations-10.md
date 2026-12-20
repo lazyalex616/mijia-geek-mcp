@@ -9,3 +9,5 @@
 5. rules drift BACKUP 检查外部修改，rules map home.svg --nas 查看关联。rules prune DIR --keep-days 90 仅预览待清理的备份。所有导出留在私有目录。
 6. scene inspect FILE 检查导出结构，scene convert FILE OUT 预检且不执行。账号、场景名和列表不足以还原动作。bridge plan DID 仅生成候选，独立核对后才能授权。energy --days 7 仅读有单位的实测通道，没有记录不能推断零度电。
 7. access list、access audit 仅供管理者复核。按需要给副客户端独立权限。不要输出任何密钥、配对码或 bearer。BLE 需要兼容接收器，Apple 家庭需要单独配对。
+
+健康检查用 health report --json。先看 offline.count，再看 hubOnly、removable 和 exceptions。不要把本地不可达说成 App 离线，不要用属性读取超时判断纯事件按键故障。metering 中 no_measured_load 表示开关已开、测得 0 W 且故障码为 0，无法推断实际接了什么。能耗只报告实测通道、覆盖时间和估算范围。用户通过对话或 CLI 查看，项目没有网页面板。

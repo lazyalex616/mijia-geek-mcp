@@ -150,6 +150,8 @@ struct Impact {
 #[derive(Default)]
 struct Report {
     inventory: Map<String, Value>,
+    // Only exact matches currently reported offline by this hub.
+    exceptions: BTreeMap<String, String>,
     impacts: BTreeMap<String, Impact>,
     variables: Variables,
     active: Option<HashSet<String>>,
@@ -232,7 +234,7 @@ impl Report {
                         "inventory_unavailable"
                     }),
                     Some(device) => {
-                        if device["online"] == false {
+                        if device["online"] == false && !self.exceptions.contains_key(did) {
                             kinds.push("offline");
                         } else if !device["online"].is_boolean() {
                             kinds.push("online_unreported");
@@ -292,7 +294,8 @@ impl Report {
     fn finish(mut self, rows: Vec<ScannedGraph>, minutes: Option<u64>, failures: usize) -> Value {
         let graphs: Vec<_> = rows.iter().filter_map(|row| self.graph(row)).collect();
         let mut devices = vec![];
-        let mut offline = 0;
+        let mut exceptions = vec![];
+        let mut offline = 0usize;
         let mut unreported = 0;
         let mut missing = 0;
         let mut no_spec = 0;
@@ -322,9 +325,17 @@ impl Report {
                     match device["online"].as_bool() {
                         Some(true) => "online",
                         Some(false) => {
-                            offline += 1;
-                            impact.issues.insert("offline");
-                            "offline"
+                            if let Some(kind) = self.exceptions.get(&did) {
+                                exceptions.push(json!({
+                                    "did":did,"name":device["name"].as_str().unwrap_or(&did),
+                                    "model":device["model"],"kind":kind
+                                }));
+                                "hub_offline_exception"
+                            } else {
+                                offline += 1;
+                                impact.issues.insert("offline");
+                                "offline"
+                            }
                         }
                         None => {
                             unreported += 1;
@@ -352,19 +363,31 @@ impl Report {
             "summary":{
                 "deviceCount":self.inventory.len(),"graphCount":rows.len(),
                 "affectedDevices":devices.len(),"affectedGraphs":graphs.len(),
-                "offlineDevices":offline,"unreportedDevices":unreported,"missingDevices":missing,
+                "offlineDevices":offline,"hubOfflineDevices":offline+exceptions.len(),
+                "unreportedDevices":unreported,"missingDevices":missing,
                 "specUnavailable":no_spec,"unreadableGraphs":self.unreadable,
                 "missingVariableRefs":self.missing_variable_refs,"urnMismatches":self.mismatched_urns,
                 "structureErrors":self.structure_errors,
                 "variableScopeFailures":failures,"quietGraphs":self.quiet,"minutes":minutes
             },
-            "devices":devices,"graphs":graphs,"warnings":self.warnings,"complete":self.complete
+            "exceptions":exceptions,"devices":devices,"graphs":graphs,"warnings":self.warnings,"complete":self.complete
         })
     }
 }
 
 /// 检查当前网关。complete 只标记是否完成清单、规则、规格、变量表和可选日志读取。
 pub async fn check(inventory: &Inventory, args: &Value, now: u64) -> Result<Value> {
+    check_with_policy(inventory, args, now, &BTreeMap::new()).await
+}
+
+/// The caller scopes policy to the authenticated hub. An exact match only
+/// exempts the hub's offline flag, never an unrelated fault or missing evidence.
+pub async fn check_with_policy(
+    inventory: &Inventory,
+    args: &Value,
+    now: u64,
+    policy: &BTreeMap<String, (String, String)>,
+) -> Result<Value> {
     if !args.is_object()
         || ["refresh", "includeBackups", "enabledOnly"]
             .iter()
@@ -405,6 +428,18 @@ pub async fn check(inventory: &Inventory, args: &Value, now: u64) -> Result<Valu
     });
     match detail {
         Ok(devices) => {
+            for (did, (model, kind)) in policy {
+                if matches!(
+                    kind.as_str(),
+                    "local_unreachable" | "removable" | "event_only" | "metered_plug"
+                ) && !model.trim().is_empty()
+                    && let Some(device) = devices.get(did)
+                    && device["online"] == false
+                    && device["model"] == model.as_str()
+                {
+                    report.exceptions.insert(did.clone(), kind.clone());
+                }
+            }
             report.inventory_available = true;
             report.inventory = devices;
         }

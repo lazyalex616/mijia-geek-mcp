@@ -43,10 +43,23 @@ class Cases(unittest.TestCase):
         self.sent = []
         self.error = None
         self.temperature = 24
+        self.lamp = {1: True, 2: 48, 3: 4000}
 
     def rpc(self, tool, args):
         if tool == "status":
             return {"connected": True, "responsive": True, "hubKey": "0" * 64}
+        if tool == "get_properties" and args["device"] == "demo6":
+            i = int(args["properties"][0].split("/")[1])
+            name, unit, limits = {1: ("on", None, None), 2: ("brightness", "percentage", [1, 100, 1]),
+                                  3: ("color-temperature", "kelvin", [2700, 6500, 100])}[i]
+            prop = {"siid": 2, "piid": i, "did": "demo6", "serviceName": "light", "name": name,
+                    "value": self.lamp[i], "source": "hub", "transport": "native_mips", "unit": unit}
+            if limits:
+                prop["range"] = dict(zip(("min", "max", "step"), limits))
+                if self.error == "drift":
+                    prop["range"]["max"] += 1
+            return {"complete": True, "devices": [{"did": "demo6", "model": "example.light.one",
+                    "category": "light", "online": True, "properties": [prop]}]}
         if tool == "get_properties":
             return {"complete": True, "devices": [{
                 "model": "example.switch.one", "online": True, "did": "demo5",
@@ -58,8 +71,18 @@ class Cases(unittest.TestCase):
             return {"transport": "native_miio", "complete": True, "devices": [{
                 "name": "demo", "deviceKey": "1" * 32, "transport": "native_miio", "online": True,
                 "power": True, "mode": 0, "roomTemperature": 25, "temperature": self.temperature}]}
+        if tool == "control":
+            request, = args["items"]
+            i = int(request["property"].split("/")[1])
+            item = dict(request, did=request["device"][4:], siid=2, piid=i, transport="native_mips",
+                        status="verified" if args["execute"] else "preview")
+            if self.error == "misdirected":
+                item["piid"] += 1
+            if self.error == "wrong_value":
+                item["value"] = True
         if not args["execute"]:
-            return {"complete": self.error != "preview", "execute": False, "localOnly": True}
+            return {"complete": self.error != "preview", "execute": False, "localOnly": True,
+                    "transport": "native_mips", "items": [item] if tool == "control" else []}
         self.sent.append(args)
         if self.error == "timeout":
             raise TimeoutError()
@@ -69,10 +92,89 @@ class Cases(unittest.TestCase):
             if self.error != "vrf-mismatch":
                 self.temperature = change["value"]
             return dict(report, changes=[change])
-        return dict(report, items=[{"actual": self.error != "mismatch", "status": "verified", "did": "demo5",
-                                    "readbackTransport": "native_mips", "siid": 2, "piid": 1}])
+        if item["did"] == "demo6" and self.error != "stale":
+            self.lamp[i] = item["value"]
+        item.update(actual=item["value"] if self.error != "mismatch" else False,
+                    readbackTransport="native_mips")
+        return dict(report, transport="native_mips", items=[item])
+
+    def lamp_binding(self, brightness=True, color=True):
+        row = self.config["bindings"][6]
+        row.update(brightness=dict(port="2/2", min=1, max=100, step=1, write=brightness),
+                   colorTemperature=dict(port="2/3", min=2700, max=6500, step=100, write=color))
+        self.local = hap.Local(self.config, self.folder, self.rpc)
+        return row
+
+    def test_hap_light_channels_and_independent_permissions(self):
+        row = self.lamp_binding(brightness=False)
+        async def exercise():
+            driver = hap.make(self.local, self.folder)
+            lamp = driver.accessory.accessories[14]
+            lamp.update(self.local.read(row))
+            self.assertEqual(lamp.values, {"On": True, "Brightness": 48, "ColorTemperature": 250})
+            for field in ("Brightness", "On"):
+                char = lamp.service.get_characteristic(field)
+                self.assertNotIn("pw", char.properties["Permissions"])
+                with self.assertRaises(ValueError):
+                    await char.delegate.on_set(True, None)
+            temp = lamp.service.get_characteristic("ColorTemperature")
+            self.assertIn("pw", temp.properties["Permissions"])
+            self.assertEqual((temp.properties["minValue"], temp.properties["maxValue"]), (154, 370))
+            await temp.delegate.on_set(300, None)
+            self.assertEqual(await temp.delegate.on_get(None), 303)
+            self.assertEqual(self.sent, [{"items": [{"device": "did:demo6", "property": "2/3", "value": 3300}],
+                                          "execute": True}])
+        asyncio.run(exercise())
+
+    def test_lamp_strict_levels_and_receipts(self):
+        row = self.lamp_binding(color=False)
+        row["write"] = True
+        for field, value in (("Brightness", 0), ("Brightness", True), ("ColorTemperature", 200), ("Hue", 30)):
+            with self.assertRaises(ValueError):
+                self.local.write(row, field, value)
+        self.lamp[1] = False
+        with self.assertRaises(ValueError):
+            self.local.write(row, "Brightness", 80)
+        self.lamp[1] = True
+        for error in ("drift", "wrong_value", "misdirected"):
+            self.error = error
+            with self.assertRaises(ValueError):
+                self.local.write(row, "Brightness", 1)
+        self.assertEqual(self.sent, [])
+        self.error = None
+        self.local.write(row, "Brightness", 88)
+        self.local.write(row, "Brightness", 88)
+        self.assertEqual(self.lamp[2], 88)
+        self.assertEqual(len(self.sent), 1)
+        self.error = "stale"
+        with self.assertRaises(ValueError):
+            self.local.write(row, "Brightness", 70)
+        self.assertTrue(self.local.pending.exists())
+        with self.assertRaises(ValueError):
+            self.local.write(row, "Brightness", 70)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_lamp_mapping_and_pin(self):
+        row = self.lamp_binding()
+        hap.pin(self.folder, self.local.hub, self.local.rows)
+        row["colorTemperature"]["write"] = False
+        hap.pin(self.folder, self.local.hub, self.local.rows)
+        temp = row["colorTemperature"]
+        for v, k in ((154, 6500), (250, 4000), (370, 2700)):
+            self.assertEqual(hap.lamp_target("ColorTemperature", temp, v), k)
+        for v in (153, 371, True, 250.5):
+            with self.assertRaises(ValueError):
+                hap.lamp_target("ColorTemperature", temp, v)
+        for port in ("2/1", "2/2", "3/3"):
+            temp["port"] = port
+            with self.assertRaises(ValueError):
+                hap.bind([row])
+        temp["port"] = "2/4"
+        with self.assertRaises(ValueError):
+            hap.pin(self.folder, self.local.hub, self.local.rows)
 
     def test_real_hap_offline(self):
+        self.lamp_binding()
         stream = io.StringIO()
         with redirect_stdout(stream):
             asyncio.run(hap.self_test(self.config))

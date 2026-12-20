@@ -110,7 +110,7 @@ pub(super) async fn run(c: &dyn Tools, verb: &str, args: &[&str]) -> Result<Valu
         }
     }
     let truncated = events["truncated"] == true || samples["truncated"] == true;
-    let mut result = json!({"from":samples["from"],"to":events["to"],"gaps":gaps,"truncated":truncated,
+    let mut result = json!({"hubKey":samples["hubKey"],"from":samples["from"],"to":events["to"],"gaps":gaps,"truncated":truncated,
         "retentionLimited":samples["retentionLimited"]==true||events["retentionLimited"]==true,
         "measurement":"observations_only","parametersStored":false,"localOnly":true,"execute":false});
     let rows = samples["items"].take();
@@ -118,6 +118,31 @@ pub(super) async fn run(c: &dyn Tools, verb: &str, args: &[&str]) -> Result<Valu
     result["counts"] = counts.clone();
     if verb == "report" {
         result["analysis"] = review(&rows, &activity);
+        if did.is_none() {
+            let roster = c
+                .call("mijia_get_graphs", json!({"response_format":"json"}))
+                .await?;
+            let status = c.call("mijia_status", json!({"verify":true})).await?;
+            if status["hubKey"] != samples["hubKey"] {
+                return Err(Error::Replaced);
+            }
+            if roster["truncated"] != true
+                && let Some(graphs) = roster["graphs"].as_array()
+            {
+                let active = activity
+                    .iter()
+                    .filter_map(|e| e["rule"].as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                result["analysis"]["enabledWithoutLogEvidence"] = json!(
+                    graphs
+                        .iter()
+                        .filter(|g| g["enable"] == true)
+                        .filter_map(|g| g["id"].as_str().or_else(|| g["graphId"].as_str()))
+                        .filter(|k| !active.contains(*k))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     } else {
         result["readings"] = rows;
         result["events"] = json!(signals);
@@ -136,6 +161,7 @@ fn review(data: &Value, activity: &[Value]) -> Value {
     let mut rules = BTreeMap::<&str, [usize; 3]>::new();
     let mut repeats = BTreeMap::<(&str, &str), u64>::new();
     let mut rapid = vec![];
+    let mut spans = BTreeMap::<&str, (u64, u64)>::new();
     for item in activity {
         let Some(id) = item["rule"].as_str() else {
             continue;
@@ -147,6 +173,9 @@ fn review(data: &Value, activity: &[Value]) -> Value {
             _ => 2,
         };
         rules.entry(id).or_default()[index] += 1;
+        if let Some(at) = item["at"].as_u64() {
+            spans.entry(id).or_insert((at, at)).1 = at;
+        }
         if index == 1
             && let (Some(node), Some(at)) = (item["nodeId"].as_str(), item["at"].as_u64())
             && let Some(prior) = repeats.insert((id, node), at)
@@ -158,6 +187,8 @@ fn review(data: &Value, activity: &[Value]) -> Value {
     }
     let mut states = BTreeMap::new();
     let mut cycles = vec![];
+    let mut longest = BTreeMap::new();
+    let mut streaks = BTreeMap::new();
     for row in data.as_array().into_iter().flatten() {
         if row["name"] != "on" {
             continue;
@@ -171,6 +202,21 @@ fn review(data: &Value, activity: &[Value]) -> Value {
         ) else {
             continue;
         };
+        let port = (did, s, p);
+        if b {
+            let (begin, prior) = streaks.entry(port).or_insert((at, at));
+            if at.saturating_sub(*prior) > 600000 {
+                *begin = at;
+            }
+            *prior = at;
+            let ms = at.saturating_sub(*begin);
+            if ms >= 4 * 3600000 {
+                let entry = longest.entry(port).or_insert(0);
+                *entry = ms.max(*entry);
+            }
+        } else {
+            streaks.remove(&port);
+        }
         let (last, changed, count) = states.entry((did, s, p)).or_insert((b, at, 0));
         if *last == b {
             continue;
@@ -186,11 +232,25 @@ fn review(data: &Value, activity: &[Value]) -> Value {
         *changed = at;
         *last = b;
     }
+    let held = longest
+        .iter()
+        .map(|((d, s, p), ms)| json!({"did":d,"siid":s,"piid":p,"observedOnMs":ms}))
+        .collect::<Vec<_>>();
+    let mut advice = vec![];
+    if !held.is_empty() {
+        advice.push("发现连续四小时以上的开启样本。检查是否为常开设备及定时关闭条件。")
+    }
+    if !cycles.is_empty() {
+        advice.push("核对同一端口的相反动作、阈值间隔及手动优先。")
+    }
+    if !rapid.is_empty() {
+        advice.push("复核三秒内重复的同卡片回执，检查是否缺少重复触发限制。")
+    }
     let overview = rules
         .iter()
-        .map(|(rule, n)| json!({"rule":rule,"inputs":n[0],"receiptRecords":n[1],"links":n[2]}))
+        .map(|(rule, n)| json!({"rule":rule,"firstAndLastAt":spans.get(rule),"inputs":n[0],"receiptRecords":n[1],"links":n[2]}))
         .collect::<Vec<_>>();
-    json!({"rules":overview,"rapidReceipts":rapid,"switchChatter":cycles,"causalityProven":false,"countsAreExecutions":false})
+    json!({"rules":overview,"longOn":held,"advice":advice,"rapidReceipts":rapid,"switchChatter":cycles,"causalityProven":false,"countsAreExecutions":false})
 }
 #[test]
 fn repeats_are_per_rule_and_changes_per_port() {
@@ -199,6 +259,18 @@ fn repeats_are_per_rule_and_changes_per_port() {
             |i| json!({"did":"d","siid":2,"piid":1,"name":"on","observedAt":i*3000,"value":i%2==0}),
         )
         .collect::<Vec<_>>();
+    let repeat = (0..=24)
+        .map(
+            |i| json!({"did":"d","siid":2,"piid":1,"name":"on","observedAt":i*600000,"value":true}),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(
+        review(&json!(repeat), &[])["longOn"][0]["observedOnMs"],
+        14_400_000
+    );
+    let mut gap = repeat.clone();
+    gap.remove(2);
+    assert_eq!(review(&json!(gap), &[])["longOn"], json!([]));
     let logs = ["a", "b", "a"]
         .into_iter()
         .enumerate()

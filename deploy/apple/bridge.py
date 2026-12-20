@@ -34,6 +34,44 @@ PORTS = {
 }
 OUTPUTS = {"switch", "light", "outlet"}
 FLAGS = {"contact", "motion", "occupancy"}
+LIGHT_FIELDS = {
+    "Brightness": ("brightness", "brightness", {"percentage", "%"}),
+    "ColorTemperature": ("colorTemperature", "color-temperature", {"kelvin", "K"}),
+}
+
+
+def writable(row, field):
+    if field in LIGHT_FIELDS:
+        key = LIGHT_FIELDS[field][0]
+        return row["kind"] == "light" and row.get(key, {}).get("write") is True
+    return row.get("write") is True and field in {"On", "TargetTemperature", "TargetHeatingCoolingState"}
+
+
+def hap_level(field, value):
+    return round(1_000_000 / value) if field == "ColorTemperature" else value
+
+
+def bounds(field, spec):
+    lo, hi, step = (spec[k] for k in ("min", "max", "step"))
+    check(all(type(n) is int for n in (lo, hi, step)) and 0 < step <= hi - lo and (hi - lo) % step == 0)
+    if field == "Brightness":
+        check(1 <= lo < hi <= 100)
+        return lo, hi, step
+    check(2000 <= lo < hi <= 7142)
+    a, b = hap_level(field, hi), hap_level(field, lo)
+    check(140 <= a < b <= 500)
+    return a, b, 1
+
+
+def lamp_target(field, spec, value):
+    lo, hi, step = bounds(field, spec)
+    check(type(value) is int and lo <= value <= hi and (value - lo) % step == 0)
+    if field == "Brightness":
+        return value
+    # The reciprocal scale reverses the two ends. Round to a physical device step.
+    index = round((1_000_000 / value - spec["min"]) / spec["step"])
+    target = spec["min"] + index * spec["step"]
+    return min(spec["max"], max(spec["min"], target))
 
 
 def check(truth):
@@ -82,6 +120,20 @@ def bind(rows):
             check(re.fullmatch(r"[0-9A-Za-z_.:-]{1,128}", row["did"]) and text(row["model"]))
             check(re.fullmatch(r"[1-9][0-9]{0,8}/[1-9][0-9]{0,8}", row["port"]))
             channel = (row["did"], row["port"])
+            if kind == "light":
+                for field, (key, _, _) in LIGHT_FIELDS.items():
+                    if key not in row:
+                        continue
+                    fields.add(key)
+                    spec = row[key]
+                    check(isinstance(spec, dict) and not spec.keys() - {"port", "min", "max", "step", "write"})
+                    check(type(spec.get("write", False)) is bool)
+                    check(re.fullmatch(r"[1-9][0-9]{0,8}/[1-9][0-9]{0,8}", spec["port"]))
+                    check(spec["port"].split("/")[0] == row["port"].split("/")[0])
+                    bounds(field, spec)
+                    other = (row["did"], spec["port"])
+                    check(other not in channels)
+                    channels.add(other)
             if kind in FLAGS:
                 fields |= {"active", "inactive"}
                 check(type(row["active"]) in (bool, int) and type(row["active"]) is type(row["inactive"]))
@@ -105,7 +157,8 @@ def pin(directory, hub, bindings):
     """Never reuse a HomeKit accessory ID for another physical channel."""
     p = directory / "channels.json"
     manifest = {"hub": hub, "channels": {str(k): hashlib.sha256(json.dumps(
-        {f: v for f, v in row.items() if f not in {"name", "write"}}, sort_keys=True
+        {f: ({k: x for k, x in v.items() if k != "write"} if isinstance(v, dict) else v)
+         for f, v in row.items() if f not in {"name", "write"}}, sort_keys=True
     ).encode()).hexdigest() for k, row in bindings.items()}}
     if p.exists():
         prior = load_private(p)
@@ -142,8 +195,9 @@ class Local:
         v = self.rpc("status", {"verify": True})
         check(v["connected"] is True and v["responsive"] is True and v["hubKey"] == self.hub)
 
-    def port(self, row):
-        reply = self.rpc("get_properties", {"device": row["did"], "properties": [row["port"]],
+    def port(self, row, field=None):
+        spec = row[LIGHT_FIELDS[field][0]] if field else row
+        reply = self.rpc("get_properties", {"device": row["did"], "properties": [spec["port"]],
                                             "maxAgeSeconds": 0, "allowHa": False})
         check(reply["complete"] is True)
         device, = reply["devices"]
@@ -155,7 +209,17 @@ class Local:
                                           kind == "light" and device["category"] == "ceiling-light"))
         check(prop["source"] == "hub" and prop["transport"] == "native_mips"
               and prop.get("stale") is not True and prop.get("cached") is not True and not prop.get("error"))
-        check(f"{prop['siid']}/{prop['piid']}" == row["port"] and prop["name"] == expected)
+        check(f"{prop['siid']}/{prop['piid']}" == spec["port"])
+        if field:
+            _, expected, units = LIGHT_FIELDS[field]
+            check(kind == "light" and prop["serviceName"] == "light" and prop["name"] == expected)
+            check(prop["unit"] in units and all(type(prop["range"][k]) is int and prop["range"][k] == spec[k]
+                                               for k in ("min", "max", "step")))
+            actual = prop["value"]
+            check(type(actual) is int and spec["min"] <= actual <= spec["max"]
+                  and (actual - spec["min"]) % spec["step"] == 0)
+            return actual
+        check(prop["name"] == expected)
         if kind in OUTPUTS:
             service = "light" if kind == "light" else "switch"
             check(prop["serviceName"] == service and type(prop["value"]) is bool)
@@ -189,15 +253,30 @@ class Local:
         elif kind in {"temperature", "humidity"}:
             check(type(actual) in (int, float) and (0 if kind == "humidity" else -50) <= actual <= 100)
         result = {PORTS[kind][1]: actual}
+        if kind == "light":
+            for field, (key, _, _) in LIGHT_FIELDS.items():
+                if key in row:
+                    result[field] = hap_level(field, self.port(row, field))
         if kind == "outlet":
             # This is availability of the relay, not a metered load.
             result["OutletInUse"] = actual
         return result
 
     def write(self, row, field, value, cancelled=None):
-        check(row.get("write") is True and not self.pending.exists())
+        check(writable(row, field) and not self.pending.exists())
         self.identity()
-        if row["kind"] == "vrf":
+        level = field in LIGHT_FIELDS
+        if level:
+            spec = row[LIGHT_FIELDS[field][0]]
+            target = lamp_target(field, spec, value)
+            check(self.port(row) is True)
+            before = self.port(row, field)
+            if hap_level(field, before) == value or before == target:
+                return hap_level(field, before)
+            tool = "control"
+            changed = [(dict(row, port=spec["port"]), target)]
+            payload = {"items": [{"device": "did:" + row["did"], "property": spec["port"], "value": target}]}
+        elif row["kind"] == "vrf":
             before = self.unit(row)
             if field == "TargetTemperature":
                 check(type(value) in (int, float) and 16 <= value <= 32 and int(value) == value)
@@ -233,6 +312,8 @@ class Local:
                                  for r, v in changed]}
         preview = self.rpc(tool, dict(payload, execute=False))
         check(preview["execute"] is False and preview["complete"] is True and preview["localOnly"] is True)
+        if tool == "control":
+            verify_controls(preview, changed, "preview")
         check(cancelled is None or not cancelled.is_set())
         with self.pending.open("x", encoding="utf8") as f:
             json.dump({"aid": row["aid"], "field": field, "at": int(time.time())}, f)
@@ -246,11 +327,23 @@ class Local:
             check(change["status"] in ("verified", "unchanged") and change["deviceKey"] == row["deviceKey"])
             check(change["property"] == key and change["value"] == target and self.unit(row)[key] == target)
         else:
-            check(len(receipt["items"]) == len(changed))
-            for (r, v), item in zip(changed, receipt["items"]):
-                check(item["status"] == "verified" and item["actual"] is v and item["did"] == r["did"])
-                check(f"{item['siid']}/{item['piid']}" == r["port"] and item["readbackTransport"] == "native_mips")
+            verify_controls(receipt, changed, "verified")
+            if level:
+                check(self.port(row, field) == target)
         self.pending.unlink()
+        if level:
+            return hap_level(field, target)
+
+
+def verify_controls(reply, changed, status):
+    check(reply["transport"] == "native_mips" and len(reply["items"]) == len(changed))
+    for (row, target), item in zip(changed, reply["items"]):
+        check(item["status"] == status and item["did"] == row["did"] and item["transport"] == "native_mips")
+        check(f"{item['siid']}/{item['piid']}" == row["port"] == item["property"])
+        check(type(item["value"]) is type(target) and item["value"] == target)
+        if status == "verified":
+            check(item["readbackTransport"] == "native_mips")
+            check(type(item["actual"]) is type(target) and item["actual"] == target)
 
 
 class Callback(CharacteristicDelegate):
@@ -266,12 +359,12 @@ class Callback(CharacteristicDelegate):
         import threading
         acc = self.channel
         local = acc.driver.accessory.local
-        check(acc.available and acc.row.get("write") is True and not local.lock.locked())
         field = self.char.display_name
+        check(acc.available and writable(acc.row, field) and not local.lock.locked())
         cancelled = threading.Event()
         async with local.lock:
             try:
-                await asyncio.to_thread(local.write, acc.row, field, value, cancelled)
+                confirmed = await asyncio.to_thread(local.write, acc.row, field, value, cancelled)
             except BaseException:
                 cancelled.set()
                 acc.last = 0
@@ -279,6 +372,9 @@ class Callback(CharacteristicDelegate):
             if acc.row["kind"] == "scene":
                 self.char.set_value(False)
             else:
+                if field in LIGHT_FIELDS:
+                    value = confirmed
+                    self.char.set_value(value)
                 acc.values[field] = value
             acc.driver.accessory.wake.set()
 
@@ -287,7 +383,8 @@ class Channel(Accessory):
     def __init__(self, driver, row):
         self.row, self.values, self.last = row, {}, 0
         super().__init__(driver, row["name"], aid=row["aid"])
-        self.service = self.add_preload_service(PORTS[row["kind"]][0])
+        extra = [field for field, (key, _, _) in LIGHT_FIELDS.items() if key in row]
+        self.service = self.add_preload_service(PORTS[row["kind"]][0], chars=extra)
         for char in self.service.characteristics:
             field = char.display_name
             if field == "TargetTemperature":
@@ -296,7 +393,12 @@ class Channel(Accessory):
                 char.override_properties(valid_values={"Off": 0, "Heat": 1, "Cool": 2})
             if field == "TemperatureDisplayUnits":
                 self.values[field] = 0
-            if not row.get("write") or field not in {"On", "TargetTemperature", "TargetHeatingCoolingState"}:
+            if field in LIGHT_FIELDS:
+                lo, hi, step = bounds(field, row[LIGHT_FIELDS[field][0]])
+                # HAP-python rounds from zero. Keep off-grid minima exact on read,
+                # then enforce the model's actual step in lamp_target.
+                char.override_properties({"minValue": lo, "maxValue": hi, "minStep": step if lo % step == 0 else 1})
+            if not writable(row, field):
                 char.override_properties({"Permissions": ["pr", "ev"]})
             char.delegate = Callback(self, char)
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Run once per local health sample. This helper never opens a network socket."""
+"""Run once per local health sample. This helper never opens a network socket.
+
+Only verified offline counts, metering fault codes and bridge drift counts can
+raise their respective alarms. Missing evidence never clears an active alarm.
+"""
 import argparse
 import json
 import os
@@ -26,6 +30,8 @@ LABELS = {
     "temperature_stale": "温度数据过期",
     "cooling_weak": "制冷效果需核对",
     "device_offline": "设备持续离线",
+    "meter_fault": "可拔插计量设备报告故障码",
+    "bridge_drift": "极客版桥接配置与已验证绑定不一致",
     "low_battery": "设备电量低于 20%",
     "chatter": "设备连续快速开关，请检查重复触发和相反动作",
     "archive": "历史记录异常",
@@ -44,8 +50,40 @@ def count(value):
 
 def evidence(report, codes):
     """Extract bounded counts. Positive evidence can survive incomplete coverage."""
-    unknown = {"chatter"}
+    # A generic issue code cannot distinguish removable devices, incomplete
+    # probes or a stale bridge. Require the detailed local evidence below.
+    verified = {"device_offline", "meter_fault", "bridge_drift"}
+    codes.difference_update(verified)
+    unknown = verified | {"chatter"}
     notes = {}
+    drift = report.get("bridgeProblems")
+    if count(drift):
+        if drift:
+            codes.add("bridge_drift")
+            notes["bridge_drift"] = f"检测到 {drift} 处桥接绑定异常"
+        elif report.get("geekConnected") is not False and "hub_offline" not in codes:
+            unknown.discard("bridge_drift")
+
+    meters = report.get("metering")
+    if isinstance(meters, list) and meters:
+        faults = 0
+        all_clear = True
+        for row in meters:
+            if not isinstance(row, dict):
+                all_clear = False
+                continue
+            status, fault = row.get("status"), row.get("fault")
+            if status == "fault" and type(fault) is int and 0 < fault <= 0xffffffff:
+                faults += 1
+            # Zero watts or an unplugged device alone cannot clear a fault.
+            if (status not in ("loaded", "off", "no_measured_load")
+                    or type(fault) is not int or fault != 0):
+                all_clear = False
+        if faults:
+            codes.add("meter_fault")
+            notes["meter_fault"] = f"检测到 {faults} 台计量设备报告故障码"
+        elif all_clear and "hub_offline" not in codes:
+            unknown.discard("meter_fault")
     activity = report.get("activity")
     if isinstance(activity, dict) and count(activity.get("rapidSwitches")):
         if activity["rapidSwitches"]:
@@ -66,8 +104,6 @@ def evidence(report, codes):
                 unknown.discard("low_battery")
 
     offline = report.get("offline")
-    if "offline" in report or "geekConnected" in report or "hub_offline" in codes:
-        unknown.add("device_offline")
     if isinstance(offline, dict):
         n = offline.get("count")
         if count(n):
@@ -82,6 +118,8 @@ def evidence(report, codes):
             if (offline.get("complete") is True and "hub_offline" not in codes
                     and report.get("geekConnected") is True):
                 unknown.discard("device_offline")
+                if not n and any(count(offline.get(k)) and offline[k] for k in ("hubOnly", "removable")):
+                    notes["offline_excluded"] = "按当前分类，部分设备不再计入离线故障"
     if "hub_offline" in codes or report.get("thermometers", []) is None:
         unknown.add("temperature_stale")
     if "vrf_unavailable" in codes or not report.get("vrf"):
@@ -169,11 +207,16 @@ def advance(state, current, urgent, now, unknown=(), notes=None):
         body.append("、".join(LABELS[k] for k in LABELS if k in shown))
         if notes:
             body.extend(notes[k] for k in LABELS if k in shown and k in notes)
+    excluded = "device_offline" in recovered and notes and "offline_excluded" in notes
     if recovered:
         body.append("已解除的告警 " + "、".join(LABELS[k] for k in LABELS if k in recovered))
+        if excluded:
+            body.append(notes["offline_excluded"])
     if reported:
         body.append(f"仍有 {len(reported)} 类告警，详见本地健康检查")
     title = "米家健康检查异常" if new else "米家健康检查恢复" if not reported else "米家部分告警解除"
+    if excluded and not new and not reported:
+        title = "米家离线告警解除" if recovered == {"device_offline"} else "米家健康告警解除"
     if new and new <= {"cert_week", "cert_due"} and not recovered:
         title = "米家中枢续签提醒"
     icon = "fnos-fail" if reported else "fnos-ok"

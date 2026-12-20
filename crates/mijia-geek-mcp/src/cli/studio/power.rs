@@ -64,6 +64,7 @@ fn analyze(data: &[Value], rates: Option<&[f64]>, hourly: bool) -> Result<Value>
         series.sort_by_key(|(at, _)| *at);
         let mut subtotal = Totals::default();
         let mut buckets = BTreeMap::<u64, Totals>::new();
+        let mut months = BTreeMap::<u64, Totals>::new();
         let mut skipped = 0;
         let mut reset = 0;
         let mut jumps = 0;
@@ -99,7 +100,12 @@ fn analyze(data: &[Value], rates: Option<&[f64]>, hourly: bool) -> Result<Value>
                 let hour = ((t / HOUR + 8) % 24) as usize;
                 let start = ((t + 8 * HOUR) / period * period).saturating_sub(8 * HOUR);
                 let portion = wh * (end - t) as f64 / delta as f64;
-                for total in [&mut subtotal, buckets.entry(start).or_default()] {
+                let month = mijia_service::samples::month_start(t).ok_or(BAD)?;
+                for total in [
+                    &mut subtotal,
+                    buckets.entry(start).or_default(),
+                    months.entry(month).or_default(),
+                ] {
                     total.wh += portion;
                     total.ms += end - t;
                     if unit == "W" && *x > 0. && *x <= 5. {
@@ -116,8 +122,16 @@ fn analyze(data: &[Value], rates: Option<&[f64]>, hourly: bool) -> Result<Value>
             .iter()
             .map(|(at, b)| json!({"start":at,"values":summary(b,rates.is_some())}))
             .collect::<Vec<_>>();
+        let monthly = months
+            .iter()
+            .map(|(at, b)| json!({"start":at,"values":summary(b,rates.is_some())}))
+            .collect::<Vec<_>>();
+        let last = series
+            .last()
+            .filter(|_| unit == "W")
+            .map(|(at, w)| json!({"at":at,"watts":w}));
         meters.push(json!({"did":did,"siid":siid,"piid":piid,"unit":unit,"samples":series.len(),"estimatedFromWattSamples":unit=="W",
-        "total":(subtotal.ms>0).then(||summary(&subtotal,rates.is_some())),"periods":groups,"skippedIntervals":skipped,"meterResets":reset,"jumpsOver1kW":jumps}));
+        "total":(subtotal.ms>0).then(||summary(&subtotal,rates.is_some())),"periods":groups,"monthly":monthly,"lastPowerSample":last,"skippedIntervals":skipped,"meterResets":reset,"jumpsOver1kW":jumps}));
     }
     Ok(
         json!({"meters":meters,"unverifiedSamples":rejected,"period":if hourly{"hour"}else{"day"},"timezone":"UTC+08:00","maxGapMs":MAX_GAP,
@@ -180,6 +194,12 @@ pub(super) async fn run(c: &dyn Tools, mut a: &[&str]) -> Result<Value> {
             m["device"] = d["name"].clone();
         }
     }
+    let mut rooms = BTreeMap::<String, Vec<Value>>::new();
+    for m in report["meters"].as_array().ok_or(BAD)? {
+        let room = m["room"].as_str().unwrap_or("").to_owned();
+        rooms.entry(room).or_default().push(json!({"did":m["did"],"siid":m["siid"],"piid":m["piid"],"unit":m["unit"],"total":m["total"]}));
+    }
+    report["rooms"] = json!(rooms);
     report["days"] = json!(days);
     report["source"] = json!("local_archive");
     Ok(report)
@@ -198,6 +218,12 @@ fn splits_price_and_day_and_excludes_holes() {
     let meter = &x["meters"][0];
     assert_eq!(meter["periods"].as_array().unwrap().len(), 2);
     assert_eq!(meter["skippedIntervals"], 1);
+    assert_eq!(meter["monthly"][0]["values"]["meteredKwh"], json!(0.2));
+    let cutoff = 31 * DAY - 8 * HOUR;
+    let jan = analyze(&[v(cutoff - 300000), v(cutoff + 300000)], None, true).unwrap();
+    let months = jan["meters"][0]["monthly"].as_array().unwrap();
+    assert_eq!(months.len(), 2);
+    assert_eq!(months[1]["values"]["meteredKwh"], json!(0.1));
     assert!((meter["total"]["estimatedCost"].as_f64().unwrap() - 0.3).abs() < 1e-8);
     assert_eq!(meter["total"]["meteredKwh"], json!(0.2));
     assert!(analyze(&[], Some(&[1.; 2]), false).is_err());

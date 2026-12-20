@@ -112,6 +112,11 @@ impl ArchivedPoint {
 
 mod periods;
 
+/// Local month boundary shared by retained measurements and energy analysis.
+pub fn month_start(at: u64) -> Option<u64> {
+    periods::Bucket::Month.period(at).map(|(_, start, _)| start)
+}
+
 pub struct HistoryQuery {
     bucket: Option<periods::Bucket>,
     pub did: String,

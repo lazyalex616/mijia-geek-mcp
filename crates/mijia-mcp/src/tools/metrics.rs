@@ -167,6 +167,7 @@ impl Session {
         selected: Option<&str>,
         summary_only: bool,
         durable: bool,
+        expected_unreadable: &std::collections::HashSet<String>,
     ) -> Result<Value> {
         let mut out = vec![];
         let mut faults = 0;
@@ -181,7 +182,8 @@ impl Session {
             if d.active_fault(now) {
                 faults += 1
             }
-            if d.consecutive_failures >= 3
+            if !expected_unreadable.contains(id)
+                && d.consecutive_failures >= 3
                 && d.last_failure
                     .and_then(|at| now.checked_sub(at))
                     .is_some_and(|t| t < 3_600_000)
@@ -336,13 +338,21 @@ impl Operations {
         let token = args["device"].as_str();
         let mut labels = Index::new();
         let mut ids = vec![];
-        if !summary_only || token.is_some() {
+        let policy = self.monitoring.rules(Some(hub));
+        let mut expected = std::collections::HashSet::new();
+        if !summary_only || token.is_some() || !policy.is_empty() {
             if let Ok(s) = self.device_session()
                 && s.inventory.lease().hub.identity() == Some(hub)
                 && let Ok(all) = s.inventory.devices(&[]).await
             {
                 for (did, d) in all.iter() {
                     let id = digest(hub, "hub", did);
+                    if let Some((model, kind)) = policy.get(did)
+                        && d["model"] == *model
+                        && (kind == "event_only" || d["online"] == false)
+                    {
+                        expected.insert(id.clone());
+                    }
                     if token.is_some_and(|n| {
                         n == did || d["name"] == n || n.strip_prefix("did:") == Some(did)
                     }) {
@@ -388,6 +398,7 @@ impl Operations {
             ids.first().map(String::as_str),
             summary_only,
             durable,
+            &expected,
         )
     }
 }
