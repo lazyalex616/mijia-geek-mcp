@@ -18,12 +18,13 @@ pub(crate) struct RelayGuard {
     seen: Option<Instant>,
     pub(crate) rates: Option<(u64, u64)>,
     last: State,
+    pub(crate) end: crate::viewers::StreamEnd,
     pub(crate) tentative: bool,
 }
 
-fn delta(old: (u64, u64), new: (u64, u64)) -> Option<u64> {
+fn delta(old: (u64, u64), new: (u64, u64), min_ms: u64) -> Option<u64> {
     let ms = new.0.checked_sub(old.0)?;
-    if !(MIN_SPAN..=WINDOW + GAP).contains(&ms) {
+    if !(min_ms..=WINDOW + GAP).contains(&ms) {
         return None;
     }
     let bytes = new.1.checked_sub(old.1)?;
@@ -61,10 +62,31 @@ impl RelayGuard {
             return self.last;
         }
         if point[0].0.abs_diff(point[1].0) > 4000 {
+            self.end = Default::default();
             self.last = State::Unknown;
             self.rates = None;
             return self.last;
         }
+        let extra = |wan: u64, relay: u64| {
+            let overhead = if zoom_relay {
+                (relay / 7).min(16 * 1024)
+            } else {
+                (relay / 14).min(14 * 1024)
+            };
+            wan.saturating_sub(relay.saturating_add(overhead))
+        };
+        let recent = self.samples.back().and_then(|old| {
+            if (0..2).any(|i| point[i].0 - old[i].0 > 6500) {
+                return None;
+            }
+            let wan = delta(old[0], point[0], 1500)?;
+            let relay = delta(old[1], point[1], 1500)?;
+            if relay == 0 || wan < relay / 2 {
+                return None;
+            }
+            Some(extra(wan, relay) >= 7 * 1024)
+        });
+        self.end.observe(now, recent);
         self.samples.push_back(point);
         while self.samples.len() > 2
             && self
@@ -78,7 +100,7 @@ impl RelayGuard {
             self.samples.pop_front();
         }
         let old = self.samples.front().expect("current pair");
-        let rates = delta(old[0], point[0]).zip(delta(old[1], point[1]));
+        let rates = delta(old[0], point[0], MIN_SPAN).zip(delta(old[1], point[1], MIN_SPAN));
         self.rates = rates;
         let previous = std::mem::take(&mut self.tentative);
         self.last = match rates {
@@ -91,12 +113,7 @@ impl RelayGuard {
                 // allowance so a large relay never masks an extra full stream.
                 // The low-rate zoom relay consistently carries a higher
                 // transport share. Bind its allowance to its own model.
-                let overhead = if zoom_relay {
-                    (relay / 7).min(16 * 1024)
-                } else {
-                    (relay / 14).min(14 * 1024)
-                };
-                let residual = wan.saturating_sub(relay.saturating_add(overhead));
+                let residual = extra(wan, relay);
                 // A single small residual during a bitrate change can be
                 // counter skew. Veto dispatch now, but require two distinct
                 // readings to restart the timer. Large streams hold at once.

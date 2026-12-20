@@ -2,6 +2,7 @@
 use super::{Connected, GraphId, Operations};
 use mijia_rules::{Scope, text::Context};
 use mijia_service::{
+    Error,
     commit::camera::MODEL,
     plan::{Intent, VariableEdit},
     ports::{HubIdentity, ReadMethod},
@@ -36,14 +37,25 @@ fn value(data: &Value, expected: &str) -> Option<u64> {
     })
 }
 
-async fn read_marker(active: &Connected, id: &str) -> Option<u64> {
+async fn read_bounded<T>(
+    request: impl std::future::Future<Output = mijia_service::Result<T>>,
+) -> std::result::Result<T, &'static str> {
+    match timeout(LIMIT, request).await {
+        Ok(Ok(result)) => Ok(result),
+        Err(_) | Ok(Err(Error::Timeout(_))) => Err("readTimeout"),
+        Ok(Err(Error::Disconnected | Error::Replaced)) => Err("leaseChanged"),
+        Ok(Err(_)) => Err("readFailed"),
+    }
+}
+
+async fn read_marker(active: &Connected, id: &str) -> std::result::Result<u64, &'static str> {
     let hub = &active.inventory.lease().hub;
     let get = hub.read(
         ReadMethod::GetVarValue,
         json!({"scope":"global","id":id}),
         LIMIT,
     );
-    value(&timeout(LIMIT, get).await.ok()?.ok()?, id)
+    value(&read_bounded(get).await?, id).ok_or("invalidMarker")
 }
 
 impl Operations {
@@ -73,7 +85,7 @@ impl Operations {
             read_marker(&active, ZOOM_AT),
             read_marker(&active, MAX_AT)
         );
-        current().then_some((lease.generation, stamp?, [zoom, max]))
+        current().then_some((lease.generation, stamp.ok()?, [zoom.ok(), max.ok()]))
     }
 
     /// None means no dispatch was attempted. Some(false) is indeterminate.
@@ -85,35 +97,50 @@ impl Operations {
         did: &str,
         marker: u64,
     ) -> Option<bool> {
-        let camera = self.camera.as_ref()?;
+        self.try_return_signal(graph, generation, did, marker)
+            .await
+            .ok()
+    }
+
+    /// Err means the positive request did not start. Ok(false) is an
+    /// unconfirmed attempt, never permission to retry. Only return fixed codes.
+    pub async fn try_return_signal(
+        &self,
+        graph: &GraphId,
+        generation: u64,
+        did: &str,
+        marker: u64,
+    ) -> std::result::Result<bool, &'static str> {
+        let camera = self.camera.as_ref().ok_or("cameraUnbound")?;
         let (id, check) = match camera.model(did) {
             Some(MODEL) if did == camera.did() => (PRO, HOME),
             Some("xiaomi.camera.083ac1") => ("camZoomReturn", ZOOM_AT),
             Some("xiaomi.camera.pc02") => ("camMaxReturn", MAX_AT),
-            _ => return None,
+            _ => return Err("cameraUnbound"),
         };
-        let Ok(active) = self.connected() else {
-            return None;
-        };
+        let active = self.connected().map_err(|_| "disconnected")?;
         let hub = &active.inventory.lease().hub;
-        let trusted = hub.identity()?;
+        let trusted = hub.identity().ok_or("untrusted")?;
         let current = || self.return_lease(&active, generation, trusted);
         // Skip busy windows. Coordinator acquires this same lock for dispatch
         // and revalidates the pinned lease, so release it before execute.
-        let Ok(guard) = self.connections.writer().try_lock() else {
-            return None;
-        };
+        let guard = self
+            .connections
+            .writer()
+            .try_lock()
+            .map_err(|_| "writerBusy")?;
         if !current() {
-            return None;
+            return Err("leaseChanged");
         }
-        let Ok(Ok(rule)) = timeout(LIMIT, query::graph(hub.as_ref(), graph)).await else {
-            return None;
-        };
-        if !rule.enabled() || !wired(rule.nodes(), id, did) || !current() {
-            return None;
+        let rule = read_bounded(query::graph(hub.as_ref(), graph)).await?;
+        if !rule.enabled() || !wired(rule.nodes(), id, did) {
+            return Err("graphInactive");
         }
-        if read_marker(&active, check).await != Some(marker) {
-            return None;
+        if !current() {
+            return Err("leaseChanged");
+        }
+        if read_marker(&active, check).await? != marker {
+            return Err("markerChanged");
         }
         let started = tokio::time::Instant::now();
         let previous = read_marker(&active, id).await?;
@@ -121,49 +148,75 @@ impl Operations {
         // A native >0 card can remain true across different positive values.
         // Explicitly re-arm it. Never treat the neutral write as a movement.
         if previous != 0 {
-            if !current() || !store_signal(&active, id, 0).await {
-                return None;
+            if !current() {
+                return Err("leaseChanged");
+            }
+            if !store_signal(&active, id, 0).await? {
+                return Err("rearmUnconfirmed");
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
-            let latest = timeout(LIMIT, query::graph(hub.as_ref(), graph))
-                .await
-                .ok()?
-                .ok()?;
-            if !latest.enabled() || latest.revisions().ok()?.hash != rule.revisions().ok()?.hash {
-                return None;
+            let latest = read_bounded(query::graph(hub.as_ref(), graph)).await?;
+            if !latest.enabled() || !wired(latest.nodes(), id, did) {
+                return Err("graphInactive");
+            }
+            if latest.revisions().map_err(|_| "graphChanged")?.hash
+                != rule.revisions().map_err(|_| "graphChanged")?.hash
+            {
+                return Err("graphChanged");
             }
         }
-        if read_marker(&active, id).await != Some(0)
-            || read_marker(&active, check).await != Some(marker)
-            || started.elapsed() > Duration::from_secs(1)
-            || !current()
-        {
-            return None;
+        let neutral = read_marker(&active, id).await;
+        if previous != 0 && neutral != Ok(0) {
+            return Err("rearmUnconfirmed");
+        }
+        if neutral? != 0 || read_marker(&active, check).await? != marker {
+            return Err("markerChanged");
+        }
+        if started.elapsed() > Duration::from_secs(1) {
+            return Err("stale");
+        }
+        if !current() {
+            return Err("leaseChanged");
         }
         let now = self.clock.millis();
         if now == 0 {
-            return None;
+            return Err("invalidClock");
         }
-        Some(store_signal(&active, id, now).await && current())
+        Ok(store_signal(&active, id, now).await? && current())
     }
 }
 
-async fn store_signal(active: &Connected, id: &str, stamp: u64) -> bool {
+async fn store_signal(
+    active: &Connected,
+    id: &str,
+    stamp: u64,
+) -> std::result::Result<bool, &'static str> {
     let (Ok(scope), Ok(variable)) = ("global".parse::<Scope>(), id.parse()) else {
-        return false;
+        return Err("invalidSignal");
     };
     let intent = Intent::Variable(VariableEdit::Set {
         scope: scope.clone(),
         id: variable,
         value: json!(stamp),
     });
-    active
+    match active
         .writer
         .execute(&intent, &Context::empty(scope), false)
         .await
-        .is_ok_and(|r| {
-            r["success"] == true && r["id"] == id && r["scope"] == "global" && r["value"] == stamp
-        })
+    {
+        Ok(r) => Ok(r["success"] == true
+            && r["id"] == id
+            && r["scope"] == "global"
+            && r["value"] == stamp),
+        Err(Error::Busy(_)) => Err("writerBusy"),
+        Err(Error::NotSent(_) | Error::Invalid(_)) => Err("notSent"),
+        Err(Error::Replaced | Error::Disconnected) => Err("leaseChanged"),
+        // Coordinator maps lost write responses to Unknown, never to a
+        // preflight timeout. Preserve consumption on rejection or ambiguity.
+        Err(Error::Rejected(_) | Error::Unknown(_) | Error::Partial(_)) => Ok(false),
+        Err(Error::Timeout(_)) => Err("readTimeout"),
+        Err(_) => Ok(false),
+    }
 }
 
 fn wired(nodes: &[Value], id: &str, did: &str) -> bool {
@@ -274,6 +327,22 @@ fn wired(nodes: &[Value], id: &str, did: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn read_errors_do_not_expose_raw_data() {
+        assert_eq!(
+            read_bounded::<()>(std::future::pending()).await,
+            Err("readTimeout")
+        );
+        assert_eq!(
+            read_bounded::<()>(async { Err(Error::Timeout("private")) }).await,
+            Err("readTimeout")
+        );
+        assert_eq!(
+            read_bounded::<()>(async { Err(Error::Protocol("private")) }).await,
+            Err("readFailed")
+        );
+    }
 
     #[test]
     fn accepts_open_or_numeric_home_markers_only() {

@@ -334,6 +334,48 @@ pub enum State {
     Quiet,
 }
 
+/// Short intervals only date the end of a stream. They never clear a
+/// viewing hold. Missing data and long gaps invalidate the estimate.
+#[derive(Default)]
+pub(crate) struct StreamEnd {
+    last_active: Option<Instant>,
+    last_sample: Option<Instant>,
+    clear: u8,
+}
+
+impl StreamEnd {
+    pub(crate) fn observe(&mut self, now: Instant, extra: Option<bool>) {
+        let Some(active) = extra else {
+            *self = Self::default();
+            return;
+        };
+        if self
+            .last_sample
+            .is_some_and(|t| now <= t || now.duration_since(t) > Duration::from_secs(7))
+        {
+            *self = Self::default();
+        }
+        self.last_sample = Some(now);
+        if active {
+            self.last_active = Some(now);
+            self.clear = 0;
+        } else {
+            self.clear = self.clear.saturating_add(1);
+        }
+    }
+    pub(crate) fn confirmed(&self, now: Instant, cap: u64) -> Option<Instant> {
+        let at = self.last_active?;
+        let age = now.checked_duration_since(at)?;
+        if self.clear < 2
+            || age > Duration::from_secs(cap + 7)
+            || now.checked_duration_since(self.last_sample?)? > Duration::from_secs(4)
+        {
+            return None;
+        }
+        now.checked_sub(age.min(Duration::from_secs(cap)))
+    }
+}
+
 struct Reading {
     did: String,
     stamp: u64,
@@ -435,6 +477,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stream_end_requires_two_fresh_intervals_after_a_real_hit() {
+        let t = Instant::now();
+        let sec = |v| t + Duration::from_secs(v);
+        let mut end = StreamEnd::default();
+        end.observe(t, Some(true));
+        end.observe(sec(3), Some(false));
+        assert_eq!(end.confirmed(sec(3), 18), None);
+        end.observe(sec(6), Some(false));
+        assert_eq!(end.confirmed(sec(6), 18), Some(t));
+        end.observe(sec(9), Some(true));
+        assert_eq!(end.confirmed(sec(9), 18), None);
+        for i in 4..=10 {
+            end.observe(sec(3 * i), Some(false));
+        }
+        assert_eq!(end.confirmed(sec(30), 18), Some(sec(12)));
+        assert_eq!(end.confirmed(sec(30), 24), Some(sec(9)));
+        end.observe(sec(33), None);
+        end.observe(sec(36), Some(false));
+        end.observe(sec(39), Some(false));
+        assert_eq!(end.confirmed(sec(39), 24), None);
+        end.observe(sec(42), Some(true));
+        end.observe(sec(50), Some(false));
+        end.observe(sec(53), Some(false));
+        assert_eq!(end.confirmed(sec(53), 18), None);
+    }
     #[test]
     fn repeated_reads_do_not_confirm_a_single_upload() {
         let start = Instant::now();

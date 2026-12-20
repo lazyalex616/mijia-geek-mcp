@@ -16,14 +16,15 @@ pub(crate) struct WifiGuard {
     pub(crate) rate: Option<u64>,
     pub(crate) frozen: bool,
     last: State,
+    pub(crate) end: crate::viewers::StreamEnd,
 }
 
 // Median across overlapping intervals reduces the effect of independent
 // clock phases, keyframes and delayed delivery of an AP counter.
-fn residual(a: Point, b: Point) -> Option<(u64, u64)> {
+fn residual(a: Point, b: Point, min_ms: u64) -> Option<(u64, u64)> {
     let rate = |i: usize| {
         let ms = b[i].0.checked_sub(a[i].0)?;
-        if !(5_000..=36_000).contains(&ms) {
+        if !(min_ms..=36_000).contains(&ms) {
             return None;
         }
         let count = b[i].1.checked_sub(a[i].1)?;
@@ -68,6 +69,20 @@ impl WifiGuard {
         {
             return self.last;
         }
+        // Timestamp the right edge of the last active interval. Compare
+        // independent *new* samples only. Duplicate polls are not votes.
+        let recent = self.points.back().and_then(|old| {
+            if (0..3).any(|i| p[i].0 - old[i].0 > 6500) {
+                return None;
+            }
+            let (extra, other) = residual(*old, p, 1500)?;
+            let ap = u128::from(p[0].1 - old[0].1) * 1000 / u128::from(p[0].0 - old[0].0);
+            if ap == 0 || ap * 2 < u128::from(other) {
+                return None;
+            }
+            Some(extra >= (other / 5).clamp(10 * KIB, 40 * KIB))
+        });
+        self.end.observe(now, recent);
         self.points.push_back(p);
         while self.points.len() > 20
             || self
@@ -83,6 +98,7 @@ impl WifiGuard {
             .iter()
             .any(|old| p[0].0 - old[0].0 >= 6000 && old[0].1 == p[0].1);
         if self.frozen {
+            self.end = Default::default();
             self.last = State::Unknown;
             return self.last;
         }
@@ -93,7 +109,7 @@ impl WifiGuard {
             .iter()
             .rev()
             .find(|old| p[0].0 - old[0].0 >= 7500)
-            .and_then(|old| residual(*old, p))
+            .and_then(|old| residual(*old, p, 5000))
             .filter(|&(extra, other)| extra >= (other / 6).clamp(80 * KIB, 128 * KIB));
         let mut rates = Vec::new();
         for recent in self.points.iter().rev().take(2) {
@@ -101,7 +117,7 @@ impl WifiGuard {
                 if recent[0].0.saturating_sub(old[0].0) < 12_000 {
                     break;
                 }
-                if let Some((rate, other)) = residual(*old, *recent) {
+                if let Some((rate, other)) = residual(*old, *recent, 5000) {
                     // A broken AP counter may report occasional control
                     // traffic even though it misses entire video streams.
                     let span = recent[0].0 - old[0].0;
@@ -143,6 +159,28 @@ mod tests {
             (t, n * 300000),
             (t + 500, n * 360000),
         ]
+    }
+    #[test]
+    fn long_window_must_clear_before_counting_the_final_quiet_intervals() {
+        let now = Instant::now();
+        let mut g = WifiGuard::default();
+        let mut previous = State::Unknown;
+        let mut released = false;
+        for i in 0..40 {
+            let at = now + Duration::from_secs(i * 3);
+            let state = g.update(Some(sample(i, i.min(18) * 600_000)), at);
+            if i == 21 {
+                assert_eq!(state, State::Viewing);
+            }
+            if previous == State::Viewing && state == State::Quiet {
+                let last = g.end.confirmed(at, 18).unwrap();
+                assert!(last >= now + Duration::from_secs(54));
+                assert!(at.duration_since(last) >= Duration::from_secs(6));
+                released = true;
+            }
+            previous = state;
+        }
+        assert!(released);
     }
     #[test]
     fn total_accounts_for_background_and_multiple_viewers() {

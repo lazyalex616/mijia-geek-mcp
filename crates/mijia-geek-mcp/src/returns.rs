@@ -120,9 +120,20 @@ impl Meter {
             State::Disabled
         };
         let previous = self.reading;
-        let blocked = [previous.wan, previous.wifi, wan, wifi]
-            .iter()
-            .any(|x| matches!(x, State::Unknown | State::Viewing));
+        let last_block = previous
+            .last_block
+            .max(edge(
+                previous.wan,
+                wan,
+                self.relay.end.confirmed(now, 24),
+                now,
+            ))
+            .max(edge(
+                previous.wifi,
+                wifi,
+                self.local.end.confirmed(now, 18),
+                now,
+            ));
         self.reading = MeterReading {
             wan,
             wifi,
@@ -130,13 +141,19 @@ impl Meter {
             tentative: self.relay.tentative,
             local_rate: self.local.rate,
             frozen: self.local.frozen,
-            last_block: if blocked {
-                Some(now)
-            } else {
-                previous.last_block
-            },
+            last_block,
         };
         self.reading
+    }
+}
+
+// The two sources can finish in either order. Never credit an unknown
+// interval or override a later visit, motion, zoom or target change.
+fn edge(before: State, after: State, ended: Option<Instant>, now: Instant) -> Option<Instant> {
+    match (before, after) {
+        (State::Viewing, State::Quiet) => Some(ended.unwrap_or(now).min(now)),
+        (_, State::Unknown) | (State::Unknown, _) | (State::Quiet, State::Viewing) => Some(now),
+        _ => None,
     }
 }
 
@@ -200,12 +217,12 @@ impl<'a> Meters<'a> {
 struct Track {
     quiet: Quiet,
     meter: MeterReading,
-    wan: State,
-    wifi: State,
     session: Option<Arc<Channel>>,
     last_pose: Option<PoseRead>,
     zoom_event: Option<u64>,
     defer_until: Option<Instant>,
+    check_failure: Option<&'static str>,
+    skipped_checks: u32,
     retry: Option<Instant>,
     failures: u32,
     shared_slots: bool,
@@ -234,21 +251,9 @@ impl Track {
             .then_some(last)
     }
     fn blocked(&self) -> bool {
-        [self.wan, self.wifi]
+        [self.meter.wan, self.meter.wifi]
             .iter()
             .any(|s| matches!(s, State::Viewing | State::Unknown))
-    }
-    fn traffic_hold(&mut self, wan: State, wifi: State, now: Instant) -> bool {
-        let previously_held = self.blocked();
-        self.wan = wan;
-        self.wifi = wifi;
-        let held = self.blocked();
-        // The first clear reading starts a new full interval, even when
-        // one viewer left much earlier than the other.
-        if held || previously_held {
-            self.quiet.visit(now, Duration::ZERO);
-        }
-        held
     }
     async fn check_traffic(&mut self, meters: &Meters<'_>, did: &str) -> bool {
         let reading = meters.read(did).await;
@@ -263,7 +268,34 @@ impl Track {
             self.quiet.visit(now, now.saturating_duration_since(at));
         }
         self.meter = reading;
-        self.traffic_hold(reading.wan, reading.wifi, now) || reading.tentative
+        self.quiet.hold(self.blocked());
+        self.blocked() || reading.tentative
+    }
+    fn clear_check(&mut self) {
+        self.check_failure = None;
+        self.skipped_checks = 0;
+        self.defer_until = None;
+    }
+    fn defer_check(&mut self, reason: &'static str, now: Instant) {
+        // A zero-value rearm was attempted but not confirmed. Latch this
+        // pose like an uncertain positive write, never replay either.
+        if reason == "rearmUnconfirmed" {
+            self.quiet.sent();
+        }
+        let delay = match reason {
+            "graphInactive" | "untrusted" | "cameraUnbound" | "invalidSignal"
+            | "rearmUnconfirmed" => REFRESH,
+            _ => Duration::from_secs((1 << self.skipped_checks.min(5)).min(30)),
+        };
+        if self.check_failure != Some(reason) || self.skipped_checks < 5 {
+            eprintln!(
+                "camera return: check deferred ({reason}, {}s)",
+                delay.as_secs()
+            );
+        }
+        self.check_failure = Some(reason);
+        self.skipped_checks = self.skipped_checks.saturating_add(1);
+        self.defer_until = Some(now + delay);
     }
     fn reconnect_delay(&self) -> Duration {
         // A video viewer can take a motor slot while MIoT still responds.
@@ -413,7 +445,7 @@ impl Watch {
                 // working channel can continue reporting motor coordinates.
                 let wait_for_slot = track.session.is_none() && {
                     track.check_traffic(meters, did).await;
-                    track.wifi == State::Viewing || track.wan == State::Viewing
+                    track.meter.wifi == State::Viewing || track.meter.wan == State::Viewing
                 };
                 let pos = if wait_for_slot {
                     None
@@ -448,6 +480,11 @@ impl Watch {
                     track.zoom_event = event;
                 }
                 let held = track.check_traffic(meters, did).await;
+                if track.skipped_checks != 0
+                    && (track.quiet.home() || track.quiet.remaining(Instant::now()) > 0)
+                {
+                    track.clear_check();
+                }
                 self.report
                     .save(did, track, report(track, pos, target, index, s));
                 // Use a clock reading after the asynchronous traffic check.
@@ -459,14 +496,22 @@ impl Watch {
                 {
                     continue;
                 }
-                // If a graph is disabled or cloud history is unavailable,
-                // throttle read-only preflight. Never retry a dispatched signal.
-                track.defer_until = Some(now + REFRESH);
                 // A fresh open by any shared user extends the wait. A failed
                 // history lookup, stale position or moved lens prevents a write.
                 let wall = WallClock.millis();
-                let Ok(Ok(last)) = timeout(CLOUD_LIMIT, io.last_visit(did, wall)).await else {
-                    continue;
+                let last = match timeout(CLOUD_LIMIT, io.last_visit(did, wall)).await {
+                    Ok(Ok(last)) => last,
+                    other => {
+                        track.defer_check(
+                            if other.is_err() {
+                                "historyTimeout"
+                            } else {
+                                "historyUnavailable"
+                            },
+                            Instant::now(),
+                        );
+                        continue;
+                    }
                 };
                 if let Some(t) = last {
                     track.quiet.visit(
@@ -474,8 +519,8 @@ impl Watch {
                         Duration::from_millis(wall.saturating_sub(t)),
                     );
                 }
-                track.defer_until = None;
                 if !track.quiet.due(Instant::now()) {
+                    track.clear_check();
                     self.report
                         .save(did, track, report(track, pos, target, index, s));
                     continue;
@@ -497,7 +542,6 @@ impl Watch {
                 {
                     continue;
                 }
-                track.defer_until = Some(now + REFRESH);
                 // A visit can start while the cloud request is in flight.
                 if track.check_traffic(meters, did).await || !track.quiet.due(Instant::now()) {
                     self.report
@@ -505,14 +549,20 @@ impl Watch {
                     continue;
                 }
                 let Some(expected) = (if pro { Some(stamp) } else { event }) else {
+                    track.defer_check("markerMissing", Instant::now());
                     continue;
                 };
-                let Some(ok) = ops
-                    .return_signal(&self.graph, generation, did, expected)
+                let ok = match ops
+                    .try_return_signal(&self.graph, generation, did, expected)
                     .await
-                else {
-                    continue;
+                {
+                    Ok(ok) => ok,
+                    Err(reason) => {
+                        track.defer_check(reason, Instant::now());
+                        continue;
+                    }
                 };
+                track.clear_check();
                 track.quiet.sent();
                 eprintln!(
                     "camera return: {}",
@@ -550,17 +600,19 @@ fn traffic_report(track: &Track) -> Value {
         State::Unknown => "unknown",
         State::Viewing => "likelyViewing",
     };
-    let viewing = track.wan == State::Viewing || track.wifi == State::Viewing;
+    let viewing = track.meter.wan == State::Viewing || track.meter.wifi == State::Viewing;
     json!({
-        "wanState":name(track.wan),
+        "wanState":name(track.meter.wan),
         "wanBytesPerSecond":track.meter.rates.map(|v|v.0),
         "relayBytesPerSecond":track.meter.rates.map(|v|v.1),
-        "wifiState":name(track.wifi),
+        "wifiState":name(track.meter.wifi),
         "wifiBytesPerSecond":track.meter.local_rate,
         "wifiCounterFrozen":track.meter.frozen,
         "returnHeld":track.blocked()||track.meter.tentative,
         "wanPending":track.meter.tentative,
         "viewerState":if viewing{"likelyViewing"}else{"unknown"},
+        "returnCheckFailure":track.check_failure,
+        "returnRetryMs":track.defer_until.map(|t|t.saturating_duration_since(Instant::now()).as_millis() as u64),
         "quietSeconds":90,
         "remainingSeconds":track.quiet.remaining(Instant::now())
     })
@@ -584,6 +636,22 @@ fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn observe_states(track: &mut Track, wan: State, wifi: State, now: Instant) -> bool {
+        let old = track.meter;
+        let last_block = old
+            .last_block
+            .max(edge(old.wan, wan, None, now))
+            .max(edge(old.wifi, wifi, None, now));
+        track.apply_meter(
+            MeterReading {
+                wan,
+                wifi,
+                last_block,
+                ..MeterReading::default()
+            },
+            now,
+        )
+    }
     #[test]
     fn wan_release_needs_ninety_seconds_and_does_not_rearm_a_sent_pose() {
         let mut t = Track::default();
@@ -597,7 +665,7 @@ mod tests {
                 _ => State::Quiet,
             };
             assert_eq!(
-                t.traffic_hold(state, State::Disabled, now),
+                observe_states(&mut t, state, State::Disabled, now),
                 state != State::Quiet
             );
             assert_eq!(t.quiet.due(now), i == 316);
@@ -624,7 +692,7 @@ mod tests {
                 318..=329 => Unknown,
                 _ => Quiet,
             };
-            let held = t.traffic_hold(wan, wifi, now);
+            let held = observe_states(&mut t, wan, wifi, now);
             assert_eq!(held, i <= 210 || (300..=329).contains(&i));
             assert_eq!(t.quiet.due(now), i == 420);
             if i == 211 || i == 330 {
@@ -667,6 +735,55 @@ mod tests {
         assert!(track.quiet.due(t + Duration::from_secs(93)));
     }
     #[test]
+    fn release_keeps_latest_evidence_without_weakening_the_long_hold() {
+        for (moved, expected) in [(false, 190), (true, 201)] {
+            let t = Instant::now();
+            let mut track = Track::default();
+            for i in 0..=205 {
+                let now = t + Duration::from_secs(i);
+                let pos = if moved && i >= 111 {
+                    (15, 15)
+                } else {
+                    (16, 16)
+                };
+                track.quiet.observe(now, pos, None, (20, 20, 10), 1);
+                let wan = if i < 112 {
+                    State::Viewing
+                } else {
+                    State::Quiet
+                };
+                let wifi = if i < 118 {
+                    State::Viewing
+                } else {
+                    State::Quiet
+                };
+                let old = track.meter;
+                let last_block = old
+                    .last_block
+                    .max(edge(old.wan, wan, Some(t + Duration::from_secs(98)), now))
+                    .max(edge(
+                        old.wifi,
+                        wifi,
+                        Some(t + Duration::from_secs(100)),
+                        now,
+                    ));
+                track.apply_meter(
+                    MeterReading {
+                        wan,
+                        wifi,
+                        last_block,
+                        ..MeterReading::default()
+                    },
+                    now,
+                );
+                assert_eq!(track.quiet.due(now), i >= expected);
+                if i < 118 {
+                    assert_eq!(track.quiet.remaining(now), 90)
+                }
+            }
+        }
+    }
+    #[test]
     fn complete_visit_during_motor_wait_restarts_eligibility() {
         let start = Instant::now();
         let mut track = Track::default();
@@ -687,6 +804,21 @@ mod tests {
             );
             assert_eq!(track.quiet.due(now), i >= 178);
         }
+    }
+    #[test]
+    fn a_busy_preflight_does_not_impose_a_thirty_second_delay() {
+        let mut track = Track::default();
+        let now = Instant::now();
+        for secs in [1, 2, 4, 8, 16, 30, 30] {
+            track.defer_check("writerBusy", now);
+            assert_eq!(track.defer_until, Some(now + Duration::from_secs(secs)));
+        }
+        track.clear_check();
+        track.defer_check("historyTimeout", now);
+        assert!(track.defer_until.unwrap() <= now + TICK);
+        track.clear_check();
+        track.defer_check("graphInactive", now);
+        assert_eq!(track.defer_until, Some(now + REFRESH));
     }
     #[test]
     fn viewer_contention_does_not_build_a_four_minute_delay() {

@@ -306,18 +306,27 @@ async fn camera_control_is_explicitly_bound_and_typed() {
     assert!(hub.writes().is_empty());
 }
 
-#[tokio::test]
-async fn repeat_return_rearms_the_gateway_and_checks_the_last_event() {
+fn signal_rule() -> Value {
+    json!({"id":"demo","cfg":{"id":"demo","enable":true,"userData":{"name":"demo"}},"nodes":[
+      {"id":"pulse","type":"varChange","cfg":{"name":"varChange","version":1},"props":{"scope":"global","id":"camMaxReturn","operator":">","v1":0,"preload":false,"varType":"number"},"inputs":{},"outputs":{"output":["home.trigger"]}},
+      {"id":"home","type":"deviceOutput","cfg":{"name":"deviceOutput","version":1},"props":{"did":"202","siid":10,"piid":2,"value":1},"inputs":{"trigger":null},"outputs":{"output":[]}}
+    ]})
+}
+
+fn signal_fixture() -> (Operations, Arc<support::Fake>) {
     let (ops, hub) = support::isolated(true);
     let c = Camera::new(DID.to_owned(), Box::<Probe>::default())
         .unwrap()
         .with_peers(vec![("202".to_owned(), "xiaomi.camera.pc02".to_owned())])
         .unwrap();
     let ops = Arc::into_inner(ops).unwrap().with_camera(Some(c));
-    hub.install_signal_fixture(json!({"id":"demo","cfg":{"id":"demo","enable":true,"userData":{"name":"demo"}},"nodes":[
-      {"id":"pulse","type":"varChange","cfg":{"name":"varChange","version":1},"props":{"scope":"global","id":"camMaxReturn","operator":">","v1":0,"preload":false,"varType":"number"},"inputs":{},"outputs":{"output":["home.trigger"]}},
-      {"id":"home","type":"deviceOutput","cfg":{"name":"deviceOutput","version":1},"props":{"did":"202","siid":10,"piid":2,"value":1},"inputs":{"trigger":null},"outputs":{"output":[]}}
-    ]}));
+    hub.install_signal_fixture(signal_rule());
+    (ops, hub)
+}
+
+#[tokio::test]
+async fn repeat_return_rearms_the_gateway_and_checks_the_last_event() {
+    let (ops, hub) = signal_fixture();
     login(&ops).await;
     let graph = "demo".parse().unwrap();
     for (generation, marker) in [(2, 17), (1, 19)] {
@@ -331,4 +340,79 @@ async fn repeat_return_rearms_the_gateway_and_checks_the_last_event() {
         assert_eq!(ops.return_signal(&graph, 1, "202", 17).await, Some(true));
         assert_eq!(hub.writes().len(), expected);
     }
+}
+
+#[tokio::test]
+async fn return_reasons_reject_without_exposing_raw_hub_errors() {
+    let (ops, hub) = signal_fixture();
+    let graph = "demo".parse().unwrap();
+    assert_eq!(
+        ops.try_return_signal(&graph, 1, "202", 17).await,
+        Err("disconnected")
+    );
+    login(&ops).await;
+    assert_eq!(
+        ops.try_return_signal(&graph, 1, "203", 17).await,
+        Err("cameraUnbound")
+    );
+    let guard = hub.writer().lock().await;
+    assert_eq!(
+        ops.try_return_signal(&graph, 1, "202", 17).await,
+        Err("writerBusy")
+    );
+    drop(guard);
+    assert_eq!(
+        ops.try_return_signal(&graph, 2, "202", 17).await,
+        Err("leaseChanged")
+    );
+    assert_eq!(
+        ops.try_return_signal(&graph, 1, "202", 18).await,
+        Err("markerChanged")
+    );
+    let other = "other".parse().unwrap();
+    assert_eq!(
+        ops.try_return_signal(&other, 1, "202", 17).await,
+        Err("readFailed")
+    );
+    for enabled in [true, false] {
+        let mut rule = signal_rule();
+        if enabled {
+            rule["nodes"][0]["outputs"]["output"] = json!([]);
+        } else {
+            rule["cfg"]["enable"] = json!(false);
+        }
+        hub.install_signal_fixture(rule);
+        assert_eq!(
+            ops.try_return_signal(&graph, 1, "202", 17).await,
+            Err("graphInactive")
+        );
+        assert_eq!(ops.return_signal(&graph, 1, "202", 17).await, None);
+    }
+    assert!(hub.writes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rearm_requires_a_confirmed_neutral_value_before_dispatch() {
+    let (ops, hub) = signal_fixture();
+    login(&ops).await;
+    let graph = "demo".parse().unwrap();
+    assert_eq!(ops.try_return_signal(&graph, 1, "202", 17).await, Ok(true));
+    let pending = ops.try_return_signal(&graph, 1, "202", 17);
+    tokio::pin!(pending);
+    // Hold the signal in its 40 ms neutral interval and simulate a concurrent edit.
+    tokio::select! {
+        biased;
+        result=&mut pending=>panic!("unexpected dispatch: {result:?}"),
+        _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{}
+    }
+    assert_eq!(hub.writes().len(), 2);
+    let edited = ops
+        .invoke(
+            "mijia_set_variable",
+            json!({"scope":"global","id":"camMaxReturn","value":23}),
+        )
+        .await;
+    assert_eq!(edited.structured_content.unwrap()["success"], true);
+    assert_eq!(pending.await, Err("rearmUnconfirmed"));
+    assert_eq!(hub.writes().len(), 3);
 }

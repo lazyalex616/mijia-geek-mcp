@@ -1,9 +1,15 @@
 //! One primary camera and optional individually configured peers. Calibration has no readable postcondition
 //! on the hub, so it must not enter graph recovery or replay.
 use super::{Coordinator, active_identity};
-use crate::{Error, Result, inventory::READ_TIMEOUT, ports::Operation};
+use crate::{
+    Error, Result,
+    inventory::{Inventory, READ_TIMEOUT},
+    ports::Operation,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 
 pub const MODEL: &str = "chuangmi.camera.061a01";
@@ -42,10 +48,24 @@ enum Trigger {
     Visual { event_ms: u64 },
 }
 
+#[derive(Clone, Copy)]
+enum Access {
+    Activity,
+    Exclusive { execute: bool },
+}
+
+// Only overlapping activity requests on the same live inventory may share
+// a refresh. Never reuse a completed lookup (including the 30s device cache).
+struct ActivityRead {
+    inventory: Arc<Inventory>,
+    data: OnceCell<Arc<Map<String, Value>>>,
+}
+
 pub struct Camera {
     did: String,
     port: Box<dyn CalibrationPort>,
     peers: Vec<(String, String)>,
+    activity: Mutex<Weak<ActivityRead>>,
 }
 
 impl Camera {
@@ -65,6 +85,7 @@ impl Camera {
             did,
             port,
             peers: Vec::new(),
+            activity: Mutex::default(),
         })
     }
 
@@ -86,6 +107,36 @@ impl Camera {
         Ok(self)
     }
 
+    async fn activity_devices(
+        &self,
+        inventory: &Arc<Inventory>,
+    ) -> Result<Arc<Map<String, Value>>> {
+        let flight = {
+            let mut slot = self
+                .activity
+                .lock()
+                .map_err(|_| Error::Unavailable("camera inventory"))?;
+            if let Some(read) = slot.upgrade()
+                && Arc::ptr_eq(inventory, &read.inventory)
+                && !read.data.initialized()
+            {
+                read
+            } else {
+                let read = Arc::new(ActivityRead {
+                    inventory: inventory.clone(),
+                    data: OnceCell::new(),
+                });
+                *slot = Arc::downgrade(&read);
+                read
+            }
+        };
+        flight
+            .data
+            .get_or_try_init(|| inventory.refresh_devices())
+            .await
+            .cloned()
+    }
+
     pub fn model(&self, did: &str) -> Option<&str> {
         if did == self.did() {
             return Some(MODEL);
@@ -102,20 +153,25 @@ impl Coordinator {
         &self,
         camera: &Camera,
         did: &str,
-        execute: bool,
-    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, Instant)> {
+        access: Access,
+    ) -> Result<(Option<tokio::sync::MutexGuard<'_, ()>>, Instant)> {
         let model = camera
             .model(did)
             .ok_or(Error::Invalid("仅允许指定摄像机的完整 DID"))?;
-        // Never queue a second physical action behind an in-flight request.
-        let _turn = self
-            .connections
-            .writer()
-            .try_lock()
-            .map_err(|_| Error::Busy("网关正在处理其他操作"))?;
+        // Only the local activity report is safe alongside a writer.
+        // Keep connection-opening queries, previews and all actions serialized.
+        let guard = match access {
+            Access::Activity => None,
+            Access::Exclusive { .. } => Some(
+                self.connections
+                    .writer()
+                    .try_lock()
+                    .map_err(|_| Error::Busy("网关正在处理其他操作"))?,
+            ),
+        };
         let verify = || {
             let hub = self.hub()?;
-            if execute {
+            if matches!(access, Access::Exclusive { execute: true }) {
                 active_identity(hub)?;
             } else if !hub.is_connected() {
                 return Err(Error::Disconnected);
@@ -125,9 +181,14 @@ impl Coordinator {
         verify()?;
         // A successful fresh read also proves the authenticated hub responds.
         let deadline = Instant::now() + READ_TIMEOUT;
-        let devices = timeout_at(deadline, self.inventory.refresh_devices())
-            .await
-            .map_err(|_| Error::Timeout("刷新网关设备清单"))??;
+        let devices = timeout_at(deadline, async {
+            match access {
+                Access::Activity => camera.activity_devices(&self.inventory).await,
+                Access::Exclusive { .. } => self.inventory.refresh_devices().await,
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout("刷新网关设备清单"))??;
         let device = devices
             .get(did)
             .ok_or(Error::Unavailable("当前网关没有指定摄像机"))?;
@@ -145,7 +206,7 @@ impl Coordinator {
         if Instant::now() >= deadline {
             return Err(Error::Timeout("核对摄像机状态"));
         }
-        Ok((_turn, deadline))
+        Ok((guard, deadline))
     }
 
     pub async fn camera_control(&self, camera: &Camera, did: &str, args: &Value) -> Result<Value> {
@@ -153,14 +214,21 @@ impl Coordinator {
         if did != camera.did() && matches!(args["op"].as_str(), Some("nudge" | "alignment")) {
             return Err(Error::Invalid("此操作只支持绑定的 3 Pro"));
         }
-        match args["op"].as_str() {
-            Some("list" | "position" | "alignment" | "activity") if !execute => (),
-            Some("nudge" | "add" | "goto" | "update" | "delete") => (),
+        let access = match args["op"].as_str() {
+            Some("activity") if args.get("execute").is_none_or(|v| v == false) => Access::Activity,
+            Some("list" | "position" | "alignment") if !execute => Access::Exclusive { execute },
+            Some("nudge" | "add" | "goto" | "update" | "delete") => Access::Exclusive { execute },
             _ => return Err(Error::Invalid("camera operation")),
-        }
-        let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
+        };
+        let (_guard, deadline) = self.prepare_camera(camera, did, access).await?;
         match timeout_at(deadline, camera.port.control(did, args)).await {
-            Ok(v) => v,
+            Ok(v) => {
+                // A session replacement may have raced the lock-free report.
+                if matches!(access, Access::Activity) && !self.hub()?.is_connected() {
+                    return Err(Error::Disconnected);
+                }
+                v
+            }
             Err(_) if execute => Ok(
                 json!({"status":"unknown","message":"可能已执行，请核对实际画面或常看位，勿自动重发。"}),
             ),
@@ -200,7 +268,9 @@ impl Coordinator {
             return Err(Error::Invalid("云台校准直连仅支持绑定的 3 Pro"));
         }
         let execute = !matches!(trigger, Trigger::Standard { execute: false });
-        let (_guard, deadline) = self.prepare_camera(camera, did, execute).await?;
+        let (_guard, deadline) = self
+            .prepare_camera(camera, did, Access::Exclusive { execute })
+            .await?;
         let request = match trigger {
             Trigger::Standard { execute } => camera.port.request(did, execute),
             Trigger::Scheduled => camera.port.scheduled_request(did),

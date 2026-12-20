@@ -26,10 +26,17 @@ struct Observation {
 #[derive(Default)]
 pub(crate) struct Quiet {
     shared: bool,
+    viewing_hold: bool,
     observation: Option<Observation>,
 }
 
 impl Quiet {
+    // A rolling traffic window may remain busy after the last packet.
+    // Preserve the independent motion clock while suppressing dispatch.
+    pub(crate) fn hold(&mut self, held: bool) {
+        self.viewing_hold = held;
+    }
+
     pub(crate) fn share_slot(&mut self) {
         self.shared = true;
     }
@@ -92,6 +99,9 @@ impl Quiet {
     }
 
     pub(crate) fn remaining(&self, now: Instant) -> u64 {
+        if self.viewing_hold {
+            return QUIET.as_secs();
+        }
         let Some(o) = &self.observation else {
             return QUIET.as_secs();
         };
