@@ -53,3 +53,8 @@ __pycache__/
 *.pyc
 **/history.sqlite3*
 **/scenes/scene-*.json
+**/mips-native/
+**/native-vrf.json
+**/issuer.json
+**/identity.json
+**/miot-models-v1/

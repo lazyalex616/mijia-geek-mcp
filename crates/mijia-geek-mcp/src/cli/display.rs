@@ -135,6 +135,10 @@ fn sources(v: &Value) -> Value {
             "providerConfigured",
             "providerAvailable",
             "hubConnected",
+            "hubTransport",
+            "vrfTransport",
+            "haAdapterConfigured",
+            "nativeHub",
             "localReadDevices",
             "localPushDevices",
             "haMappedDevices",
@@ -163,6 +167,7 @@ fn signals(d: &Value) -> Value {
                 "value",
                 "unit",
                 "source",
+                "transport",
                 "ageMs",
                 "stale",
                 "error",
@@ -186,6 +191,7 @@ fn capabilities(d: &Value) -> Value {
             "name",
             "roomName",
             "hubRead",
+            "transport",
             "allowed",
             "online",
             "error",
@@ -221,7 +227,14 @@ fn capabilities(d: &Value) -> Value {
 pub(super) fn compact(data: &Value, task: &Task) -> Value {
     let mut out = fields(
         data,
-        &["complete", "warnings", "truncated", "error", "count"],
+        &[
+            "complete",
+            "warnings",
+            "truncated",
+            "error",
+            "count",
+            "transport",
+        ],
     );
     match task {
         Task::Tool("mijia_get_devices") => {
@@ -281,6 +294,7 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
                 &[
                     "count",
                     "allowedDevices",
+                    "transport",
                     "note",
                     "localOnly",
                     "truncated",

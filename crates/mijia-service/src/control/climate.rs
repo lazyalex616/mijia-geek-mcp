@@ -114,6 +114,11 @@ fn parse(reply: &Value, parent: &str, reader: &dyn Reader) -> Result<Vec<Unit>> 
                 errors.push(key);
             }
         }
+        state["transport"] = json!(if reply["transport"] == "native_miio" {
+            "native_miio"
+        } else {
+            "ha_adapter"
+        });
         state["allowed"] = json!(allowed);
         if !errors.is_empty() {
             state["errors"] = json!(errors);
@@ -197,6 +202,11 @@ async fn execute(
         let Some(actual) = unit.state.get(field) else {
             break;
         };
+        change["readbackTransport"] = unit.state["transport"].clone();
+        if change["readbackTransport"] != change["transport"] {
+            change["reason"] = json!("readback_transport_mismatch");
+            return "uncertain";
+        }
         change["actual"] = actual.clone();
         if !accepted {
             return "uncertain";
@@ -251,15 +261,14 @@ pub async fn run(inv: &Inventory, source: Option<&dyn Reader>, args: &Value) -> 
             return Err(Error::Invalid("unknown or ambiguous VRF unit"));
         }
     }
-    let mut report =
-        json!({"localOnly":true,"route":"vrf_lan","execute":execute_now,"count":units.len()});
+    let mut report = json!({"localOnly":true,"route":"vrf_lan","transport":units[0].state["transport"],"execute":execute_now,"count":units.len()});
     let mut complete = units.iter().all(|u| u.state.get("errors").is_none());
     if let Some(key) = field {
         let unit = &mut units[0];
         let address = port(&unit.did, key).ok_or(Error::Invalid("VRF control property"))?;
         let value =
             normalize(key, &args["value"]).ok_or(Error::Invalid("VRF control value or step"))?;
-        let mut change = json!({"device":unit.state["name"],"property":key,"value":value,"before":unit.state[key]});
+        let mut change = json!({"transport":unit.state["transport"],"device":unit.state["name"],"property":key,"value":value,"before":unit.state[key]});
         let status = if !reader.allows(&address) {
             change["reason"] = json!("not_authorized");
             "denied"

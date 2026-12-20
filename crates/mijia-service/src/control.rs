@@ -112,18 +112,22 @@ async fn resolve(inv: &Inventory, prefs: &Value, tokens: &[String]) -> Result<Ve
 struct Routes<'a> {
     reader: Option<&'a dyn Reader>,
     local: HashSet<String>,
+    transport: Option<&'static str>,
 }
 
 impl<'a> Routes<'a> {
     async fn load(inv: &Inventory, source: Option<&'a dyn Reader>) -> Self {
         let reader = source.filter(|r| paired(inv, *r));
         let mut local = HashSet::new();
+        let mut transport = None;
         if let Some(r) = reader
             && let Ok(Ok(reply)) =
                 tokio::time::timeout(Duration::from_secs(8), r.fetch(json!({"op":"routes"}))).await
             && reply["connected"] == true
             && let Some(devices) = reply["devices"].as_array()
         {
+            transport = crate::samples::hub_transport(&reply["hubTransport"])
+                .or_else(|| crate::samples::hub_transport(&reply["transport"]));
             let mut seen = HashSet::new();
             for row in devices {
                 if let Some(id) = row["did"].as_str() {
@@ -135,7 +139,11 @@ impl<'a> Routes<'a> {
                 }
             }
         }
-        Self { reader, local }
+        Self {
+            reader,
+            local,
+            transport,
+        }
     }
 
     fn check(&self, device: &Value, address: &Address) -> std::result::Result<(), &'static str> {
@@ -184,6 +192,9 @@ pub async fn capabilities(
             "did":did,"name":device["name"],"model":model,"roomName":device["roomName"],
             "online":device["online"],"hubRead":routes.local.contains(did),"allowed":false
         });
+        if let Some(t) = routes.transport {
+            row["transport"] = json!(t);
+        }
         if let Some(error) = device.get("specError") {
             row["specError"] = error.clone();
         } else if device["found"] != true {
@@ -229,7 +240,7 @@ pub async fn capabilities(
     }
     let allowed = devices.iter().filter(|d| d["allowed"] == true).count();
     Ok(
-        json!({"count":devices.len(),"allowedDevices":allowed,"devices":devices,"localOnly":true,
+        json!({"count":devices.len(),"transport":routes.transport,"allowedDevices":allowed,"devices":devices,"localOnly":true,
         "note":"allowed reflects the NAS grant and current local route. The adapter enforces its own allowlist. No controls were sent."}),
     )
 }
@@ -388,8 +399,11 @@ pub async fn control(
     };
     let mut valid = true;
     for (item, device) in request.items.into_iter().zip(devices) {
-        plan.rows
-            .push(json!({"device":device["name"],"did":device["did"]}));
+        let mut row = json!({"device":device["name"],"did":device["did"]});
+        if let Some(t) = routes.transport {
+            row["transport"] = json!(t);
+        }
+        plan.rows.push(row);
         if let Err(reason) = plan.prepare(&routes, &device, item, batch) {
             valid = false;
             let row = plan.rows.last_mut().expect("added row");
@@ -418,7 +432,7 @@ pub async fn control(
         .keys()
         .all(|k| matches!(*k, "verified" | "accepted" | "duplicate" | "preview"));
     Ok(
-        json!({"scene":request.scene,"execute":request.execute,"localOnly":true,
+        json!({"scene":request.scene,"execute":request.execute,"localOnly":true,"transport":routes.transport,
         "complete":complete,"summary":summary,"items":plan.rows}),
     )
 }

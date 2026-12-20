@@ -114,6 +114,15 @@ class ReaderView(HomeAssistantView):
                 return module.HassEntry.ALL.values() if module else ()
 
             self.vrf = Vrf(hass, cfg["vrf"], entries)
+        self.renewal = None
+        if cfg.get("renewal"):
+            from .renewal import Renewal
+            keys = cfg["renewal"]
+            if ({bytes.fromhex(keys[k]) for k in ("request_key", "reply_key")}
+                    & {bytes.fromhex(cfg[k]) for k in ("request_key", "reply_key", "control_key") if cfg.get(k)}):
+                raise ValueError("Renewal keys must be independent")
+            self.issuer = Pairing(keys["request_key"], keys["reply_key"])
+            self.renewal = Renewal(keys, self.source)
         self.events = Events(self.source)
         self.slots = asyncio.Semaphore(6)
 
@@ -128,12 +137,21 @@ class ReaderView(HomeAssistantView):
         async with self.slots:
             try:
                 packet = await asyncio.wait_for(request.read(), 4)
-                nonce, command = self.channel.open(packet)
+                channel = self.channel
+                try:
+                    nonce, command = channel.open(packet)
+                except Exception:
+                    if not self.renewal:
+                        raise
+                    channel = self.issuer
+                    nonce, command = channel.open(packet)
             except Exception:
                 return web.Response(status=403)
             try:
                 op = command["op"]
-                if op == "routes":
+                if channel is not self.channel:
+                    result = await self.renewal.handle(command)
+                elif op == "routes":
                     result = self.source.routes()
                     result["subscriptions"] = len(self.events.registered)
                 elif op == "read":
@@ -154,7 +172,7 @@ class ReaderView(HomeAssistantView):
                     result = self.events.page(cursor)
                 else:
                     return web.Response(status=400)
-                return web.Response(body=self.channel.seal(nonce, result),
+                return web.Response(body=channel.seal(nonce, result),
                                     content_type="application/octet-stream",
                                     headers={"Cache-Control": "no-store"})
             except Exception:

@@ -51,13 +51,22 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.6.0 中枢与多联机直连
+
+服务可以在 NAS 上独立连接中枢和 VRF 二级网关。中枢使用固定身份的双向 TLS、MQTT 和本地订阅。空调通过局域网 miIO 单独核对父网关和每台内机。两条路径独立配置，失败时不转发到其他写入通道。
+
+- 用 `mijia sources` 和 `mijia doctor` 核对 `hubTransport`、`vrfTransport`、连接、订阅与续期状态。
+- 用 `mijia get 设备 属性 --fresh` 确认读数来源。直连中枢标记为 `native_mips`，`mijia ac` 的直连标记为 `native_miio`。旧适配器标记为 `ha_adapter`。
+- 运行期可不加载 HA 读写适配器。可选的 HA 续签服务仅在证书到期前 3 天处理固定公钥对应的请求。极客版自动登录、首次获取型号规格和部分摄像机功能有各自的联网要求。
+- [直连部署、授权和回退](docs/native-mips-discovery.md) 介绍命令与权限。请勿复用其他客户端的证书或 MQTT 身份。
+
 ## 0.5.2 摄像机归位保护与电视预热
 
 在保留空调与 CLI 功能的基础上，可用[签名的外网上行流量样本](deploy/camera_traffic/README.md)为摄像机自动归位增加保护。上行安静不能证明局域网中无人观看。可选预热已有的电视转码流，避免重复建立会话，代价是持续占用部分资源。具体参数见[摄像机部署说明](deploy/camera.md)。
 
 ## 0.5.1 多联机与命令发现
 
-`mijia ac` 通过 [HA 适配器](deploy/home_assistant/README.md#local-vrf) 已有的二级网关连接读取已绑定内机。每台显示电源、模式、设定温度、风速、室温与故障值。内机单独列出，极客版的原始设备清单和规则卡片保持原样。
+`mijia ac` 通过原生 miIO 或 [HA 适配器](deploy/home_assistant/README.md#local-vrf) 已有的二级网关连接读取已绑定内机。每台显示电源、模式、设定温度、风速、室温与故障值。内机单独列出，极客版的原始设备清单和规则卡片保持原样。
 
 ```sh
 mijia list --limit 8 --offset 0
@@ -73,7 +82,7 @@ mijia ac 主卧 风速 自动 --dry-run
 
 预览确认后按授权用 `--execute` 替换 `--dry-run`。一次只改一台的一个属性，回执不明确时先重新读取，禁止自动补发。配对和授权依旧独立于 CLI。摄像机、门铃、遥控器快捷模式和中枢指示灯通过现有 `capabilities` 和 `set` 操作。具体型号与限制见[摄像机说明](deploy/camera.md)。
 
-精简 MCP 的 8 项只读工具保持不变。在 `/mcp/control` 或完整 `/mcp` 使用 `mijia_climate`。0.6.0 的[原生发现研究](docs/native-mips-discovery.md)目前仅有离线匹配器。
+精简 MCP 的 8 项只读工具保持不变。在 `/mcp/control` 或完整 `/mcp` 使用 `mijia_climate`。0.6.0 起可配置原生发现和独立连接。
 
 ## 0.5.0 本地控制与 0.4.1 查询改进
 

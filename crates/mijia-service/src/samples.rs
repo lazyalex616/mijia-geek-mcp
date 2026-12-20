@@ -288,10 +288,21 @@ fn scalar(p: &Value) -> std::result::Result<Value, &'static str> {
     }
 }
 
+/// Preserve only known local transport names. Do not copy an arbitrary
+/// adapter string into history, snapshots or user-visible control receipts.
+pub(crate) fn hub_transport(value: &Value) -> Option<&'static str> {
+    match value.as_str() {
+        Some("native_mips") => Some("native_mips"),
+        Some("ha_adapter") => Some("ha_adapter"),
+        _ => None,
+    }
+}
+
 struct Sample {
     at: u64,
     observed: Option<u64>,
     source: String,
+    transport: Option<&'static str>,
     fault_mapping: FaultMapping,
     name: Option<String>,
     unit: Option<String>,
@@ -303,6 +314,7 @@ impl Sample {
         Self {
             at,
             observed: p["observedAt"].as_u64(),
+            transport: hub_transport(&p["transport"]),
             fault_mapping: FaultMapping::parse(p),
             source: label(&p["source"])
                 .filter(|s| {
@@ -326,6 +338,9 @@ impl Sample {
         let mut r = port.fields();
         r["readAt"] = json!(self.at);
         r["source"] = json!(self.source);
+        if let Some(t) = self.transport {
+            r["transport"] = json!(t);
+        }
         self.fault_mapping.mark(&mut r);
         if let Some(t) = self.observed {
             r["observedAt"] = json!(t);
@@ -652,6 +667,9 @@ impl Samples {
             for (side, sample) in [("before", left), ("after", right)] {
                 if let Some(s) = sample {
                     let mut info = json!({"readAt":s.at,"source":s.source});
+                    if let Some(t) = s.transport {
+                        info["transport"] = json!(t);
+                    }
                     if let Some(t) = s.observed {
                         info["observedAt"] = json!(t)
                     }
@@ -758,6 +776,9 @@ impl Samples {
                     at: p.read_at,
                     observed: p.observed_at,
                     source: if p.event { "hub_event" } else { "hub" }.into(),
+                    // The durable v1 schema never recorded a transport. The
+                    // currently active route cannot establish a past route.
+                    transport: None,
                     name: p.name,
                     unit: p.unit,
                     value: Ok(p.value),

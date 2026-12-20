@@ -256,6 +256,10 @@ The fork's `main` branch retains the previous tag-triggered publication workflow
 
 `mijia list --limit 10 --offset 0` returns a compact page. Use `mijia help ac --json`, `mijia ac --help --json` or `mijia schema mijia_climate` offline before choosing a command. `mijia devices --fields name,roomName,online` limits each returned row. Keep stderr distinct from stdout, inspect the process exit status and preserve partial results. JSON error codes, messages and hints contain no rejected user input. Discovery and previews never imply permission to execute.
 
+## Native LAN operation (0.6.0)
+
+Use the [provisioning and recovery guide](../docs/native-mips-discovery.md). Set `MIJIA_MIPS_IDENTITY_DIR` to a private mounted directory, `MIJIA_VRF_FILE` to the separate protected VRF configuration, and opt into renewal with `MIJIA_MIPS_AUTO_RENEW=1` only with an authorized issuer. Keep the original Geek Edition authorization and hub pin. Omit `MIJIA_LOCAL_READER_FILE` for an entirely native device data path. See `mijia sources` for the actual transports.
+
 ## CLI and MCP profiles
 
 Place the executable on PATH as `mijia` or use its full name. Client commands use `OH_MY_SAGE_URL` (the full `/mcp` URL) and `OH_MY_SAGE_TOKEN` from a private process environment. Do not pass credentials on the command line. `mijia version` compares the remote catalog with the client build. A deliberately limited endpoint will report missing tools. Use `--json` for structured results or `--verbose` for expanded formatting.

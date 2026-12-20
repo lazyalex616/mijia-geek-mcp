@@ -22,3 +22,8 @@
 **/vision-private.json
 **/.mijia_geek_reader.json
 **/local-reader.json
+**/mips-native/
+**/native-vrf.json
+**/issuer.json
+**/identity.json
+**/miot-models-v1/

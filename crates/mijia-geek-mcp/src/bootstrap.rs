@@ -50,8 +50,11 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     };
     // 先完成监听或 stdio 初始化，避免启动失败时消耗一次性登录码。
     let sessions = Arc::new(Sessions::new(connector(gateway.connector)));
-    let state = FileState::new(state_directory().map_err(std::io::Error::other)?);
-    let models = Miot::new().map_err(std::io::Error::other)?;
+    let private = state_directory().map_err(std::io::Error::other)?;
+    let state = FileState::new(private.clone());
+    let models = Miot::new()
+        .map_err(std::io::Error::other)?
+        .with_cache(private);
     let maintain = sessions.clone();
     let auto = gateway.automatic.zip(gateway.address.clone());
     let mut camera = gateway.camera;

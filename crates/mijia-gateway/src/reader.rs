@@ -55,6 +55,15 @@ fn cipher(key: &[u8; 32]) -> Aes256Gcm {
     Aes256Gcm::new(key.into())
 }
 
+pub(crate) fn identity(trusted: &str) -> HubIdentity {
+    let mut hash = Sha256::new();
+    hash.update(b"mijia-geek-mcp/hub/v1\0");
+    hash.update(crate::transport::MODEL.as_bytes());
+    hash.update([0]);
+    hash.update(trusted.as_bytes());
+    HubIdentity(hash.finalize().into())
+}
+
 impl LocalReader {
     pub fn new(raw: &[u8], trusted: &str) -> Result<Self> {
         let options: Config<'_> = serde_json::from_slice(raw).map_err(|_| INVALID)?;
@@ -102,18 +111,13 @@ impl LocalReader {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| FAILURE)?;
-        let mut hash = Sha256::new();
-        hash.update(b"mijia-geek-mcp/hub/v1\0");
-        hash.update(crate::transport::MODEL.as_bytes());
-        hash.update([0]);
-        hash.update(trusted.as_bytes());
         Ok(Self {
             host: format!(
                 "http://{}:{}/api/mijia_geek_reader/v1",
                 options.host, options.port
             ),
             client,
-            identity: HubIdentity(hash.finalize().into()),
+            identity: identity(trusted),
             request,
             reply,
             control,
@@ -128,6 +132,23 @@ impl LocalReader {
             return Err(INVALID);
         }
         self.exchange(query, &self.request, REQUEST).await
+    }
+    // A renewal-only adapter can send only the existing public request.
+    // This method is not reachable via general property/tool dispatch.
+    pub(crate) async fn renew_request(&self, csr: &str) -> Result<Value> {
+        if self.control.is_some()
+            || !self.controls.is_empty()
+            || csr.len() > 2048
+            || !csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----")
+        {
+            return Err(INVALID);
+        }
+        self.exchange(
+            serde_json::json!({"op":"renew","csr":csr}),
+            &self.request,
+            REQUEST,
+        )
+        .await
     }
     async fn exchange(&self, mut query: Value, key: &[u8; 32], aad: &[u8]) -> Result<Value> {
         query["time"] = serde_json::json!(

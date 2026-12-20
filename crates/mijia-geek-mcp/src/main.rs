@@ -3,7 +3,9 @@ mod bootstrap;
 mod camera;
 mod cli;
 mod config;
+mod enroll;
 mod files;
+mod local_check;
 mod prewarm;
 mod profile;
 mod quiet;
@@ -65,6 +67,14 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() && profile::is_alias() {
         args.push("--help".into());
+    }
+    if let [verb, rest @ ..] = args.as_slice()
+        && verb == "enroll"
+    {
+        return enroll::run(rest);
+    }
+    if args == ["native-check"] {
+        return local_check::run();
     }
     let json = args.iter().any(|a| a == "--json");
     match config::parse(&args, |key| std::env::var(key).ok()) {

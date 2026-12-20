@@ -103,6 +103,55 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
     } else {
         None
     };
+    let renewal = match env("MIJIA_MIPS_AUTO_RENEW").as_deref() {
+        Some("1") => true,
+        Some("0" | "") | None => false,
+        _ => return Err("invalid MIJIA_MIPS_AUTO_RENEW"),
+    };
+    let vrf = env("MIJIA_VRF_FILE").filter(|v| !v.is_empty());
+    let mips = env("MIJIA_MIPS_IDENTITY_DIR").filter(|v| !v.is_empty());
+    if renewal && mips.is_none() {
+        return Err("MIPS renewal requires an independent identity");
+    }
+    let reader = if vrf.is_some() || mips.is_some() || reader.is_some() {
+        use mijia_gateway::{
+            local::{Central, Local},
+            vrf::Vrf,
+        };
+        use std::{path::Path, sync::Arc};
+        let trusted =
+            env("MIJIA_TRUSTED_HUB_DID").ok_or("direct local access requires a verified hub")?;
+        if connector.is_none() || address.is_none() {
+            return Err("direct local access requires explicit live gateway");
+        }
+        let read = |path: &Path| {
+            if !path.is_absolute() {
+                return Err("native configuration requires absolute path");
+            }
+            crate::account::read_bounded(path, 256 * 1024)
+                .map_err(|_| "cannot read private local settings")
+        };
+        let vrf = vrf
+            .map(|path| {
+                Vrf::new(&read(Path::new(&path))?, &trusted)
+                    .map(Arc::new)
+                    .map_err(|_| "invalid VRF binding")
+            })
+            .transpose()?;
+        let mips = mips
+            .map(|path| {
+                let dir = std::path::PathBuf::from(path);
+                Central::new(&read(&dir.join("hub.json"))?, dir, &trusted)
+                    .map(|c| Arc::new(c.with_renewal(renewal)))
+                    .map_err(|_| "invalid native MIPS binding")
+            })
+            .transpose()?;
+        Some(Arc::new(
+            Local::new(mips, vrf, reader).map_err(|_| "incompatible local transport settings")?,
+        ) as Arc<dyn mijia_service::telemetry::Reader>)
+    } else {
+        reader
+    };
     let gateway = Gateway {
         reader,
         automatic: crate::account::configured(&env, address.as_deref(), connector.is_some())?,
@@ -135,6 +184,9 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_AUTH_TOKEN"
                 | "MIJIA_AUTO_LOGIN"
                 | "MIJIA_ACCOUNT_FILE"
+                | "MIJIA_VRF_FILE"
+                | "MIJIA_MIPS_IDENTITY_DIR"
+                | "MIJIA_MIPS_AUTO_RENEW"
                 | "MIJIA_LOCAL_READER_FILE"
                 | "MIJIA_LIVE_GATEWAY"
                 | "MIJIA_TRUSTED_HUB_DID"
@@ -247,6 +299,9 @@ mod tests {
                 | "MIJIA_CAMERA_CREDENTIALS"
                 | "MIJIA_CAMERA_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
+                | "MIJIA_VRF_FILE"
+                | "MIJIA_MIPS_IDENTITY_DIR"
+                | "MIJIA_MIPS_AUTO_RENEW"
                 | "MIJIA_LOCAL_READER_FILE"
                 | "MIJIA_AUTO_LOGIN" => None,
                 other if other.starts_with("MCP_") => None,

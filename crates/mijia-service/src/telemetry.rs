@@ -256,13 +256,31 @@ impl Telemetry {
         let mut available = false;
         let mut connected = false;
         let mut subscriptions = 0;
+        let mut hub_transport = "disabled";
+        let mut vrf_transport = "disabled";
+        let mut ha_configured = false;
+        let mut native_hub = None;
         if let Some(reader) = &self.source
             && let Ok(Ok(reply)) =
                 tokio::time::timeout(Duration::from_secs(8), reader.fetch(json!({"op":"routes"})))
                     .await
             && let Some(rows) = reply["devices"].as_array()
         {
-            available = true;
+            available = reply["providerError"] != true && reply["hubTransport"] != "disabled";
+            hub_transport = match reply["hubTransport"].as_str() {
+                Some("native_mips") => "native_mips",
+                Some("disabled") => "disabled",
+                _ => "ha_adapter",
+            };
+            vrf_transport = match reply["vrfTransport"].as_str() {
+                Some("native_miio") => "native_miio",
+                Some("disabled") => "disabled",
+                _ => "ha_adapter",
+            };
+            ha_configured = reply["haAdapterConfigured"].as_bool().unwrap_or(true);
+            if hub_transport == "native_mips" {
+                native_hub = reply.get("nativeHub").cloned();
+            }
             connected = reply["connected"] == true;
             subscriptions = reply["subscriptions"].as_u64().unwrap_or(0);
             for d in rows {
@@ -303,7 +321,8 @@ impl Telemetry {
         Ok(
             json!({"count":devices.len(),"devices":devices,"providerConfigured":self.source.is_some(),
             "providerAvailable":available,"subscriptions":subscriptions,"hubConnected":connected,"localReadDevices":readable,"localPushDevices":push,
-            "historyArchive":self.archive_status(),
+            "hubTransport":hub_transport,"vrfTransport":vrf_transport,"haAdapterConfigured":ha_configured,
+            "nativeHub":native_hub,"historyArchive":self.archive_status(),
             "haMappedDevices":mapped,"cloudReads":false,"strictLocalDefault":true,
             "note":"路由表示接口资格，不能证明某个属性一定有值。中枢授权续期可能需要联网。"}),
         )
@@ -330,6 +349,9 @@ impl Telemetry {
             return failed("invalid_value", now);
         }
         let mut observation = json!({"value":reply["value"],"source":reply["source"],"readAt":now});
+        if let Some(v) = crate::samples::hub_transport(&reply["transport"]) {
+            observation["transport"] = json!(v);
+        }
         if let Some(t) = reply["observedAt"]
             .as_u64()
             .filter(|t| *t > 0 && *t <= now.saturating_add(5000))
@@ -415,6 +437,9 @@ impl Telemetry {
                         && now.saturating_sub(stamp(&last)) <= max_age
                     {
                         let mut cached = json!({"value":last["value"],"source":last["source"],"readAt":last["readAt"],"cached":true});
+                        if let Some(t) = crate::samples::hub_transport(&last["transport"]) {
+                            cached["transport"] = json!(t);
+                        }
                         if let Some(at) = last.get("observedAt") {
                             cached["observedAt"] = at.clone();
                         }
@@ -840,6 +865,36 @@ mod tests {
         let mut other = row;
         normalize_fault("another.drinker", &mut other);
         assert_eq!(other["value"], false);
+    }
+
+    #[tokio::test]
+    async fn cached_samples_and_events_retain_only_observed_transport_labels() {
+        for (source, via) in [
+            ("hub", "ha_adapter"),
+            ("hub_event", "native_mips"),
+            ("hub", "untrusted"),
+        ] {
+            let t = Telemetry::new(Arc::new(crate::ports::WallClock), None, None);
+            let now = t.clock.millis();
+            let mut observed = Telemetry::normalize(
+                &json!({"source":source,"transport":via,"observedAt":now,"value":false}),
+                false,
+                now,
+            );
+            observed["did"] = json!("fixture");
+            observed["siid"] = json!(2);
+            observed["piid"] = json!(1);
+            t.samples.observe(&observed);
+            let planned = json!({"did":"fixture","online":true,"properties":[{"did":"fixture","siid":2,"piid":1}]});
+            let rows = t.collect(&[planned], &json!({})).await.unwrap();
+            let result = &rows[&("fixture".to_string(), 2, 1)];
+            assert_eq!(result["cached"], true);
+            assert_eq!(result["source"], source);
+            let expected = (via != "untrusted").then_some(via);
+            assert_eq!(result["transport"].as_str(), expected);
+            let history = t.history(&json!({"did":"fixture"})).await.unwrap();
+            assert_eq!(history["readings"][0]["transport"].as_str(), expected);
+        }
     }
 
     #[test]

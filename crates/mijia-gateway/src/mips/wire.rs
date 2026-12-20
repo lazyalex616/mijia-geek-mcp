@@ -1,0 +1,197 @@
+//! Local MIPS (MQTT v5) messages. Names refer to the client and device, never a cloud route.
+//! Reference: XiaoMi/ha_xiaomi_home v0.5.0, miot/miot_mips.py.
+use super::INVALID;
+use mijia_service::{Result, control::Address};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) const ROSTER: &str = "master/proxy/getDevList";
+pub(super) const READ: &str = "master/proxy/get";
+pub(super) const RPC: &str = "master/proxy/rpcReq";
+pub(super) const CHANGES: &str = "master/appMsg/devListChange";
+pub(super) const MAX: usize = 2 * 1024 * 1024;
+
+pub(super) fn did_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+fn field(out: &mut Vec<u8>, tag: u8, s: &[u8]) {
+    out.extend_from_slice(&((s.len() + 1) as u32).to_le_bytes());
+    out.push(tag);
+    out.extend_from_slice(s);
+    out.push(0);
+}
+
+pub(super) fn encode(id: u32, reply: &str, payload: &Value) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(payload).map_err(|_| INVALID)?;
+    if payload.len() > 32 * 1024 || reply.len() > 280 {
+        return Err(INVALID);
+    }
+    let mut out = Vec::with_capacity(32 + reply.len() + payload.len());
+    out.extend_from_slice(&[4, 0, 0, 0, 0]);
+    out.extend_from_slice(&id.to_le_bytes());
+    field(&mut out, 3, b"local");
+    field(&mut out, 1, reply.as_bytes());
+    field(&mut out, 2, &payload);
+    Ok(out)
+}
+
+pub(super) fn decode(mut frame: &[u8]) -> Option<(Option<u32>, Value)> {
+    if frame.len() > MAX {
+        return None;
+    }
+    let (mut id, mut payload, mut tags) = (None, None, 0u8);
+    while !frame.is_empty() {
+        let len = u32::from_le_bytes(frame.get(..4)?.try_into().ok()?) as usize;
+        let tag = *frame.get(4)?;
+        let (field, remaining) = frame[5..].split_at_checked(len)?;
+        frame = remaining;
+        if tag > 3 || tags & (1 << tag) != 0 {
+            return None;
+        }
+        tags |= 1 << tag;
+        match tag {
+            0 => id = Some(u32::from_le_bytes(field.try_into().ok()?)),
+            2 => {
+                payload =
+                    Some(serde_json::from_slice(field.strip_suffix(&[0]).unwrap_or(field)).ok()?)
+            }
+            1 | 3 if len <= 512 => {}
+            _ => return None,
+        }
+    }
+    Some((id, payload?))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Route {
+    pub read: bool,
+    pub push: bool,
+}
+pub(super) type Routes = BTreeMap<String, Route>;
+
+fn flag(value: &Value) -> bool {
+    *value == true || *value == 1
+}
+pub(super) fn roster(v: &Value) -> Option<Routes> {
+    let list = v.get("devList")?.as_object()?;
+    if list.len() > 2048 || v.get("error").is_some() {
+        return None;
+    }
+    Some(
+        list.iter()
+            .filter_map(|(did, d)| {
+                if !did_ok(did)
+                    || did.starts_with("proxy.")
+                    || !d.is_object()
+                    || d.get("did").is_some_and(|observed| observed != did)
+                    || !d["model"].is_string()
+                    || !d["urn"].is_string()
+                {
+                    return None;
+                }
+                let online = flag(&d["online"]);
+                Some((
+                    did.clone(),
+                    Route {
+                        read: online && flag(&d["specV2Access"]),
+                        push: online && flag(&d["pushAvailable"]),
+                    },
+                ))
+            })
+            .collect(),
+    )
+}
+
+fn scalar(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        Value::String(s) => s.len() <= 4096,
+        _ => false,
+    }
+}
+
+fn matches(row: &Value, expected: &Value) -> bool {
+    ["did", "siid", "piid", "aiid"].iter().all(|&key| {
+        row.get(key)
+            .is_none_or(|actual| Some(actual) == expected.get(key))
+    })
+}
+
+pub(super) fn read_value(reply: &Value, expected: &Value) -> Option<Value> {
+    (reply.get("error").is_none()
+        && reply.get("code").is_none_or(|c| *c == 0)
+        && matches(reply, expected)
+        && scalar(&reply["value"]))
+    .then(|| reply["value"].clone())
+}
+
+pub(super) fn event(topic: &str, payload: &Value) -> Option<Value> {
+    let did = payload["did"].as_str().filter(|s| did_ok(s))?;
+    let siid = u32::try_from(payload["siid"].as_u64()?).ok()?;
+    let piid = u32::try_from(payload["piid"].as_u64()?).ok()?;
+    let val = &payload["value"];
+    if siid == 0
+        || piid == 0
+        || !scalar(val)
+        || val
+            .as_str()
+            .is_some_and(|s| s.len() > 128 || s.contains("://"))
+        || topic != format!("appMsg/notify/iot/{did}/property/{siid}.{piid}")
+    {
+        return None;
+    }
+    Some(json!({"did":did,"siid":siid,"piid":piid,"value":val,"source":"hub_event"}))
+}
+
+pub(super) fn command(mut request: Value, id: u32) -> Value {
+    request
+        .as_object_mut()
+        .expect("typed command")
+        .shift_remove("op");
+    let did = request["did"].clone();
+    let (method, params) = if request.get("aiid").is_some() {
+        ("action", request)
+    } else {
+        ("set_properties", Value::Array(vec![request]))
+    };
+    json!({"did":did,"rpc":{"id":id,"method":method,"params":params}})
+}
+
+pub(super) fn receipt(reply: &Value, address: &Address, id: u32) -> Value {
+    fn parse(reply: &Value, address: &Address, id: u32) -> Option<i64> {
+        let expected = serde_json::to_value(address).ok()?;
+        if reply.get("error").is_some()
+            || reply.get("id").is_some_and(|got| *got != id)
+            || !matches(reply, &expected)
+        {
+            return None;
+        }
+        let row = match address {
+            Address::Property { did, .. } => {
+                let [row] = reply["result"].as_array()?.as_slice() else {
+                    return None;
+                };
+                if row["did"] != *did {
+                    return None;
+                }
+                row
+            }
+            Address::Action { .. } => reply.get("result")?,
+        };
+        if !matches(row, &expected) || row.get("error").is_some() {
+            return None;
+        }
+        row["code"].as_i64()
+    }
+    match parse(reply, address, id) {
+        Some(code) => {
+            json!({"status":if matches!(code,0|1){"accepted"}else{"rejected"},"code":code})
+        }
+        None => json!({"status":"uncertain"}),
+    }
+}

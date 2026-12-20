@@ -2,7 +2,7 @@
 //! including when a readback matches the desired value after a lost reply.
 
 use super::{Address, Command, Inventory, Reader, paired, same_value};
-use crate::Error;
+use crate::{Error, samples::hub_transport};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep, timeout_at};
 
@@ -11,7 +11,7 @@ async fn readback(
     source: &dyn Reader,
     address: &Address,
     deadline: Instant,
-) -> Option<Value> {
+) -> Option<(Value, Option<&'static str>)> {
     if !paired(inv, source) || Instant::now() >= deadline {
         return None;
     }
@@ -29,7 +29,8 @@ async fn readback(
         return None;
     }
     let value = item.get("value")?;
-    (value.is_boolean() || value.is_number()).then(|| value.clone())
+    (value.is_boolean() || value.is_number())
+        .then(|| (value.clone(), hub_transport(&item["transport"])))
 }
 
 async fn attempt(
@@ -48,6 +49,13 @@ async fn attempt(
     let accepted = match timeout_at(deadline, source.control(command)).await {
         Ok(Err(Error::NotSent(_))) => return "rejected",
         Ok(Ok(reply)) => {
+            if let Some(via) = hub_transport(&reply["transport"]) {
+                if hub_transport(&row["transport"]).is_some_and(|t| t != via) {
+                    row["reason"] = json!("receipt_transport_mismatch");
+                    return "uncertain";
+                }
+                row["transport"] = json!(via);
+            }
             if let Some(code) = reply["code"].as_i64() {
                 row["code"] = json!(code);
             }
@@ -76,9 +84,16 @@ async fn attempt(
             break;
         }
         sleep(wait).await;
-        let Some(value) = readback(inv, source, &address, deadline).await else {
+        let Some((value, via)) = readback(inv, source, &address, deadline).await else {
             break;
         };
+        if let Some(actual) = via {
+            row["readbackTransport"] = json!(actual);
+            if hub_transport(&row["transport"]).is_some_and(|t| t != actual) {
+                row["reason"] = json!("readback_transport_mismatch");
+                return "uncertain";
+            }
+        }
         let matches = same_value(&value, &row["value"]);
         row["actual"] = value;
         if !accepted {

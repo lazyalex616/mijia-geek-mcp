@@ -21,6 +21,7 @@ runs:
         python -m pip install --disable-pip-version-check --only-binary=:all: 'aiohttp==3.14.5' 'cryptography==51.0.1'
         python -B -m unittest discover -s tests/reader
         python -I -B deploy/camera_traffic/test_forward.py
+        python -I -B deploy/camera_traffic/test_relay.py
     - name: Verify the native toolchain and build the offline service
       shell: bash
       env:
@@ -33,7 +34,7 @@ runs:
         cargo +1.99.1 fmt --all -- --check
         cargo +1.99.1 check --workspace --locked --all-targets
         cargo +1.99.1 clippy --workspace --locked --all-targets -- -D warnings
-        unset GATEWAY_URL MCP_AUTH_TOKEN OH_MY_SAGE_TOKEN OH_MY_SAGE_URL MIJIA_LIVE_GATEWAY MIJIA_TRUSTED_HUB_DID MIJIA_LOCAL_READER_FILE
+        unset GATEWAY_URL MCP_AUTH_TOKEN OH_MY_SAGE_TOKEN OH_MY_SAGE_URL MIJIA_LIVE_GATEWAY MIJIA_TRUSTED_HUB_DID MIJIA_LOCAL_READER_FILE MIJIA_VRF_FILE MIJIA_MIPS_IDENTITY_DIR MIJIA_MIPS_AUTO_RENEW
         export OH_MY_SAGE_STATE_DIR
         OH_MY_SAGE_STATE_DIR=$(mktemp -d)
         cargo +1.99.1 test --workspace --locked

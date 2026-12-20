@@ -321,7 +321,11 @@ impl Reader for Peer {
                     if self.mode == "duplicate" {
                         devices.push(devices[0].clone());
                     }
-                    Ok(json!({"devices":devices,"connected":true}))
+                    let mut routes = json!({"devices":devices,"connected":true});
+                    if self.mode.starts_with("via_") {
+                        routes["hubTransport"] = json!("native_mips");
+                    }
+                    Ok(routes)
                 }
                 "read" => {
                     assert_eq!(request["allowHa"], false);
@@ -331,6 +335,13 @@ impl Reader for Peer {
                     } else {
                         "hub"
                     });
+                    if self.mode.starts_with("via_") {
+                        row["transport"] = json!(if self.mode == "via_changed" {
+                            "ha_adapter"
+                        } else {
+                            "native_mips"
+                        });
+                    }
                     let last = self.commands.lock().unwrap().last().unwrap().clone();
                     for key in ["did", "siid", "piid"] {
                         assert_eq!(row[key], last[key]);
@@ -357,6 +368,13 @@ impl Reader for Peer {
             match self.mode {
                 "rejected" => Ok(json!({"status":"rejected"})),
                 "lost" => Err(Error::Timeout("adapter")),
+                "via_mismatch" => Ok(json!({"status":"accepted","transport":"ha_adapter"})),
+                "via_changed" | "via_native" => {
+                    Ok(json!({"status":"accepted","transport":"native_mips"}))
+                }
+                "via_unsupported" => {
+                    Ok(json!({"status":"accepted","transport":"unexpected_label"}))
+                }
                 _ => Ok(json!({"status":"accepted"})),
             }
         })
@@ -364,6 +382,45 @@ impl Reader for Peer {
 }
 fn set(did: &str, prop: &str, value: Value) -> Value {
     json!({"device":did,"property":prop,"value":value})
+}
+
+#[tokio::test]
+async fn route_metadata_and_readback_do_not_cross_transports() {
+    for mode in [
+        "via_native",
+        "via_changed",
+        "via_mismatch",
+        "via_unsupported",
+    ] {
+        let p = Peer::new(mode);
+        let caps = capabilities(
+            &p.inventory(),
+            &json!({}),
+            Some(p.as_ref()),
+            &json!({"device":"a"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(caps["transport"], "native_mips");
+        assert_eq!(caps["devices"][0]["transport"], "native_mips");
+        let mut args = json!({"items":[set("a","2/1",json!(true))]});
+        let preview = p.run(args.clone()).await;
+        assert_eq!(preview["transport"], "native_mips");
+        assert_eq!(preview["items"][0]["transport"], "native_mips");
+        args["execute"] = json!(true);
+        let result = p.run(args).await;
+        let item = &result["items"][0];
+        assert_eq!(item["transport"], "native_mips");
+        assert!(!result.to_string().contains("unexpected_label"));
+        assert_eq!(p.sends(), 1);
+        if mode == "via_native" {
+            assert_eq!(item["status"], "verified");
+            assert_eq!(item["readbackTransport"], "native_mips");
+        } else if mode == "via_changed" || mode == "via_mismatch" {
+            assert_eq!(item["status"], "uncertain");
+            assert_eq!(result["complete"], false);
+        }
+    }
 }
 
 #[tokio::test]
