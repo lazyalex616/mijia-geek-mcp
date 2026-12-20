@@ -146,9 +146,6 @@ fn still_granted(owner: Option<&File>, path: &Path, raw: &[u8]) -> bool {
     owner.is_some() && read_private(path).is_ok_and(|v| v.as_slice() == raw)
 }
 fn local_path(file: &Path) -> bool {
-    if !file.is_absolute() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -157,7 +154,7 @@ fn local_path(file: &Path) -> bool {
             return false;
         }
     }
-    true
+    file.is_absolute()
 }
 fn handle(req: Request<'_>, file: &Path) -> Result<Value> {
     if !local_path(file) {
