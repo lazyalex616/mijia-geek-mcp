@@ -33,6 +33,13 @@ class Notifications(unittest.TestCase):
     def step(self, now, *codes, left=300000):
         return health.tick(self.state, sample(now, codes, left), now, Path("/synthetic"))
 
+    def test_chatter_unknown_never_clears(self):
+        body = json.loads(sample(DAY))
+        body["activity"] = {"rapidSwitches": 1, "complete": False}
+        self.assertIn("chatter", health.sample(json.dumps(body).encode(), DAY)[0])
+        body["activity"]["rapidSwitches"] = 0
+        self.assertIn("chatter", health.sample(json.dumps(body).encode(), DAY)[2])
+
     def test_renewal_milestones_are_explicit(self):
         for level, expected in (("upcoming", {"cert_week"}), ("due", {"cert_week", "cert_due"}), (None, set())):
             data = json.loads(sample(DAY))

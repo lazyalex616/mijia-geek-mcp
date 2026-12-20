@@ -30,9 +30,18 @@ pub(super) enum Kind {
     Event,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Extra {
+    pub kind: Kind,
+    pub siid: u32,
+    pub piid: u32,
+}
+#[derive(Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
+    #[serde(default)]
+    pub extra: Vec<Extra>,
     pub name: String,
     pub kind: Kind,
     pub graph: GraphId,
@@ -83,6 +92,16 @@ impl Policy {
                     && b.siid != 0
                     && ports.insert((&b.did, b.siid, b.piid, b.eiid))
                     && b.valid_grant()
+                    && (b.extra.is_empty()
+                        || !b.writable
+                            && b.kind != Kind::Event
+                            && b.extra.len() <= 7
+                            && b.extra.iter().all(|p| {
+                                p.kind != Kind::Event
+                                    && p.siid > 0
+                                    && p.piid > 0
+                                    && ports.insert((&b.did, p.siid, Some(p.piid), None))
+                            }))
                     && match b.kind {
                         Kind::Event => b.piid.is_none() && b.eiid.is_some_and(|n| n > 0),
                         _ => b.eiid.is_none() && b.piid.is_some_and(|n| n > 0),

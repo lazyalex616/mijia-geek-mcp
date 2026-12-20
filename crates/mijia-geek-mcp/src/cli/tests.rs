@@ -466,6 +466,17 @@ impl Tools for TestTools {
 }
 
 #[tokio::test]
+async fn numeric_history_needs_no_device_detail_permission() {
+    // TestTools only accepts a detail lookup for Studio/Sensor by name.
+    let cmd = parse(&["history", "sensor", "2/1", "--days", "7"]).unwrap();
+    assert_eq!(cmd.call(&TestTools(false)).await.unwrap()["complete"], true);
+    for invalid in ["0/1", "2/0", "2/4294967296", "2/"] {
+        let bad = parse(&["history", "sensor", invalid]).unwrap();
+        assert!(bad.call(&TestTools(false)).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn history_by_property_and_trace_by_name_reject_ambiguity() {
     for cmd in [
         parse(&["history", "Studio/Sensor", "温度", "--days", "7"]).unwrap(),

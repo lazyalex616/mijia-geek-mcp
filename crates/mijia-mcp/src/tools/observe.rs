@@ -289,6 +289,21 @@ impl Operations {
             .as_deref()
             .ok_or(Error::Unavailable("native access disabled"))?;
         self.native_allowed(reader)?;
+        if matches!(section, "journal" | "energy") {
+            let db = self
+                .state
+                .archive()
+                .ok_or(Error::Unavailable("history disabled"))?;
+            let hub = reader.identity();
+            let args = args.clone();
+            let now = self.clock.millis();
+            let mut page = tokio::task::spawn_blocking(move || db.timeline(hub, &args, now))
+                .await
+                .map_err(|_| Error::Storage("activity window"))??;
+            self.native_allowed(reader)?;
+            page["hubKey"] = json!(hub.0.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            return Ok(page);
+        }
         if section == "network" {
             return reader.fetch(json!({"op":"network_audit"})).await;
         }

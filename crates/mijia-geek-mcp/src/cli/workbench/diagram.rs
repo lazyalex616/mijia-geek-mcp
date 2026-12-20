@@ -3,11 +3,7 @@ use mijia_rules::{
     layout::{self, Mode, Options},
     nodes::{WireIndex, links},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-    io::Write,
-};
+use std::{collections::BTreeMap, fmt::Write as _, io::Write};
 
 const FILE: Error = Error::Storage("expected a new local .svg, .png or .mmd file");
 pub(super) struct Diagram {
@@ -16,8 +12,9 @@ pub(super) struct Diagram {
     pub cards: Vec<(String, String, &'static str, f64, f64)>,
     pub connections: Vec<(usize, usize, String, bool)>,
     pub unresolved: usize,
+    pub skipped: usize,
 }
-fn plain(v: &Value) -> String {
+pub(super) fn plain(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Number(_) | Value::Bool(_) => v.to_string(),
@@ -46,22 +43,7 @@ fn safe(s: &str) -> String {
         .take(64)
         .collect()
 }
-fn trace_ids(trace: &Value) -> BTreeSet<&str> {
-    [
-        &trace["timeline"],
-        &trace["history"]["events"],
-        &trace["after"]["timeline"],
-        &trace["events"],
-    ]
-    .into_iter()
-    .flat_map(|v| v.as_array().into_iter().flatten())
-    .flat_map(|e| {
-        ["node", "nodeId", "fromNode", "toNode"]
-            .into_iter()
-            .filter_map(|k| e[k].as_str())
-    })
-    .collect()
-}
+use super::diagram_notes::{details, name, trace as trace_marks};
 impl Diagram {
     pub fn rule(g: &Value, before: Option<&Value>, trace: Option<&Value>) -> Result<Self> {
         let raw = g["nodes"]
@@ -75,7 +57,7 @@ impl Diagram {
             .flatten()
             .map(|n| (plain(&n["id"]), n))
             .collect::<BTreeMap<_, _>>();
-        let marks = trace_ids(trace.unwrap_or(&Value::Null));
+        let marks = trace_marks(g, trace.unwrap_or(&Value::Null));
         let ids = raw
             .iter()
             .enumerate()
@@ -86,12 +68,16 @@ impl Diagram {
             cards: vec![],
             connections: vec![],
             unresolved: 0,
+            skipped: marks.dropped,
         };
         if pic.title.is_empty() {
-            pic.title = plain(&g["cfg"]["name"])
+            pic.title = plain(&g["cfg"]["userData"]["name"]);
+            if pic.title.is_empty() {
+                pic.title = plain(&g["cfg"]["name"])
+            }
         }
         if pic.title.is_empty() {
-            pic.title = "Rule preview".into()
+            pic.title = "极客版自动化".into()
         }
         let mut clean = raw.clone();
         for n in &mut clean {
@@ -110,7 +96,7 @@ impl Diagram {
             let typ = plain(&n["type"]);
             let p = &n["props"];
             let loc = &arranged.nodes[i]["cfg"]["pos"];
-            let hit = marks.contains(id.as_str());
+            let hit = marks.cards.contains(id.as_str());
             let (flag, color) = match old.get(&id) {
                 None if before.is_some() => ("+ ", "#16835b"),
                 Some(prev)
@@ -124,18 +110,10 @@ impl Diagram {
                 _ => ("", "#38485f"),
             };
             let prefix = if hit { "• " } else { "" };
-            let details = [
-                "did", "siid", "piid", "aiid", "eiid", "scope", "id", "operator", "v1", "v2",
-                "value", "duration", "seconds", "time",
-            ]
-            .into_iter()
-            .map(|k| plain(&p[k]))
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>()
-            .join(" / ");
+            let caption = details(&typ, p);
             pic.cards.push((
-                format!("{prefix}{flag}{typ}  {id}"),
-                details,
+                format!("{prefix}{flag}{}  {id}", name(&typ)),
+                caption,
                 color,
                 loc["x"].as_f64().ok_or(BAD)? * 0.49,
                 loc["y"].as_f64().ok_or(BAD)? * 0.49,
@@ -144,16 +122,8 @@ impl Diagram {
                 if let Some(dst) = ix.destination(wire)
                     && let Some(&j) = ids.get(dst)
                 {
-                    let traced = trace.is_some_and(|t| {
-                        t["history"]["events"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|e| {
-                                e["fromNode"] == id && e["toNode"] == dst && e["fromPort"] == port
-                            })
-                    });
-                    pic.connections.push((i, j, port.to_owned(), traced))
+                    let traced = marks.wires.contains(&(id.as_str(), port, dst));
+                    pic.connections.push((i, j, name(port).to_owned(), traced))
                 } else {
                     pic.unresolved += 1
                 }
@@ -165,7 +135,7 @@ impl Diagram {
                 y += 114.;
                 pic.cards.push((
                     format!("- {}  {id}", plain(&n["type"])),
-                    "Removed".into(),
+                    "已删除".into(),
                     "#b63642",
                     48.,
                     y,
@@ -200,7 +170,7 @@ impl Diagram {
 <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0L7 3L0 6Z" fill="#637c97"/></marker></defs>
 <rect width="100%" height="100%" fill="#f2f6fa"/>
 <text x="48" y="42" font-weight="bold" font-size="23" fill="#183456">{}</text>
-<text x="48" y="68" font-size="14" fill="#465e78">MIJIA    /    {} cards   ·   {} links     |     + added    ~ changed    - removed    • trace     |     {} unresolved</text>"##,
+<text x="48" y="68" font-size="14" fill="#465e78">米家   /   {} 张卡片   ·   {} 条连线     |     + 新增    ~ 修改    - 删除    • 经过     |     {} 条未解析</text>"##,
             escape(&self.title, 33),
             self.cards.len(),
             self.connections.len(),
@@ -285,7 +255,7 @@ impl Diagram {
             .map_err(|_| FILE)?;
         temp.persist_noclobber(path).map_err(|_| FILE)?;
         Ok(
-            json!({"path":file,"cards":self.cards.len(),"links":self.connections.len(),"unresolved":self.unresolved,"bytes":bytes.len(),"execute":false}),
+            json!({"path":file,"cards":self.cards.len(),"links":self.connections.len(),"unresolved":self.unresolved,"unmatchedTraceRows":self.skipped,"bytes":bytes.len(),"execute":false}),
         )
     }
 }
@@ -305,9 +275,14 @@ fn fit(s: &str, mut width: usize) -> String {
 #[test]
 fn private_and_escaped() {
     let g = json!({"name":"<&","nodes":[{"id":"a","type":"onLoad","outputs":{"go":["b.run"]}},{"id":"b","type":"delay","props":{"value":"<script>"}}]});
-    let d = Diagram::rule(&g, None, Some(&json!({"timeline":[{"node":"a"}]}))).unwrap();
+    let d = Diagram::rule(
+        &g,
+        None,
+        Some(&json!({"hash":simulation::revision(&g),"timeline":[{"node":"a"}]})),
+    )
+    .unwrap();
     assert!(d.svg().contains("&lt;script&gt;"));
-    assert!(d.svg().contains("• onLoad"));
+    assert!(d.svg().contains("• 加载时"));
     assert!(!d.mermaid().contains("<script"));
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("test.svg");

@@ -134,6 +134,14 @@ impl Operations {
                 .await;
         }
         let preview = args["dryRun"] == true;
+        let candidate = args["includeCandidate"] == true;
+        let expected = args["expectedCandidate"].as_str().map(str::to_owned);
+        if expected.is_some() && preview {
+            return Err(Error::Invalid("expectedCandidate requires a text commit"));
+        }
+        if candidate && (!preview || name != "mijia_put_graph_text") {
+            return Err(Error::Invalid("candidate export requires a text preview"));
+        }
         let verify = args["verifyLayout"] == true;
         let create = name == "mijia_create_graph";
         let id = if create {
@@ -168,7 +176,14 @@ impl Operations {
         } else {
             existing(name, id.clone(), args)?
         };
-        let mut result = active.writer.execute(&intent, &ctx, preview).await?;
+        let mut result = if candidate {
+            active.writer.preview_graph(&intent, &ctx).await?
+        } else {
+            active
+                .writer
+                .execute_checked(&intent, &ctx, preview, expected.as_deref())
+                .await?
+        };
         if name == "mijia_put_graph_text" {
             super::bind_hub(&mut result, active.inventory.lease().hub.as_ref());
         }

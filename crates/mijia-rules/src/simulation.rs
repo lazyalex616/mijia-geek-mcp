@@ -1,5 +1,10 @@
 //! Deterministic, isolated Geek Edition graph rehearsal. See docs/simulation.md.
+mod assessment;
+mod cases;
 mod clock;
+mod playback;
+pub use cases::{generate_cases, test_suite};
+pub use playback::replay_input;
 mod expressions;
 mod net;
 
@@ -135,6 +140,7 @@ struct Engine<'a> {
     budget: usize,
     touched: BTreeSet<usize>,
     pending_count: usize,
+    fired: BTreeSet<(usize, String)>,
 }
 
 impl<'a> Engine<'a> {
@@ -149,9 +155,11 @@ impl<'a> Engine<'a> {
                     | "initial"
                     | "untilMs"
                     | "start"
+                    | "startMs"
                     | "date"
                     | "weekday"
                     | "calendar"
+                    | "expect"
                     | "onLoad"
             ) {
                 return Err("unknown scenario field".into());
@@ -248,6 +256,7 @@ impl<'a> Engine<'a> {
             budget: WORK,
             touched: BTreeSet::new(),
             pending_count: 0,
+            fired: BTreeSet::new(),
         };
         let mut last = 0;
         for (i, event) in events.iter().enumerate() {
@@ -309,6 +318,7 @@ impl<'a> Engine<'a> {
         }
     }
     fn emit(&mut self, i: usize, out: &str) -> Result<()> {
+        self.fired.insert((i, out.into()));
         self.log(i, "emit", json!(out));
         if let Some(edges) = self.net.signals[i].get(out) {
             if self.pulses.len() + edges.len() > LIMIT_QUEUE {
@@ -527,6 +537,10 @@ impl<'a> Engine<'a> {
         if event.get("value").is_none() {
             return Err("property event needs a value".into());
         }
+        let report_only = event
+            .get("baseline")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("baseline must be boolean")?;
         if self.devices.get(&key).is_some_and(|v| same_value(v, value)) {
             return Ok(());
         }
@@ -546,7 +560,7 @@ impl<'a> Engine<'a> {
                 continue;
             }
             if n["type"] == "deviceInputSetVar" {
-                if self.assign(i, p, value.clone())? {
+                if !report_only && self.assign(i, p, value.clone())? {
                     self.emit(i, "output")?
                 }
             } else {
@@ -554,10 +568,10 @@ impl<'a> Engine<'a> {
                 if level.is_none() {
                     self.warn(i, "unknown_property_condition")
                 }
-                self.level(i, level, true)?;
+                self.level(i, level, !report_only)?;
             }
         }
-        self.settle(true)
+        self.settle(!report_only)
     }
 
     fn device_event(&mut self, event: &Value) -> Result<()> {
@@ -975,7 +989,11 @@ impl<'a> Engine<'a> {
             .iter()
             .map(|&(i, code)| json!({"node":self.net.cards[i]["id"],"code":code}))
             .collect::<Vec<_>>();
+        let coverage = assessment::coverage(&self);
+        let timers = assessment::outstanding(&self);
         Ok(json!({
+            "timers":timers,"windowSufficient":timers.is_empty(),
+            "coverage":coverage,"variables":self.vars,
             "simulated":true,"execute":false,"disabled":disabled,"untilMs":self.clock.until,
             "complete":warnings.is_empty(),"warnings":warnings,
             "cards":self.net.cards.len(),"visited":self.touched.len(),
@@ -991,7 +1009,19 @@ impl<'a> Engine<'a> {
 pub fn simulate(graph: &Value, scenario: &Value) -> Result<Value> {
     let graph = graph.get("graph").unwrap_or(graph);
     let disabled = graph["cfg"]["enable"] == false;
-    Engine::new(graph, scenario)?.run(disabled)
+    let mut out = Engine::new(graph, scenario)?.run(disabled)?;
+    out["rule"] = graph["id"].clone();
+    out["hash"] = revision(graph);
+    out["assertions"] = assessment::assertions(&out, scenario.get("expect"))?;
+    Ok(out)
+}
+
+pub fn revision(graph: &Value) -> Value {
+    graph["nodes"]
+        .as_array()
+        .and_then(|n| crate::revision::Revisions::of(n).ok())
+        .map(|v| json!(v.hash))
+        .unwrap_or_default()
 }
 
 fn fingerprint(action: &Value) -> String {
@@ -1045,12 +1075,17 @@ pub fn compare(before: &Value, after: &Value, scenario: &Value) -> Result<Value>
     let b = right["actions"].as_array().expect("generated action list");
     let added = extra(b, a);
     let removed = extra(a, b);
-    let changed = a.iter().map(fingerprint).ne(b.iter().map(fingerprint));
-    let complete = left["complete"] == true && right["complete"] == true;
+    let intents = a.iter().map(fingerprint).ne(b.iter().map(fingerprint));
+    let variable_changes = assessment::differences(&left["variables"], &right["variables"]);
+    let changed = intents || !variable_changes.is_empty() || left["disabled"] != right["disabled"];
+    let sufficient = left["windowSufficient"] == true && right["windowSufficient"] == true;
+    let complete = left["complete"] == true && right["complete"] == true && sufficient;
     Ok(json!({
         "simulated":true,"execute":false,"complete":complete,"changed":changed,
         "equivalent":if complete {json!(!changed)}else{Value::Null},
-        "orderOnly":changed && added.is_empty() && removed.is_empty(),
+        "windowSufficient":sufficient,"variableChanges":variable_changes,
+        "intentsChanged":intents,
+        "orderOnly":intents && added.is_empty() && removed.is_empty()&&variable_changes.is_empty()&&left["disabled"]==right["disabled"],
         "before":left,"after":right,"added":added,"removed":removed
     }))
 }

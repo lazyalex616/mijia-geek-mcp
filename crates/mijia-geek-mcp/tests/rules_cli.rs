@@ -538,6 +538,8 @@ fn real_cli_uses_structured_http_replies_and_chains_confirmed_revisions() {
                 ),
                 verify.clone(),
                 (put, write, structured(saved)),
+                ("mijia_get_graph",json!({"id":"demo","detail":"full","format":"json"}),
+                structured(json!({"hash":hash,"layoutHash":pos,"graph":original,"hubKey":"a".repeat(64)}))),
             ],
             true,
         );

@@ -59,3 +59,35 @@ This route remains opt-in. The synthetic UDP/TCP tests cover identity mismatches
 no-op suppression, authorization withdrawal, normal acknowledgements, mismatch
 and a lost acknowledgement. Test one real model read-only before enabling it
 for any household action.
+
+## 1.0 LAN capability inspection
+
+`mijia lan inspect Desk --json` repeats the pinned discovery and TCP identity
+checks from `lan check`, then requests power, brightness and color temperature
+on the same connection. Unsupported fields return null. Reported support for
+a setter is distinct from the local grant. The only supported write remains
+the separately authorized power command. No mass probe, scanning or remote
+fallback is attempted. Test each firmware separately.
+
+## Optional local camera status
+
+Set `MIJIA_STREAM_FILE` to an absolute private file with the same permission
+requirements as the LAN registry. Example with a loopback go2rtc process:
+
+```json
+{"host":"127.0.0.1","port":1984,"streams":[{"alias":"Entry","stream":"entry_camera"}]}
+```
+
+Use `mijia camera streams` to check declared aliases or `mijia camera streams Entry`
+for one alias. Only an exact local IPv4 address is accepted. A private LAN IPv4
+address is allowed for an unauthenticated endpoint. Optional `basic` credentials
+(username and password) are supported only on 127.0.0.1, inside the protected
+file. Never add credentials to a URL, history, repository or CLI argument.
+
+The client requests only the existing HTTP GET /api/streams metadata listing,
+ignores unregistered streams and never follows redirects. The output contains
+labels and counts. It omits URLs, remote addresses and transport headers.
+`missing` indicates no matching stream. `idle_or_unverified` can be normal for an
+on-demand camera. `upstream_reported` means the server reported a producer with
+media metadata or bytes. It does not establish fresh or decodable video. No
+stream is opened and no camera movement, viewer simulation or setting occurs.

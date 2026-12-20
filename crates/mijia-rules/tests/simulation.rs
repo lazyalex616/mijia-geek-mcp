@@ -544,3 +544,114 @@ fn reconnect_requires_fresh_samples_and_preserves_individual_outages() {
         .is_err()
     );
 }
+
+#[test]
+fn pending_timers_prevent_misleading_equivalence_or_assertion_success() {
+    let s = json!({"start":"23:00","weekday":1,"untilMs":60000,"events":[{"node":"motion","at":0}],"expect":[{"action":{},"count":0}]});
+    let report = compare(&night(120000), &night(300000), &s).unwrap();
+    assert_eq!(report["windowSufficient"], false);
+    assert_eq!(report["equivalent"], Value::Null);
+    assert_eq!(report["after"]["assertions"]["passed"], Value::Null);
+    assert_eq!(report["after"]["timers"][0]["remainingMs"], 240000);
+    assert_eq!(report["before"]["timers"][0]["remainingMs"], 60000);
+    assert_eq!(
+        report["after"]["coverage"]["covered"][1],
+        json!(["gate", "met"])
+    );
+}
+
+#[test]
+fn final_variable_change_is_not_action_equivalence() {
+    let g = |amount: &str| {
+        graph(vec![
+            click("x", &["set.input"]),
+            card(
+                "set",
+                "varSetNumber",
+                json!({"scope":"global","id":"mode","elements":[{"type":"const","value":amount}]}),
+                &[],
+            ),
+        ])
+    };
+    let r = compare(
+        &g("12"),
+        &g("15"),
+        &json!({"events":[{"at":0,"node":"x"}],"expect":[{"variable":"global/mode","value":15}]}),
+    )
+    .unwrap();
+    assert_eq!(r["intentsChanged"], false);
+    assert_eq!(r["equivalent"], false);
+    assert_eq!(r["variableChanges"][0]["variable"], "global/mode");
+    assert_eq!(r["before"]["assertions"]["passed"], false);
+    assert_eq!(r["after"]["assertions"]["passed"], true);
+}
+
+#[test]
+fn suite_requires_expectations_and_reports_branch_coverage() {
+    use mijia_rules::simulation::{generate_cases, test_suite};
+    let g = night(300000);
+    let cases = generate_cases(&g, &json!({"weekday":1})).unwrap();
+    assert!(cases["count"].as_u64().unwrap() >= 6);
+    let r = test_suite(&g, Some(&night(120000)), &cases).unwrap();
+    assert_eq!(r["passed"], false);
+    assert!(r["summary"]["exploratory"].as_u64().unwrap() > 0);
+    assert_eq!(r["coverage"]["uncovered"], json!([]));
+    let t = json!({"cases":[{"case":"threshold","scenario":{
+        "start":"23:30","events":[{"at":1,"node":"motion"}],"expect":[
+            {"action":{"did":"lamp","value":false},"fromMs":300001,"toMs":300001,"count":1},
+            {"action":{},"toMs":300000,"count":0},{"branch":["gate","met"]}]
+    }}]});
+    assert_eq!(test_suite(&g, None, &t).unwrap()["passed"], true);
+    assert_eq!(
+        test_suite(&night(120000), None, &t).unwrap()["passed"],
+        false
+    );
+    assert!(simulate(&g, &json!({"expect":[{"action":{"wat":1},"count":0}]})).is_err());
+    assert!(
+        simulate(
+            &g,
+            &json!({"untilMs":100,"expect":[{"action":{},"toMs":101,"count":0}]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn replay_measurements_cross_beijing_midnight_and_establish_leading_baseline() {
+    use mijia_rules::simulation::replay_input;
+    let midnight = 1704124800000u64;
+    let v = |ms: u64, b| json!({"source":"hub","observedAt":ms,"did":"sensor","siid":2,"piid":3,"value":b});
+    let raw = json!({"from":midnight-100,"to":midnight+1000,"readings":[v(midnight+30,true),v(midnight-90,true),v(midnight+10,false)]});
+    let input = replay_input(&raw, &json!({})).unwrap();
+    let s = &input["scenario"];
+    assert_eq!(s["date"], "2024-01-01");
+    assert_eq!(s["start"], "23:59:59");
+    assert_eq!(s["startMs"], 900);
+    assert_eq!(input["recording"]["baselines"], 1);
+    let g = graph(vec![
+        card(
+            "sensor",
+            "deviceInput",
+            json!({"did":"sensor","siid":2,"piid":3,"operator":"=","v1":true}),
+            &["lamp.trigger"],
+        ),
+        set("lamp", true),
+    ]);
+    let result = simulate(&g, s).unwrap();
+    assert_eq!(actions(&result), vec![(130, json!(true))]);
+    assert_eq!(result["actions"][0]["time"], "D+1 00:00:00.030");
+}
+
+#[test]
+fn replay_excludes_text_external_values_and_partial_recordings() {
+    use mijia_rules::simulation::replay_input;
+    let ts = 1704124800000u64;
+    let raw = json!({"from":ts,"to":ts+1000,"gaps":2,"events":[{"did":"x","siid":2,"eiid":1,"at":ts+100,"arguments":[{"piid":2,"value":"secret"}]}],
+        "readings":[{"did":"s","siid":1,"piid":2,"source":"ha_cache","readAt":ts,"value":12}]});
+    let out = replay_input(&raw, &json!({})).unwrap();
+    assert_eq!(out["recording"]["discarded"], 2);
+    assert_eq!(out["recording"]["complete"], false);
+    assert!(!out.to_string().contains("secret"));
+    assert!(replay_input(&raw, &json!({"date":"1999-01-01"})).is_err());
+    assert!(replay_input(&json!({"from":ts,"to":ts-1}), &json!({})).is_err());
+}

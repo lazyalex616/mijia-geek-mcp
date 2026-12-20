@@ -74,6 +74,7 @@ impl Handler {
     pub(crate) fn scoped(&self, profile: Profile) -> Self {
         Self {
             operations: self.operations.clone(),
+            principal: self.principal.clone(),
             tools: self
                 .tools
                 .iter()

@@ -1,5 +1,6 @@
 //! A short-lived client of the existing server. Never start a gateway session here.
 mod analyze;
+pub(crate) use analyze::{backup as snapshot_backup, diff as snapshot_diff};
 mod climate;
 mod conflict;
 mod control;
@@ -7,6 +8,7 @@ pub(crate) mod discover;
 mod display;
 mod home;
 mod scenario;
+pub(crate) mod studio;
 #[cfg(test)]
 mod tests;
 pub(crate) mod workbench;
@@ -625,6 +627,22 @@ impl Command {
 }
 
 async fn select_property(client: &dyn Tools, args: &mut Value, property: &str) -> Result<()> {
+    // A scoped reader can query exact ports without access to device details.
+    // Keep named capability resolution and its ambiguity checks unchanged.
+    if let Some((s, p)) = property.trim().split_once('/')
+        && s.bytes().all(|c| c.is_ascii_digit())
+        && p.bytes().all(|c| c.is_ascii_digit())
+    {
+        let id = |v: &str| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(Error::Invalid("expected positive siid/piid"))
+        };
+        args["siid"] = json!(id(s)?);
+        args["piid"] = json!(id(p)?);
+        return Ok(());
+    }
     let details = client
         .call(
             "mijia_get_device",

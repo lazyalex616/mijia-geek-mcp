@@ -18,7 +18,7 @@ fn graph(id: &str) -> Graph {
     start["outputs"]["output"] = json!(["room.lamp.trigger"]);
     start["cfg"]["pos"] = json!({"x":10,"y":30});
     let mut lamp = card("deviceOutput", "room.lamp");
-    lamp["cfg"]["urn"] = json!("private.source");
+    lamp["cfg"]["urn"] = json!("urn:miot-spec-v2:device:light:private.source");
     lamp["props"] = json!({"did":"oldDevice","siid":2,"piid":1,"value":true});
     lamp["cfg"]["pos"] = json!({"x":1140,"y":30});
     let mut note = card("nop", "privateNote");
@@ -36,9 +36,9 @@ fn graph(id: &str) -> Graph {
 
 fn device(id: &str) -> Value {
     let (urn, siid) = if id == "oldDevice" {
-        ("private.source", 2)
+        ("urn:miot-spec-v2:device:light:private.source", 2)
     } else {
-        ("target", 5)
+        ("urn:miot-spec-v2:device:light:target", 5)
     };
     json!({"found":true,"urn":urn,"did":id,"name":id,"properties":[
         {"siid":siid,"piid":1,"serviceName":"light","name":"on","dtype":if id=="wrong"{"float"}else{"bool"},"access":["read","write"]}]})
@@ -415,4 +415,133 @@ async fn migration_discovers_references_and_exports_verified_simulation_graphs()
     assert_eq!(history::load(&path).unwrap()["source"], "archive");
     item["hubKey"] = Value::Null;
     assert!(save_revision(temp.path(), &item).is_err());
+}
+#[tokio::test]
+async fn group_undo_checks_the_manifest_and_all_current_heads_before_the_first_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let peer = Peer::new();
+    let ids = ["first".into(), "second".into()];
+    let req = transfer::Migration {
+        ids: &ids,
+        automatic: false,
+        from: "oldDevice",
+        to: "newDevice",
+        map: &json!({}),
+        dir: temp.path(),
+        export: None,
+    };
+    let plan = req.run(&peer, &hub(), None).await.unwrap();
+    let done = req.run(&peer, &hub(), plan["plan"].as_str()).await.unwrap();
+    let manifest = Path::new(done["batch"].as_str().unwrap());
+    let report = batch::inspect(&peer, &hub(), manifest).await.unwrap();
+    assert_eq!(report["canUndo"], true);
+    assert_eq!(report["items"][0]["state"], "verified");
+    let sample = manifest
+        .parent()
+        .unwrap()
+        .join(report["items"][0]["file"].as_str().unwrap());
+    assert_eq!(guard_graph(&sample).unwrap()["graph"]["id"], "first");
+    let preview = guard_preview(&peer, manifest).await.unwrap();
+    assert_eq!(preview["executed"], false);
+    assert_eq!(preview["canUndo"], true);
+    assert_eq!(preview["previews"].as_array().unwrap().len(), 2);
+    assert_eq!(peer.writes(), 2);
+    let migrated = peer.graphs.lock().unwrap()["first"].clone();
+    let mut changed = migrated.raw().clone();
+    changed["cfg"]["enable"] = json!(false);
+    peer.graphs
+        .lock()
+        .unwrap()
+        .insert("first".into(), Graph::try_from(changed).unwrap());
+    assert_eq!(
+        batch::inspect(&peer, &hub(), manifest).await.unwrap()["canUndo"],
+        false
+    );
+    assert!(
+        batch::undo(&peer, &hub(), manifest, preview["plan"].as_str())
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.writes(), 2);
+    peer.graphs.lock().unwrap().insert("first".into(), migrated);
+    assert!(
+        batch::undo(&peer, &hub(), manifest, Some(&"0".repeat(64)))
+            .await
+            .is_err()
+    );
+    assert!(
+        batch::inspect(&peer, &"b".repeat(64), manifest)
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.writes(), 2);
+    let result = batch::undo(&peer, &hub(), manifest, preview["plan"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(peer.writes(), 4);
+    let after = batch::inspect(&peer, &hub(), manifest).await.unwrap();
+    assert!(
+        after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["state"] == "atOriginal")
+    );
+    for id in &ids {
+        assert_eq!(
+            history::fetch(&peer, id, &hub()).await.unwrap()["hash"],
+            graph(id).revisions().unwrap().hash.as_str()
+        );
+    }
+    assert!(
+        batch::undo(&peer, &hub(), manifest, preview["plan"].as_str())
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.writes(), 4);
+    let raw = read(manifest).unwrap();
+    fs::write(manifest, format!("{raw} ")).unwrap();
+    assert!(batch::inspect(&peer, &hub(), manifest).await.is_err());
+}
+#[tokio::test]
+async fn partial_batch_never_replays_uncertain_or_unsent_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut peer = Peer::new();
+    peer.fail = Some("second");
+    let ids = ["first".into(), "second".into(), "third".into()];
+    let req = transfer::Migration {
+        ids: &ids,
+        automatic: false,
+        from: "oldDevice",
+        to: "newDevice",
+        map: &json!({}),
+        dir: temp.path(),
+        export: None,
+    };
+    let plan = req.run(&peer, &hub(), None).await.unwrap();
+    assert!(req.run(&peer, &hub(), plan["plan"].as_str()).await.is_err());
+    let manifest = fs::read_dir(temp.path().join(".mijia-history"))
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("batch-")
+                && p.extension().is_some_and(|s| s == "json")
+        })
+        .unwrap();
+    let status = batch::inspect(&peer, &hub(), &manifest).await.unwrap();
+    let states = status["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["state"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(states, ["verified", "inspect", "notSent"]);
+    assert_eq!(status["canUndo"], false);
+    assert!(batch::undo(&peer, &hub(), &manifest, None).await.is_err());
+    assert_eq!(peer.writes(), 2);
 }

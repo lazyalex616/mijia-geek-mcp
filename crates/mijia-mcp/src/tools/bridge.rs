@@ -167,14 +167,23 @@ impl Binding {
         Ok(if changed { "reset" } else { "unchanged" })
     }
     async fn sample(&self, session: &Connected, expected: u64) -> Result<Value> {
-        let value = scalar(self.kind, self.variable(session, "readVal").await?)?;
+        let mut value = scalar(self.kind, self.variable(session, "readVal").await?)?;
+        if !self.extra.is_empty() {
+            let mut values =
+                vec![json!({"kind":self.kind,"siid":self.siid,"piid":self.piid,"value":value})];
+            for (key, p) in contract::FIELDS.iter().zip(&self.extra) {
+                let sample = scalar(p.kind, self.variable(session, key).await?)?;
+                values.push(json!({"kind":p.kind,"siid":p.siid,"piid":p.piid,"value":sample}));
+            }
+            value = json!(values);
+        }
         if expected == 0 || self.settled(session, "read").await? != expected {
             return Err(PROTOCOL);
         }
         Ok(value)
     }
     fn summary(&self) -> Value {
-        json!({"name":self.name,"kind":self.kind,"levels":self.levels,"writable":self.writable,"transport":VIA,"localOnly":true})
+        json!({"name":self.name,"kind":self.kind,"levels":self.levels,"extra":self.extra,"writable":self.writable,"transport":VIA,"localOnly":true})
     }
     async fn inspect(&self, ops: &Operations, session: &Arc<Connected>) -> Result<Value> {
         ops.check_bridge_binding(session, self).await?;
@@ -334,19 +343,24 @@ impl Operations {
             Ok(p) => p.bindings.iter().any(|b| {
                 b.graph.scope().as_str() == scope && b.variables().any(|id| args["id"] == id)
             }),
-            Err(_) => matches!(
-                args["id"].as_str(),
-                Some(
-                    "readReq"
-                        | "onReq"
-                        | "offReq"
-                        | "readVal"
-                        | "readAck"
-                        | "onAck"
-                        | "offAck"
-                        | "eventAt"
-                )
-            ),
+            Err(_) => {
+                args["id"]
+                    .as_str()
+                    .is_some_and(|v| contract::FIELDS.contains(&v))
+                    || matches!(
+                        args["id"].as_str(),
+                        Some(
+                            "readReq"
+                                | "onReq"
+                                | "offReq"
+                                | "readVal"
+                                | "readAck"
+                                | "onAck"
+                                | "offAck"
+                                | "eventAt"
+                        )
+                    )
+            }
         }
     }
     pub(super) async fn bridge_status(&self, args: &Value) -> Result<Value> {
@@ -532,4 +546,47 @@ pub fn bridge_template(
         json!({"template":text,"binding":proposal,"execute":false,"localOnly":true,"variables":b.variables().map(|id|json!({"id":id,"scope":"$R","type":"number","initial":0})).collect::<Vec<_>>(),
         "next":"Review the dedicated graph. Pin its real ID and verified content hash in the private policy. Never retry a missing receipt."}),
     )
+}
+/// Collapse up to eight read ports of a single physical device into one
+/// acknowledgement chain. Write permissions are deliberately never merged.
+pub fn bridge_collection(device: &Value, templates: &[Value]) -> Result<Value> {
+    let did = device["did"].as_str().ok_or(BAD)?;
+    let mut ports = templates
+        .iter()
+        .map(|t| &t["binding"])
+        .filter(|b| b["piid"].is_number());
+    let mut b = ports.next().ok_or(BAD)?.clone();
+    let mut extra = vec![];
+    if b["did"] != did {
+        return Err(BAD);
+    }
+    for v in ports {
+        if v["did"] != did || extra.len() >= 7 {
+            return Err(BAD);
+        }
+        extra.push(json!({"kind":v["kind"],"siid":v["siid"],"piid":v["piid"]}));
+    }
+    if extra.is_empty() {
+        return Err(BAD);
+    }
+    b["writable"] = json!(false);
+    b["levels"] = Value::Null;
+    b["extra"] = json!(extra);
+    b["graph"] = json!("preview");
+    b["hash"] = json!("0000000000000000");
+    let policy = Policy::parse(
+        json!({"hub_did":"0","bindings":[b]}).to_string().as_bytes(),
+        "0",
+    )?;
+    let grant = &policy.bindings[0];
+    let mut ctx = mijia_rules::text::Context::empty(grant.graph.scope());
+    ctx.devices.insert(did.into(), device.clone());
+    let text = grant.draft(device, &ctx)?;
+    b["graph"] = Value::Null;
+    b["hash"] = Value::Null;
+    let variables = grant
+        .variables()
+        .map(|id| json!({"id":id,"type":"number","value":0}))
+        .collect::<Vec<_>>();
+    Ok(json!({"template":text,"variables":variables,"binding":b,"execute":false,"localOnly":true}))
 }

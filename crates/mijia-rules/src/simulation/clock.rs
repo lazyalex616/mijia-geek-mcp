@@ -22,7 +22,7 @@ fn parse_time(raw: &str) -> Option<u64> {
     hms(h, m, s)
 }
 
-fn instant(v: &Value) -> Option<u64> {
+pub(super) fn instant(v: &Value) -> Option<u64> {
     hms(
         unsigned(&v["hour"])?,
         unsigned(&v["minute"])?,
@@ -70,7 +70,7 @@ fn parse_date(text: &str) -> Option<i64> {
     )
 }
 
-fn ymd(mut day: i64) -> (i64, usize, i64) {
+pub(super) fn ymd(mut day: i64) -> (i64, usize, i64) {
     let mut year = 1970;
     while day >= months(year).iter().sum::<i64>() {
         day -= months(year).iter().sum::<i64>();
@@ -130,7 +130,12 @@ impl<'a> Clock<'a> {
             return Err("expected a calendar keyed by date".into());
         }
         Ok(Self {
-            start: day as u64 * DAY + start,
+            start: day as u64 * DAY
+                + start
+                + s.get("startMs")
+                    .map_or(Some(0), unsigned)
+                    .filter(|n| *n < 1000)
+                    .ok_or("invalid millisecond offset")?,
             until,
             calendar,
         })

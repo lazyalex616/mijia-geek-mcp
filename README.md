@@ -53,6 +53,15 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
 
+## 1.0.0 让改动先在家里的历史记录上跑一遍
+
+比如说「把走廊无人关灯从两分钟改成五分钟，中间有人回来就重新计时」。Agent 可以拉取原规则，导出改后的卡片，模拟第三分钟有人回来的情况，用近期的本地记录对比前后结果。缺失的输入和未结束的定时器会单独列出。你确认后才提交，逐条回读，保留成组撤销所需的记录。
+
+- [本地操作指南](docs/operations-10.md) 包含 0.9.x 后续功能、14 个模板、设备能力卡、外部场景检查、活动记录、用电统计和备用通道。用 `mijia recipes list`、`mijia commission` 开始。
+- [编辑与恢复](docs/rule-workflow.md) 和 [模拟与回放](docs/simulation.md) 说明怎么核对实际改动和历史输入。精简 MCP 仍为 8 个只读入口。
+- [按客户端授权](docs/access.md)、[蓝牙采集](deploy/ble/README.md) 和 [Apple 家庭桥](deploy/apple/README.md) 按需启用。常用读写优先走中枢或本地网关。中枢证书签发仍需有效授权。
+- [下载 1.0.0](https://github.com/lazyalex616/mijia-geek-mcp/releases/tag/v1.0.0) 提供五个平台的原生程序、Skill 和 Linux amd64、arm64 离线容器包。按 [安装说明](docs/setup.md) 核对校验值，已有部署先升级服务端。
+
 ## 0.9.0 先模拟，再把改动交给中枢
 
 让 Agent 把“走廊无人关灯从五分钟改成两分钟”变成一次可复核的修改。先用同一段传感器记录比较两个版本。如果你离开三分钟又折返，新版会在第二分钟关灯，旧版可能还在等。再决定用哪个版本。模拟命令不会控制设备。

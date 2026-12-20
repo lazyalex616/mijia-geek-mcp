@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import hashlib
 import logging
 import math
 import os
@@ -64,7 +65,7 @@ def private_windows(file):
             raise ValueError()
 
 
-def private(path):
+def private(path, expected_sha256=None):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError()
     for ancestor in (path, *path.parents):
@@ -82,7 +83,10 @@ def private(path):
             private_windows(file)
         elif opened.st_uid != os.geteuid() or opened.st_mode & 0o077:
             raise ValueError()
-        return parse(file.read(LIMIT + 1))
+        contents = file.read(LIMIT + 1)
+        if expected_sha256 is not None and hashlib.sha256(contents).hexdigest() != expected_sha256:
+            raise ValueError()
+        return parse(contents)
 
 
 def inventory(config):

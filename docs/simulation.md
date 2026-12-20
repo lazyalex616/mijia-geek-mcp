@@ -111,7 +111,7 @@ For several rules use `mijia rules rehearse motion.json entry.json light.json --
 
 `complete: false` means at least one card or input could not be evaluated reliably. Check the node IDs and codes in `warnings`. Missing state does not choose the `unmet` branch. Supply a missing property, variable, calendar entry or event argument and run again. Unsupported card variants and random functions remain indeterminate.
 
-A comparison contains both runs in `before` and `after`. `changed` compares the observed intents, including order, time, multiplicity and action arguments, ignoring card ID changes. `added` and `removed` preserve duplicates. `orderOnly` marks a pure ordering difference. `equivalent` is null for an incomplete run. A true result describes the supplied scenario and device intents only. Check the timeline separately for internal state changes, and try scenarios that exercise other branches.
+A comparison contains both runs in `before` and `after`. `intentsChanged` compares the observed intents, including order, time, multiplicity and action arguments, ignoring card ID changes. `added` and `removed` preserve duplicates. `orderOnly` marks a pure ordering difference. `variableChanges` compares the final scoped variables. `changed` includes these differences and the enabled state. `equivalent` is null if either run is incomplete or an active timer extends beyond the window. Inspect `timers` for due times. A true result describes only the supplied scenario. It cannot establish that untested branches, schedules or assignments are equivalent.
 
 ## Model and limits
 
@@ -137,3 +137,119 @@ The check traces trigger paths across variable and device writes. A sampled prop
 `mijia automation conflicts --evidence` also requests the last hour of local traces for up to 16 related rules, up to 200 events per rule. Only success receipts tied to the candidate writer IDs affect the ranking. A receipt adds 3 points, or 20 points total when different rules have receipts within 30 seconds. The result lists missing or incomplete logs. Timing alone cannot prove causality, past graph revisions or the final device state. The default check does not fetch these traces.
 
 For executable examples see [the simulator integration tests](../crates/mijia-rules/tests/simulation.rs).
+
+## 1.0 regression checks and historical playback
+
+Start with the two light graphs above.
+
+```sh
+mijia rules cases after.json --seed motion.json > trials.json
+mijia rules test after.json --cases trials.json --before before.json
+mijia rules compare before.json after.json motion.json
+```
+
+Use a shell that writes UTF-8. Generated cases include a baseline, morning and
+overnight probes, repeated and simultaneous sources, connectivity loss and
+recovery, selected manual overrides, input thresholds, re-entry around timers
+and time boundaries when present. Only the baseline keeps seed assertions.
+The case budget is 64 cases and 4 MiB. Poorly specified inputs stay unknown.
+`coverage.covered` counts emitted signal ports and explicit decision outputs
+across the suite. State-only links are tracked as card visits.
+
+Generated probes are exploratory. A successful check requires explicit
+expectations for every case and no unresolved inputs or pending timers.
+Supply a suite manually or edit the generated JSON. Example for the five-minute
+version with exactly one off command and no early shutoff:
+
+```json
+{
+  "cases": [{
+    "case": "re-entry after three minutes",
+    "scenario": {
+      "untilMs": 600000,
+      "events": [
+        {"at":0,"did":"motion","siid":2,"eiid":1},
+        {"at":180000,"did":"motion","siid":2,"eiid":1}
+      ],
+      "expect": [
+        {"action":{"did":"lamp","value":false},"count":0,"toMs":479999},
+        {"action":{"did":"lamp","value":false,"at":480000},"count":1},
+        {"branch":["wait","output"]}
+      ]
+    }
+  }]
+}
+```
+
+`expect` supports partial action matching with an exact count and optional
+inclusive `fromMs` and `toMs`, exact final values such as
+`{"variable":"global/night","value":1}`, and signal branches such as
+`{"branch":["gate","met"]}`. Check the JSON `passed` value, not only process
+exit status. Disabled rules are skipped. For a disabled candidate use
+`--assume-enabled` on test, replay or shadow. That override changes only the
+candidate in memory.
+
+### Replaying and observing
+
+```sh
+mijia journal export --days 7 --out week.json
+mijia rules replay after.json week.json --before before.json
+mijia rules shadow before.json after.json --minutes 30 --samples 6 --interval 60
+```
+
+A recording has `from` and `to` in Unix milliseconds. `readings` contain did,
+siid, piid, value and observedAt or readAt. `events` can contain did, siid,
+eiid and at. Only measurements relevant to the compared graphs participate.
+The clock uses UTC+08, preserving millisecond offsets. Text and external cache
+values are excluded. A first unseeded measurement establishes a baseline.
+A second changed report can trigger an edge. Replays suppress startup and
+preload pulses unless `onLoad` is explicitly enabled in the optional
+`--seed` file. The seed can supply `initial`, `calendar`, `onLoad` and `expect`.
+Private logs may lack event parameters and historical variable values. Supply
+only known inputs. Additional gaps, empty data, retention limits and truncation
+prevent a conclusive comparison. Input is limited to 31 days, 4096 events and
+a 32 MiB file. Narrow the export for busy periods.
+
+Shadow runs freeze both graphs and compare rolling windows using the existing
+verified hub's history and native event feed. Defaults are one 60-minute window,
+a 60-second interval and one sample. Set `--samples` up to 1440, `--interval`
+between 10 and 3600 seconds and `--minutes` up to 10080. Windows may overlap.
+The observer reads at most 32 distinct properties and 128 event bindings.
+It does not send a device command. A signal ring cannot guarantee complete
+coverage. Review the final comparison and the per-window counts at exit.
+
+### Guarding a private batch
+
+`mijia rules guard BATCH.json SUITE.json` verifies the private undo plan and
+hub, compares archived original rules with read-back revisions and repeats
+the preview before recommending a recovery. Supply a JSON object containing
+`rules` keyed by each verified rule ID. Each value is a suite with its own
+`cases` array. At most 64 rules and 128 cases are accepted. Only a confirmed
+regression with passing baselines for every included rule can produce a
+recovery plan. Unknown results, disabled or unverified members, manual edits
+and partial batches block the recommendation. Guard does not accept
+`--execute`. Review the returned argument array before any separate undo.
+Undo does not reverse device actions, restore variable values or replay writes.
+
+### Investigation and reviewed findings
+
+- `rules investigate ID --minutes 60 --limit 16 --offset 0 --hops 4` prioritizes
+  the selected rules then their neighbors. Use nextOffset to page through
+  additional related rules. Up to 64 rules and 16 hops are supported. Each
+  rule contributes up to 100 log events per query. Timing does not prove cause.
+- `rules map home.svg --room Bedroom --hops 1` matches the current room roster.
+  Use `--focus RULE_OR_DID` for a rule, device ID or global variable. Room
+  filtering needs the current service. Focus also works on a local backup.
+  Add `--nas` to an online map to draw known graph-to-policy, preset and
+  VRF unit associations. They show configured links, without live commands
+  or parameter values. When filtered, only policies linked to those graphs
+  are shown.
+- `rules render GRAPH FILE --trace TRACE` requires matching rule IDs and
+  logic revisions for highlights. `unmatchedTraceRows` counts discarded rows.
+  The revision of a recorded trace is the graph at query time. Historical
+  logs alone cannot prove which graph was installed when an event occurred.
+- `rules audit [--backup home.json] [--ignore FILE] [--evidence]` preserves
+  reviewed findings under `ignored`. The file format is
+  `{"ignore":[{"reviewId":"<full reviewId>","reason":"intentional override"}]}`.
+  Changes to the enabled graph set invalidate earlier reviews. A backup
+  audit never fetches live evidence. No ignore file affects the gateway.

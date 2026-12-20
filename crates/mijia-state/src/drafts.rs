@@ -107,6 +107,14 @@ fn blocking<T: Send + 'static>(
 }
 
 impl FileState {
+    pub fn with_retention(root: PathBuf, (days, rows): (u32, u32)) -> Self {
+        Self {
+            archive: crate::archive::scoped(root.clone(), days, rows),
+            root,
+            cleanup: Arc::default(),
+        }
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             archive: crate::archive::configured(root.clone()),

@@ -21,7 +21,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const IO: &str = "Cannot access a local file. Check paths, ownership and permissions.";
 const BAD: &str = "Invalid setup arguments. See mijia setup --help.";
 const HELP: &str = "\
-mijia setup [--agent NAME] [--gateway PRIVATE_IP | --endpoint URL] [--config FILE] [--execute]
+mijia setup [--bundle [--dir DIR] [--archive FILE] [--interface IP] [--verify-existing]] [--agent NAME] [--gateway PRIVATE_IP | --endpoint URL] [--config FILE] [--execute]
 mijia discover --interface LOCAL_PRIVATE_IPV4
 mijia login [--prompt]
 mijia doctor --local
@@ -59,9 +59,8 @@ impl Args {
                     .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
                     .ok_or(BAD)?
                     .clone(),
-                "--execute" | "--json" | "--bind" | "--prompt" | "--local" | "--dry-run" => {
-                    String::new()
-                }
+                "--execute" | "--json" | "--bind" | "--prompt" | "--local" | "--dry-run"
+                | "--bundle" | "--verify-existing" => String::new(),
                 _ => return Err(BAD.into()),
             };
             if parsed.options.insert(arg.clone(), value).is_some() {
@@ -295,6 +294,7 @@ async fn check_login(client: &mijia_mcp::client::Client, prompt: bool) -> Result
 fn dispatch(a: Args) -> Result<Value> {
     let w: Vec<_> = a.words.iter().map(String::as_str).collect();
     match w.as_slice() {
+        ["setup"] if a.has("--bundle") => bundle(a),
         ["setup"] => agents::wizard(a),
         ["agent", "list"] => {
             a.allow(&[])?;
@@ -376,4 +376,96 @@ fn demo() -> Result<Value> {
         "before":comparison["before"]["actions"],"after":comparison["after"]["actions"],
         "complete":comparison["complete"],"execute":false,"scenario":scenario}),
     )
+}
+/// Coordinate an existing installation without replacing an unrelated profile.
+/// Verify the explicitly selected CLI connection separately from a new client.
+fn bundle(mut a: Args) -> Result<Value> {
+    a.allow(&[
+        "--agent",
+        "--config",
+        "--gateway",
+        "--endpoint",
+        "--bind",
+        "--bundle",
+        "--execute",
+        "--dir",
+        "--from",
+        "--archive",
+        "--interface",
+        "--verify-existing",
+    ])?;
+    let name = a
+        .options
+        .remove("--agent")
+        .ok_or("setup --bundle requires --agent NAME")?;
+    let apply = a.options.remove("--execute").is_some();
+    a.options.remove("--bundle");
+    let network = a
+        .options
+        .remove("--interface")
+        .map(|ip| discovery::discover(&ip))
+        .transpose()?;
+    let check = if a.options.remove("--verify-existing").is_some() {
+        let runtime = packages::runtime()?;
+        Some(runtime.block_on(async {
+            let c = crate::profile::connect()
+                .await
+                .map_err(|_| "Check the existing CLI profile before setup")?;
+            let out = crate::cli::studio::plans::commission(&c).await;
+            c.close().await;
+            out.map_err(|_| "Existing service not ready. Use mijia status and mijia login first.")
+        })?)
+    } else {
+        None
+    };
+    let mut skill = Args::default();
+    for k in ["--dir", "--from", "--archive"] {
+        if let Some(v) = a.options.remove(k) {
+            skill.options.insert(k.into(), v);
+        }
+    }
+    if !skill.has("--dir") && name == "codex" {
+        let p = home()?.join(".codex/skills");
+        skill
+            .options
+            .insert("--dir".into(), p.to_str().ok_or(IO)?.into());
+    }
+    let preview = skills::manage(&skill, "install")?;
+    let auto = matches!(name.as_str(), "codex" | "opencode")
+        || (a.has("--config") && !a.has("--endpoint") && name != "doubao");
+    let client = if auto {
+        agents::manage(&a, "install", &name)?
+    } else {
+        a.options.remove("--config");
+        agents::manage(&a, "template", &name)?
+    };
+    let mut result = json!({"agent":client,"skill":preview,"existingService":check,"discovery":network,
+        "offlineDemo":demo()?,"manualClient":!auto,"applied":false,"local":doctor()?});
+    if !apply {
+        return Ok(result);
+    }
+    if auto {
+        a.options.insert("--execute".into(), String::new());
+        result["agent"] = agents::manage(&a, "install", &name)?;
+    }
+    skill.options.insert("--execute".into(), String::new());
+    match skills::manage(&skill, "install") {
+        Ok(data) => {
+            result["skill"] = data;
+            result["applied"] = json!(true);
+        }
+        Err(e) => {
+            if auto {
+                let p = agents::output_path(&a, &name)?;
+                let mut rollback = Args::default();
+                rollback.options.insert("--execute".into(), String::new());
+                rollback
+                    .options
+                    .insert("--config".into(), p.to_str().ok_or(IO)?.into());
+                agents::manage(&rollback,"remove",&name).map_err(|_|"Skill failed and client config changed. Review its receipt before removal.")?;
+            }
+            return Err(e);
+        }
+    }
+    Ok(result)
 }

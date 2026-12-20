@@ -226,3 +226,55 @@ async fn protected_read_and_single_dispatch_with_separate_readback() {
         assert!(matches!(scenario(mode).await, Err(Error::NotSent(_))));
     }
 }
+
+#[tokio::test]
+async fn inspect_reads_optional_fields_but_never_enables_an_extra_write() {
+    assert!(parse(&["inspect".into(), "Desk".into(), "--execute".into()]).is_err());
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let ports = Ports {
+        udp: udp.local_addr().unwrap().port(),
+        tcp: tcp.local_addr().unwrap().port(),
+    };
+    let mut lamp = config(configuration().to_string().as_bytes())
+        .unwrap()
+        .lights
+        .remove(0);
+    lamp.host = Ipv4Addr::LOCALHOST;
+    let peer = tokio::spawn(async move {
+        let mut frame = [0; 512];
+        let (_, dst) = udp.recv_from(&mut frame).await.unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nLocation: yeelight://127.0.0.1:{}\r\nid: 0x000000000000abcd\r\nmodel: mono\r\nsupport: get_prop set_power set_bright set_ct_abx\r\n\r\n",
+            ports.tcp
+        );
+        udp.send_to(response.as_bytes(), dst).await.unwrap();
+        let mut sock = BufReader::new(tcp.accept().await.unwrap().0);
+        for step in 1..=2 {
+            let mut line = String::new();
+            sock.read_line(&mut line).await.unwrap();
+            let q: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(q["method"], "get_prop");
+            assert_eq!(q["id"], step);
+            let result = if step == 1 {
+                json!(["on", "", "mono"])
+            } else {
+                assert_eq!(q["params"], json!(["bright", "ct", "power", "id", "model"]));
+                json!(["37", "3500", "on", "", "mono"])
+            };
+            let msg = json!({"id":step,"result":result});
+            sock.get_mut()
+                .write_all(format!("{msg}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let view = wire::details(&lamp, ports).await.unwrap();
+    peer.await.unwrap();
+    assert_eq!(view["brightnessPercent"], 37);
+    assert_eq!(view["colorTemperatureK"], 3500);
+    assert_eq!(view["advertised"]["brightness"], true);
+    assert_eq!(view["authorized"]["brightness"], false);
+    assert_eq!(view["sent"], false);
+    assert!(!view.to_string().contains("127.0."));
+}

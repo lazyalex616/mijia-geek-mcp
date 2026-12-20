@@ -175,7 +175,10 @@ fn toml(config: &Value) -> Result<String> {
         }
     }
     let mut doc = toml_edit::DocumentMut::new();
-    doc["mcp_servers"][NAME] = toml_edit::Item::Table(table);
+    let mut servers = toml_edit::Table::new();
+    servers.set_implicit(true);
+    servers[NAME] = toml_edit::Item::Table(table);
+    doc["mcp_servers"] = toml_edit::Item::Table(servers);
     Ok(doc.to_string())
 }
 
@@ -272,16 +275,26 @@ fn add_json(original: &str, agent: &str, cfg: Value) -> Result<(usize, String)> 
     Err(CONFLICT.into())
 }
 
-fn append(original: &str, agent: &str, cfg: Value) -> Result<(usize, String)> {
+pub(super) fn append(original: &str, agent: &str, cfg: Value) -> Result<(usize, String)> {
     if agent == "codex" {
         let text = format!("\n{}", toml(&cfg)?);
         let merged = format!("{original}{text}");
-        original
+        let prior = original
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| CONFLICT)?;
-        merged
+        if prior.get("mcp_servers").and_then(|t| t.get(NAME)).is_some() {
+            return Err(CONFLICT.into());
+        }
+        let verified = merged
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| CONFLICT)?;
+        if !verified
+            .get("mcp_servers")
+            .and_then(|t| t.get(NAME))
+            .is_some_and(|t| t.is_table())
+        {
+            return Err(CONFLICT.into());
+        }
         return Ok((original.len(), text));
     }
     if original.trim().is_empty() {
@@ -293,7 +306,7 @@ fn append(original: &str, agent: &str, cfg: Value) -> Result<(usize, String)> {
     add_json(original, agent, cfg)
 }
 
-fn output_path(a: &Args, agent: &str) -> Result<PathBuf> {
+pub(super) fn output_path(a: &Args, agent: &str) -> Result<PathBuf> {
     if let Some(p) = a.get("--config") {
         let ext = Path::new(p).extension().and_then(|s| s.to_str());
         if (agent == "codex" && ext != Some("toml"))

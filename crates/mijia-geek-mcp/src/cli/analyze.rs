@@ -1,8 +1,10 @@
 //! Restore material stays on the invoking machine and never contains a gateway
 //! credential, the private policy, or a command to apply changes.
 mod evidence;
+mod review;
 use super::conflict::inspect;
 use super::{Error, Result, Tools, Value, home, json};
+pub(super) use review::reviewed;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -74,7 +76,7 @@ fn var_defs(input: &Value) -> Result<Value> {
 fn valid_hub(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
-async fn verified_hub(client: &dyn Tools) -> Result<String> {
+pub(super) async fn verified_hub(client: &dyn Tools) -> Result<String> {
     let status = client.call("mijia_status", json!({"verify":true})).await?;
     if status["responsive"] != true || status["connected"] != true {
         return Err(Error::Disconnected);
@@ -125,7 +127,7 @@ async fn definitions(client: &dyn Tools, rules: &Value) -> Result<Value> {
     }
     Ok(defs)
 }
-pub(super) async fn backup(client: &dyn Tools, path: &Path) -> Result<Value> {
+pub(crate) async fn backup(client: &dyn Tools, path: &Path) -> Result<Value> {
     if path.try_exists().map_err(|_| FILE)? {
         return Err(FILE);
     }
@@ -193,7 +195,7 @@ fn open(p: &Value) -> Result<Value> {
     }
     Ok(v)
 }
-pub(super) fn diff(w: &Value) -> Result<Value> {
+pub(crate) fn diff(w: &Value) -> Result<Value> {
     let left = open(&w[1])?;
     let right = open(&w[2])?;
     if left["hubKey"].is_string()
@@ -299,10 +301,15 @@ pub(super) fn diff(w: &Value) -> Result<Value> {
         json!({"changes":items,"variables":variables,"hubVerified":left["hubKey"].is_string()&&right["hubKey"]==left["hubKey"],"variablesChanged":left["variables"]!=right["variables"]}),
     )
 }
+pub(super) fn offline_audit(raw: &Value) -> Result<Value> {
+    let mut out = inspect(raw);
+    out["scanned"] = json!(raw.as_object().ok_or(BAD)?.len());
+    review::label(raw, &mut out)?;
+    Ok(out)
+}
 pub(super) async fn conflicts(client: &dyn Tools, evidence: bool) -> Result<Value> {
     let raw = graphs(client).await?;
-    let mut out = inspect(&raw);
-    out["scanned"] = json!(raw.as_object().ok_or(BAD)?.len());
+    let mut out = offline_audit(&raw)?;
     if evidence {
         evidence::annotate(client, &raw, &mut out).await?;
     }

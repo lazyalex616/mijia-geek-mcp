@@ -30,7 +30,12 @@ impl Ports {
         tcp: 55443,
     };
 }
-fn identify(lamp: &Light, port: u16, packet: &[u8]) -> Result<bool> {
+struct Capabilities {
+    power: bool,
+    brightness: bool,
+    temperature: bool,
+}
+fn identify(lamp: &Light, port: u16, packet: &[u8]) -> Result<Capabilities> {
     let mut lines = std::str::from_utf8(packet)
         .map_err(|_| MISMATCH)?
         .split("\r\n");
@@ -71,10 +76,14 @@ fn identify(lamp: &Light, port: u16, packet: &[u8]) -> Result<bool> {
     {
         return Err(MISMATCH);
     }
-    Ok(allows("set_power"))
+    Ok(Capabilities {
+        power: allows("set_power"),
+        brightness: allows("set_bright"),
+        temperature: allows("set_ct_abx"),
+    })
 }
 
-async fn discover(lamp: &Light, ports: Ports) -> Result<bool> {
+async fn discover(lamp: &Light, ports: Ports) -> Result<Capabilities> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .await
         .map_err(|_| FAILED)?;
@@ -106,6 +115,9 @@ async fn rpc(socket: &mut Socket, id: u32, setting: Option<bool>) -> Result<Vec<
             json!({"id":id,"method":"set_power","params":[if on{"on"}else{"off"},"sudden",30]})
         }
     };
+    exchange(socket, id, command).await
+}
+async fn exchange(socket: &mut Socket, id: u32, command: Value) -> Result<Vec<String>> {
     let mut bytes = serde_json::to_vec(&command).map_err(|_| INVALID)?;
     bytes.extend_from_slice(b"\r\n");
     socket
@@ -158,7 +170,7 @@ async fn power(socket: &mut Socket, lamp: &Light, id: u32) -> Result<bool> {
     }
 }
 
-async fn inspect(lamp: &Light, ports: Ports) -> Result<(Socket, bool, bool)> {
+async fn inspect(lamp: &Light, ports: Ports) -> Result<(Socket, bool, Capabilities)> {
     timeout(WAIT, async {
         let supported = discover(lamp, ports).await?;
         let mut socket = BufReader::new(
@@ -173,6 +185,49 @@ async fn inspect(lamp: &Light, ports: Ports) -> Result<(Socket, bool, bool)> {
     .map_err(|_| Error::Timeout("Yeelight peer check"))?
 }
 
+fn measured(s: &str, min: u32, max: u32) -> Result<Option<u32>> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<u32>()
+        .ok()
+        .filter(|x| (min..=max).contains(x))
+        .map(Some)
+        .ok_or(INVALID)
+}
+
+/// Read-only metadata inspection. A firmware claiming a setter does not extend the grant.
+pub(super) async fn details(lamp: &Light, ports: Ports) -> Result<Value> {
+    let (mut socket, before, cap) = inspect(lamp, ports).await?;
+    let cmd = json!({"id":2,"method":"get_prop","params":["bright","ct","power","id","model"]});
+    let readings = timeout(WAIT, exchange(&mut socket, 2, cmd))
+        .await
+        .map_err(|_| FAILED)??;
+    let [bright, ct, current, id, model] = readings.as_slice() else {
+        return Err(INVALID);
+    };
+    if (!id.is_empty() && !id.eq_ignore_ascii_case(&lamp.id))
+        || (!model.is_empty() && model != &lamp.model)
+    {
+        return Err(MISMATCH);
+    }
+    let on = match current.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return Err(INVALID),
+    };
+    let brightness = measured(bright, 1, 100)?;
+    let kelvin = measured(ct, 1000, 15000)?;
+    Ok(
+        json!({"name":lamp.name,"model":lamp.model,"power":on,"brightnessPercent":brightness,
+        "colorTemperatureK":kelvin,"stateChangedDuringRead":before!=on,
+        "advertised":{"power":cap.power,"brightness":cap.brightness,"colorTemperature":cap.temperature},
+        "authorized":{"power":lamp.control&&cap.power,"brightness":false,"colorTemperature":false},
+        "transport":"yeelight_lan","readOnly":true,"execute":false,"sent":false,"localOnly":true,
+        "complete":true,"optionalFieldsAvailable":brightness.is_some()&&kelvin.is_some()}),
+    )
+}
+
 pub(super) async fn run(
     lamp: &Light,
     desired: Option<bool>,
@@ -184,7 +239,7 @@ pub(super) async fn run(
         return Err(MISMATCH);
     }
     let (mut socket, before, support) = inspect(lamp, ports).await?;
-    let permitted = support && lamp.control;
+    let permitted = support.power && lamp.control;
     let mut report = json!({"name":lamp.name,"model":lamp.model,"localOnly":true,"transport":"yeelight_lan",
         "power":before,"writable":permitted,"execute":execute,"complete":true,"status":"read","sent":false});
     let Some(target) = desired else {
@@ -250,7 +305,7 @@ mod tests {
             control: true,
         };
         let packet = "HTTP/1.1 200 OK\r\nLOCATION: yeelight://127.0.0.1:55443\r\nid: 0x000000000012abcd\r\nmodel: mono\r\nsupport: get_prop set_power\r\n";
-        assert!(identify(&l, 55443, packet.as_bytes()).unwrap());
+        assert!(identify(&l, 55443, packet.as_bytes()).unwrap().power);
         for bad in [
             packet.replace("abcd", "abce"),
             packet.replace("mono", "color"),
@@ -261,6 +316,10 @@ mod tests {
         ] {
             assert!(identify(&l, 55443, bad.as_bytes()).is_err())
         }
-        assert!(!identify(&l, 55443, packet.replace("set_power", "other").as_bytes()).unwrap());
+        assert!(
+            !identify(&l, 55443, packet.replace("set_power", "other").as_bytes())
+                .unwrap()
+                .power
+        );
     }
 }

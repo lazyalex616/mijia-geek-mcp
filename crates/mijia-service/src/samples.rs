@@ -163,6 +163,12 @@ pub struct ArchivedHistory {
 
 /// Methods run in bounded blocking workers. Callers never choose the database path.
 pub trait Archive: Send + Sync {
+    fn record_events(&self, _hub: HubIdentity, _rows: Vec<Value>, _now: u64) -> Result<()> {
+        Err(Error::Unavailable("journal disabled"))
+    }
+    fn timeline(&self, _hub: HubIdentity, _args: &Value, _now: u64) -> Result<Value> {
+        Err(Error::Unavailable("journal disabled"))
+    }
     fn append(&self, hub: HubIdentity, rows: Vec<ArchivedPoint>, now: u64) -> Result<()>;
     fn load(&self, hub: HubIdentity, query: &HistoryQuery) -> Result<ArchivedHistory>;
 }
@@ -214,6 +220,9 @@ impl Port {
     }
 }
 
+pub fn private_label(name: &str) -> bool {
+    sensitive(name)
+}
 pub(crate) fn sensitive(name: &str) -> bool {
     let name = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
     matches!(name.as_str(), "pin" | "ssid" | "key" | "psk" | "auth")

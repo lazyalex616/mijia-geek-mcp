@@ -103,7 +103,7 @@ impl Runtime {
     }
     fn snapshot(&self, policy: &Policy, now: u64) -> Value {
         let rules=policy.rules.iter().zip(&self.rules).map(|(r,state)|
-            json!({"id":r.id,"preset":r.preset,"graphTrigger":r.trigger.is_some(),"eventTrigger":r.signal.is_some(),
+            json!({"id":r.id,"preset":r.preset,"graphTrigger":r.trigger.is_some(),"graph":r.trigger.as_ref().map(|t|t.graph.as_str()),"eventTrigger":r.signal.is_some(),
               "parameterized":r.trigger.as_ref().is_some_and(|t|t.parameters.is_some()),"conditions":r.conditions.len(),
               "status":state.status,"manualUntil":state.hold_until})
         ).collect::<Vec<_>>();
@@ -112,7 +112,8 @@ impl Runtime {
             .iter()
             .map(|p| {
                 json!({
-                    "id":p.id,"steps":p.steps.len(),"ready":prepared(p,&self.previous).is_some()
+                    "id":p.id,"steps":p.steps.len(),"ready":prepared(p,&self.previous).is_some(),
+                    "units":p.steps.iter().map(|s|s.device.as_str()).filter(|d|!d.starts_with("proxy.")&&!d.contains("://")).collect::<std::collections::BTreeSet<_>>()
                 })
             })
             .collect::<Vec<_>>();

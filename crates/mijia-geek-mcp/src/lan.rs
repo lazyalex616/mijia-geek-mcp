@@ -18,7 +18,7 @@ use std::{
 
 const CONFIG: Error = Error::Invalid("private MIJIA_LAN_FILE");
 const ARGS: Error = Error::Invalid("see mijia lan --help");
-const HELP: &str = "mijia lan list [--json]\nmijia lan check NAME [--json]\nmijia lan set NAME on|off [--dry-run|--execute] [--json]\nA private MIJIA_LAN_FILE is required. Only the selected device is contacted. LAN power control previews by default. Never replay an uncertain command.";
+const HELP: &str = "mijia lan list [--json]\nmijia lan check NAME [--json]\nmijia lan inspect NAME [--json]\nmijia lan set NAME on|off [--dry-run|--execute] [--json]\nA private MIJIA_LAN_FILE is required. Only the selected device is contacted. LAN power control previews by default. Never replay an uncertain command.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +78,7 @@ fn config(raw: &[u8]) -> Result<Config> {
 enum Request<'a> {
     List,
     Check(&'a str),
+    Inspect(&'a str),
     Set {
         target: &'a str,
         on: bool,
@@ -98,6 +99,9 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
     }
     match words.as_slice() {
         ["list"] if execute.is_none() => Ok(Request::List),
+        ["inspect", target] if valid_name(target) && execute.is_none() => {
+            Ok(Request::Inspect(target))
+        }
         ["check", target] if valid_name(target) && execute.is_none() => Ok(Request::Check(target)),
         ["set", target, v @ ("on" | "off")] if valid_name(target) => Ok(Request::Set {
             target,
@@ -162,6 +166,7 @@ fn handle(req: Request<'_>, file: &Path) -> Result<Value> {
     }
     let raw = read_private(file)?;
     let cfg = config(&raw)?;
+    let details = matches!(&req, Request::Inspect(_));
     let (name, desired, execute) = match req {
         Request::List => {
             let rows: Vec<_> = cfg
@@ -171,7 +176,7 @@ fn handle(req: Request<'_>, file: &Path) -> Result<Value> {
                 .collect();
             return Ok(json!({"lights":rows,"count":rows.len(),"inspected":false,"complete":true}));
         }
-        Request::Check(name) => (name, None, false),
+        Request::Check(name) | Request::Inspect(name) => (name, None, false),
         Request::Set {
             target,
             on,
@@ -193,13 +198,15 @@ fn handle(req: Request<'_>, file: &Path) -> Result<Value> {
         .enable_all()
         .build()
         .map_err(|_| Error::Unavailable("LAN runtime"))?
-        .block_on(wire::run(
-            lamp,
-            desired,
-            execute,
-            wire::Ports::STANDARD,
-            || still_granted(owner.as_ref(), file, &raw),
-        ))
+        .block_on(async {
+            if details {
+                return wire::details(lamp, wire::Ports::STANDARD).await;
+            }
+            wire::run(lamp, desired, execute, wire::Ports::STANDARD, || {
+                still_granted(owner.as_ref(), file, &raw)
+            })
+            .await
+        })
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {

@@ -34,8 +34,296 @@ const fn entry(
 
 const ENTRIES: &[Entry] = &[
     entry(
+        "rules guard",
+        "BATCH SUITE",
+        &["BATCH", "SUITE"],
+        "read",
+        "Compare a verified batch with a regression suite and plan recovery",
+        "rules guard batch.json suite.json",
+        None,
+    ),
+    entry(
+        "access list",
+        "",
+        &[],
+        "read",
+        "List local grants without credentials",
+        "access list",
+        None,
+    ),
+    entry(
+        "access homes",
+        "",
+        &[],
+        "read",
+        "Inspect managed home names",
+        "access homes",
+        None,
+    ),
+    entry(
+        "access audit",
+        "[--limit N]",
+        &[],
+        "read",
+        "Show recent redacted client operations",
+        "access audit --limit 20",
+        None,
+    ),
+    entry(
+        "access issue",
+        "NAME POLICY --out FILE [--execute]",
+        &["NAME", "POLICY", "FILE"],
+        "admin",
+        "Preview a scoped private grant",
+        "access issue helper policy.json --out /private/token",
+        None,
+    ),
+    entry(
+        "access rotate",
+        "NAME --out FILE [--if-expiring DAYS] [--execute]",
+        &["NAME", "FILE"],
+        "admin",
+        "Rotate a scoped credential",
+        "access rotate helper --out /private/token",
+        None,
+    ),
+    entry(
+        "access revoke",
+        "NAME [--execute]",
+        &["NAME"],
+        "admin",
+        "Revoke a client grant",
+        "access revoke helper",
+        None,
+    ),
+    entry(
+        "journal export",
+        "[--days 1..90] [--did DID] [--out FILE]",
+        &[],
+        "read",
+        "Export a bounded private local timeline",
+        "journal export --days 7 --out week.json",
+        None,
+    ),
+    entry(
+        "journal report",
+        "[--days 1..90] [--did DID] [--out FILE]",
+        &[],
+        "read",
+        "Find repeat receipts and rapid switches",
+        "journal report --days 1",
+        None,
+    ),
+    entry(
+        "energy",
+        "[--days 1..90] [--hourly] [--tariff FILE]",
+        &[],
+        "read",
+        "Aggregate measured watt or energy channels",
+        "energy --days 7",
+        None,
+    ),
+    entry(
+        "energy analyze",
+        "FILE [--hourly] [--tariff FILE]",
+        &["FILE"],
+        "offline",
+        "Check exported energy readings",
+        "energy analyze samples.json",
+        None,
+    ),
+    entry(
+        "commission",
+        "",
+        &[],
+        "read",
+        "Verify the existing hub, inventory, rules and local routes",
+        "commission",
+        None,
+    ),
+    entry(
+        "card",
+        "DEVICE",
+        &["DEVICE"],
+        "read",
+        "Explain available ports and permissions",
+        "card Lamp",
+        None,
+    ),
+    entry(
+        "bridge plan",
+        "DEVICE",
+        &["DEVICE"],
+        "read",
+        "Generate separate local fallback plans for supported ports",
+        "bridge plan Lamp",
+        None,
+    ),
+    entry(
+        "bridge doctor",
+        "",
+        &[],
+        "read",
+        "Check bindings and freshness without triggering a graph",
+        "bridge doctor",
+        None,
+    ),
+    entry(
+        "group plan",
+        "GROUP SERVICE/PROPERTY SCALAR FILE",
+        &["GROUP", "SERVICE/PROPERTY", "SCALAR", "FILE"],
+        "read",
+        "Preview an explicitly selected group and save a pinned local scene",
+        "group plan Bedroom light/on true bedroom.json",
+        None,
+    ),
+    entry(
+        "scene inspect",
+        "FILE",
+        &["FILE"],
+        "offline",
+        "Check exported Xiaomi scenes without contacting a service",
+        "scene inspect exported.json",
+        None,
+    ),
+    entry(
+        "scene convert",
+        "FILE OUTPUT",
+        &["FILE", "OUTPUT"],
+        "read",
+        "Validate and convert a complete action list to a local plan",
+        "scene convert source.json plan.json",
+        None,
+    ),
+    entry(
+        "recipes list",
+        "",
+        &[],
+        "offline",
+        "List appliance automation examples",
+        "recipes list",
+        None,
+    ),
+    entry(
+        "recipes show",
+        "NAME",
+        &["NAME"],
+        "offline",
+        "List the native card text and required bindings",
+        "recipes show night",
+        None,
+    ),
+    entry(
+        "recipes preview",
+        "NAME BINDINGS",
+        &["NAME", "BINDINGS"],
+        "read",
+        "Validate a disabled recipe against the connected service",
+        "recipes preview night lamps.json",
+        None,
+    ),
+    entry(
+        "rules cases",
+        "GRAPH [--seed SCENARIO]",
+        &["GRAPH"],
+        "read",
+        "Generate bounded scenarios from native sources",
+        "rules cases morning",
+        None,
+    ),
+    entry(
+        "rules test",
+        "GRAPH [--cases SUITE] [--before GRAPH] [--assume-enabled]",
+        &["GRAPH"],
+        "read",
+        "Check rules against multiple scenarios",
+        "rules test after.json --before before.json",
+        None,
+    ),
+    entry(
+        "rules replay",
+        "GRAPH HISTORY.json [--before GRAPH] [--seed SCENARIO] [--assume-enabled]",
+        &["GRAPH", "HISTORY.json"],
+        "read",
+        "Replay retained evidence against a rule",
+        "rules replay morning week.json",
+        None,
+    ),
+    entry(
+        "rules shadow",
+        "BEFORE AFTER [--minutes N] [--interval SEC] [--samples N] [--seed SCENARIO] [--assume-enabled]",
+        &["BEFORE", "AFTER"],
+        "read",
+        "Observe old and proposed behavior without sending commands",
+        "rules shadow morning after.json --samples 2",
+        None,
+    ),
+    entry(
+        "rules audit",
+        "[--backup FILE] [--ignore FILE] [--evidence]",
+        &[],
+        "read",
+        "Review conflict candidates with version-bound exclusions",
+        "rules audit --evidence",
+        None,
+    ),
+    entry(
+        "rules batch",
+        "FILE",
+        &["FILE"],
+        "read",
+        "Reconcile a saved batch receipt with the current hub",
+        "rules batch batch.json",
+        None,
+    ),
+    entry(
+        "rules undo",
+        "BATCH",
+        &["BATCH"],
+        "rule-plan",
+        "Preview reverting the verified edits from a batch",
+        "rules undo batch.json",
+        None,
+    ),
+    entry(
+        "rules drift",
+        "BACKUP.json",
+        &["BACKUP.json"],
+        "read",
+        "Compare a baseline and the current hub",
+        "rules drift home.json",
+        None,
+    ),
+    entry(
+        "rules prune",
+        "DIR --keep-days N [--max-mib N]",
+        &["DIR", "N"],
+        "rule-plan",
+        "Review eligible old daily archives",
+        "rules prune private --keep-days 90",
+        None,
+    ),
+    entry(
+        "camera streams",
+        "[ALIAS]",
+        &[],
+        "read",
+        "Check a preconfigured local stream without disclosing its URL",
+        "camera streams",
+        None,
+    ),
+    entry(
+        "lan inspect",
+        "NAME",
+        &["NAME"],
+        "read",
+        "Read brightness and temperature on one bound Yeelight",
+        "lan inspect Desk",
+        None,
+    ),
+    entry(
         "setup",
-        "[--agent NAME] [--gateway IP | --endpoint URL] [--config FILE] [--execute]",
+        "[--bundle [--dir DIR] [--archive FILE] [--interface IP] [--verify-existing]] [--agent NAME] [--gateway IP | --endpoint URL] [--config FILE] [--execute]",
         &[],
         "local-change",
         "Preview or apply agent setup",
@@ -296,7 +584,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "rules investigate",
-        "DEVICE_OR_RULE [--minutes N]",
+        "DEVICE_OR_RULE [--minutes N] [--limit N] [--offset N] [--hops N]",
         &["DEVICE_OR_RULE"],
         "read",
         "Trace possible connections between rule logs",
@@ -305,7 +593,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "rules map",
-        "FILE [--backup FILE]",
+        "FILE [--backup FILE] [--focus RULE_OR_DEVICE | --room ROOM] [--hops N] [--nas]",
         &["FILE"],
         "read",
         "Map home rules, devices and shared variables",
@@ -836,7 +1124,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "rules push",
-        "FILE... [--dry-run]",
+        "FILE... [--dry-run [--export DIR] | --plan DIGEST]",
         &["files"],
         "rule-write",
         "Write rules unless --dry-run is present",
@@ -914,9 +1202,24 @@ impl Entry {
                         | "login"
                         | "demo"
                         | "skill"
+                        | "access"
+                        | "journal"
+                        | "card"
+                        | "commission"
+                        | "energy"
+                        | "recipes"
+                        | "group"
+                        | "camera"
+                        | "lan"
                 )
-            ) && self.name != "bridge template"
-            {
+            ) && !matches!(
+                self.name,
+                "bridge template"
+                    | "bridge doctor"
+                    | "bridge plan"
+                    | "scene inspect"
+                    | "scene convert"
+            ) {
                 line.push_str(" [--verbose]");
             }
         }
@@ -1001,7 +1304,10 @@ fn listing(args: &[&str]) -> Parsed<Value> {
 fn detail(words: &[&str]) -> Parsed<Value> {
     match words {
         [] => return Ok(page(ENTRIES, 0, ENTRIES.len())),
-        [root @ ("rules" | "agent" | "skill")] => {
+        [
+            root @ ("rules" | "agent" | "skill" | "access" | "recipes" | "journal" | "camera"
+            | "group"),
+        ] => {
             let prefix = format!("{root} ");
             return Ok(json!({"name":root,"commands":ENTRIES.iter()
             .filter(|e| e.name.starts_with(&prefix)).map(Entry::summary).collect::<Vec<_>>()}));

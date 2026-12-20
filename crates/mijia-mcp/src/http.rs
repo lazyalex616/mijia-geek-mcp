@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::Handler;
+pub mod access;
+mod readonly;
 
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 pub type Transport = StreamableHttpService<Handler, LocalSessionManager>;
@@ -62,6 +64,8 @@ pub struct Options {
     hosts: Vec<String>,
     idle: Duration,
     digest: Option<Zeroizing<[u8; 32]>>,
+    access: Option<Arc<std::path::PathBuf>>,
+    local_api: bool,
 }
 
 fn normalized_host(value: &str) -> Option<String> {
@@ -178,7 +182,26 @@ impl Options {
                 hosts.push(entry);
             }
         }
+        let access = env("MIJIA_ACCESS_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .map(Arc::new);
+        if access
+            .as_ref()
+            .is_some_and(|p| digest.is_none() || !access::private(p, true))
+        {
+            return Err(
+                "MIJIA_ACCESS_DIR requires a bearer and an existing private absolute directory",
+            );
+        }
+        let local_api = match env("MIJIA_LOCAL_API").as_deref() {
+            Some("1") if digest.is_some() => true,
+            Some("0" | "") | None => false,
+            _ => return Err("MIJIA_LOCAL_API requires 0 or 1 and authentication"),
+        };
         Ok(Self {
+            access,
+            local_api,
             traffic: None,
             relay: None,
             wifi: None,
@@ -238,6 +261,7 @@ impl Options {
 }
 
 struct Shared {
+    grants: access::Leases,
     transports: std::collections::HashMap<&'static str, Transport>,
     options: Options,
     handler: Handler,
@@ -279,7 +303,17 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
     if !shared.options.allowed(req.headers()) {
         return rpc_error(StatusCode::FORBIDDEN, -32000, "Host 不在允许列表中");
     }
-    if !shared.options.authorized(req.headers()) {
+    let owner = shared.options.authorized(req.headers());
+    let agent = if !owner {
+        shared
+            .options
+            .access
+            .as_ref()
+            .and_then(|d| access::Principal::authenticate(d, req.headers()))
+    } else {
+        None
+    };
+    if !owner && agent.is_none() {
         let mut response = rpc_error(StatusCode::UNAUTHORIZED, -32001, "未授权");
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -294,7 +328,8 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
             .insert(header::ALLOW, HeaderValue::from_static("POST, GET, DELETE"));
         return response;
     }
-    let (parts, mut body) = req.into_parts();
+    let (mut parts, mut body) = req.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
     if parts.method == Method::POST {
         if parts
             .headers
@@ -343,7 +378,17 @@ async fn dispatch(State(shared): State<Arc<Shared>>, req: Request) -> Response {
     let Some(transport) = shared.transports.get(parts.uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    transport
+    let bound;
+    let target = if let Some(agent) = agent {
+        let Some(t) = shared.grants.service(agent, &shared, parts.uri.path()) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        bound = t;
+        &*bound
+    } else {
+        transport
+    };
+    target
         .handle(Request::from_parts(parts, body))
         .await
         .map(Body::new)
@@ -393,7 +438,8 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
     Json(json!({"ok":true,"connected":shared.handler.connected()}))
 }
 
-pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Router {
+pub fn router(mut handler: Handler, options: Options, stop: CancellationToken) -> Router {
+    handler.principal = options.access.as_ref().map(access::Principal::owner);
     let transport = |h| make_transport(h, options.hosts.clone(), options.idle, stop.clone());
     let mut transports = std::collections::HashMap::from([("/mcp", transport(handler.clone()))]);
     let mut routes = Router::new()
@@ -418,7 +464,13 @@ pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Ro
         transports.insert(path, transport(handler.scoped(profile)));
         routes = routes.route(path, any(dispatch));
     }
+    if options.local_api {
+        for route in ["/api/v1/status", "/api/v1/devices", "/api/v1/events"] {
+            routes = routes.route(route, get(readonly::get_api));
+        }
+    }
     routes.with_state(Arc::new(Shared {
+        grants: access::Leases::default(),
         transports,
         options,
         handler,

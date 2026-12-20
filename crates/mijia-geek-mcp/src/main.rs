@@ -1,3 +1,4 @@
+mod access;
 mod account;
 mod bootstrap;
 mod camera;
@@ -7,6 +8,7 @@ mod enroll;
 mod files;
 mod lan;
 mod local_check;
+mod peripheral;
 mod prewarm;
 mod profile;
 mod quiet;
@@ -111,6 +113,43 @@ fn main() -> ExitCode {
         return local_check::run();
     }
     let json = args.iter().any(|a| a == "--json");
+    if args.first().is_some_and(|s| s == "access")
+        && !args.iter().any(|s| matches!(s.as_str(), "-h" | "--help"))
+    {
+        return match access::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if matches!(args.as_slice(),[a,b,..] if a=="camera"&&b=="streams")
+        && !args.iter().any(|x| matches!(x.as_str(), "-h" | "--help"))
+    {
+        return match peripheral::run(&args) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cli::studio::handles(&args) {
+        return match tokio::runtime::Runtime::new().and_then(|r| {
+            r.block_on(cli::studio::run(&args))
+                .map_err(std::io::Error::other)
+        }) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(json, "", Some(&e)),
+        };
+    }
     if cli::workbench::handles(&args) {
         return match tokio::runtime::Runtime::new().and_then(|r| {
             r.block_on(cli::workbench::run(&args))

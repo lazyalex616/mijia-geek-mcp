@@ -117,5 +117,137 @@ class ReceiverTests(unittest.TestCase):
                 ble.run(args)
 
 
+service_spec = importlib.util.spec_from_file_location("monitor", source.with_name("watch.py"))
+watch = importlib.util.module_from_spec(service_spec)
+service_spec.loader.exec_module(watch)
+
+
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 150000
+        self.cfg = {"retentionDays": 2, "quietSeconds": 60, "maxSamples": 1000,
+                    "rules": [{"id":"humid","device":"example","property":"humidity",
+                               "operator":"gt","threshold":65,"cooldown":30}]}
+        self.db = watch.sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+
+    def frame(self, packet, value, delay=1000, execute=True):
+        self.now += delay
+        rows = [] if value is None else [dict(sample, property="humidity", value=value,
+                                                    observedAt=self.now)]
+        with patch.object(watch.radio, "decode", return_value=rows), patch.object(watch, "millis", return_value=self.now):
+            return self.service.radio_frame("example", packet, -51, self.now, bytes(16), execute)
+
+    def monitor(self, controls=False):
+        if controls:
+            self.cfg.update(allowActions=True, hubKey="a"*64)
+            path = Path.cwd().resolve() / "example.json"
+            self.cfg["rules"][0].update(scene=str(path), sha256="0"*64)
+        self.service = watch.Monitor(self.db, inventory, self.cfg, self.now)
+
+    def test_radio_authentication_dedup_rssi_and_quiet_are_independent(self):
+        self.monitor()
+        self.assertFalse(self.frame(b"invalid", None))
+        self.assertIsNone(watch.report(self.db, 5)["sensors"][0]["lastSeen"])
+        self.frame(b"first", 41)
+        first = self.now
+        self.frame(b"first", 41)
+        self.assertEqual(watch.report(self.db, 5)["sensors"][0]["lastSeen"], first)
+        self.now += 61000
+        self.service.tick(self.now)
+        self.service.tick(self.now)
+        self.assertEqual(len(watch.report(self.db, 5)["events"]), 1)
+        self.assertFalse(self.frame(b"second", 66))
+        report = watch.report(self.db, 8)
+        self.assertEqual([e["kind"] for e in report["events"]], ["frames_resumed", "no_recent_frames"])
+        self.assertEqual(len(report["samples"]), 2)
+        self.assertEqual(report["sensors"][0]["rssi"], -51)
+        self.assertNotIn(address, json.dumps(report))
+        self.service.tick(self.now + 2 * watch.DAY + 1)
+        self.assertEqual(watch.report(self.db, 8)["samples"], [])
+
+    def test_detector_cooldown_and_no_commands_without_matching_policy(self):
+        self.monitor()
+        for i, level in enumerate([50, 70, 71, 60, 85]):
+            self.assertFalse(self.frame(bytes([i]), level))
+        self.assertEqual(len(watch.report(self.db, 10)["events"]), 1)
+        self.assertFalse(self.frame(b"return", 60))
+        self.assertFalse(self.frame(b"high", 84, delay=31000))
+        self.assertEqual(len(watch.report(self.db, 10)["events"]), 2)
+        with self.assertRaises(ValueError):
+            watch.policy(dict(self.cfg, allowActions=True), inventory)
+
+    def test_pending_marker_persists_after_timeout_or_restart(self):
+        self.monitor(True)
+        self.assertFalse(self.frame(b"first", 50))
+        self.assertFalse(self.frame(b"pre", 80, execute=False))
+        self.assertFalse(self.frame(b"low", 40))
+        commands = self.frame(b"high", 80, delay=31000)
+        self.assertEqual(len(commands), 1)
+        self.service.finish(commands[0], self.now, False)
+        self.monitor(True)
+        self.assertFalse(self.frame(b"low2", 45))
+        self.assertFalse(self.frame(b"high2", 88, delay=31000))
+        report = watch.report(self.db, 8)
+        self.assertEqual(report["unconfirmed"], ["humid"])
+        self.assertEqual(report["events"][0]["kind"], "unresolved_no_retry")
+        with self.assertRaises(ValueError):
+            watch.Monitor(self.db, inventory, dict(self.cfg, quietSeconds=90), self.now)
+
+    def test_predecoded_input_is_never_accepted(self):
+        for arg in ("--stdin", "--self-test"):
+            p = subprocess.run([sys.executable, "-IB", str(source.with_name("watch.py")), "--monitor",
+                                "--execute", "--state", str(Path.cwd()), arg], capture_output=True)
+            self.assertNotEqual(p.returncode, 0)
+        self.monitor(True)
+        with patch.object(watch, "millis", return_value=self.now + 12000):
+            with self.assertRaises(ValueError):
+                self.service.radio_frame("example", b"old", -55, self.now, bytes(16), True)
+
+    def test_only_pinned_one_step_lighting_and_verified_result(self):
+        self.monitor(True)
+        rule = self.cfg["rules"][0]
+        item = {"device":"did:fixture","property":"light/on","value":True}
+        plan = {"steps":[{"devices":[item]}]}
+        with patch.object(watch.radio, "private", return_value=plan):
+            for field, bad in [("device", "Room"), ("property", "switch/on"), ("value", 1)]:
+                original = item[field]
+                item[field] = bad
+                with self.assertRaises(ValueError):
+                    watch.allowed_scene(Path(rule["scene"]), rule["sha256"])
+                item[field] = original
+        with tempfile.TemporaryDirectory() as d:
+            args = Obj(cli="fixture", state=Path(d), execute=True, config="config", keys="keys", policy="inventory")
+            def private(path, **kwargs):
+                return {"config":self.cfg,"keys":{"example":"00"*16},"inventory":{"sensors":[device]}}.get(path, plan)
+            status = {"hubKey":self.cfg["hubKey"],"responsive":True}
+            ok = {"complete":True,"localOnly":True,"execute":True,"receipts":[{"complete":True}]}
+            with patch.object(watch.radio, "private", side_effect=private), patch.object(watch, "millis", return_value=self.now):
+                for values, result in [([status,ok], True),([dict(status, hubKey="b"*64)],False),
+                                       ([status,dict(ok,complete=False)],False),([status,TimeoutError()],False)]:
+                    with patch.object(watch, "cli_json", side_effect=values) as mocked:
+                        self.assertEqual(watch.dispatch(args, self.service, rule, self.now, {"example":bytes(16)}), result)
+                        self.assertEqual(len(values), mocked.call_count)
+
+    @unittest.skipUnless(os.name == "posix", "Unix private files")
+    def test_approved_bytes_and_status_do_not_need_a_real_adapter(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            p = root / "scene.json"
+            p.write_bytes(b'{"steps":[{"devices":[{"device":"did:lamp","property":"light/on","value":true}]}]}')
+            p.chmod(0o600)
+            digest = watch.hashlib.sha256(p.read_bytes()).hexdigest()
+            self.assertIn("steps", watch.allowed_scene(p,digest))
+            p.write_bytes(p.read_bytes()+b" ")
+            with self.assertRaises(ValueError):
+                watch.allowed_scene(p,digest)
+            db = watch.state_file(root)
+            with watch.contextlib.closing(watch.sqlite3.connect(db)) as conn:
+                watch.Monitor(conn, inventory, self.cfg, self.now)
+            db.chmod(0o600)
+            status = watch.run(Obj(state=root, status=True, execute=False, cli=None, config=None,
+                                   keys=None, policy=None, limit=25))
+            self.assertEqual(status["sensors"][0]["device"], "example")
+
 if __name__ == "__main__":
     unittest.main()

@@ -402,12 +402,29 @@ pub async fn control(
     control_with_zoom(inv, prefs, reader, args, None).await
 }
 
+/// Enforced against the resolved device and concrete port, after refresh and
+/// before planning any command. Additional grants can only narrow permissions.
+pub trait DeviceGuard: Send + Sync {
+    fn allows_device(&self, device: &Value, address: &Address) -> bool;
+}
+
 pub async fn control_with_zoom(
     inv: &Inventory,
     prefs: &Value,
     reader: Option<&dyn Reader>,
     args: &Value,
     guard: Option<&dyn ZoomHome>,
+) -> Result<Value> {
+    control_authorized(inv, prefs, reader, args, guard, None).await
+}
+
+pub async fn control_authorized(
+    inv: &Inventory,
+    prefs: &Value,
+    reader: Option<&dyn Reader>,
+    args: &Value,
+    guard: Option<&dyn ZoomHome>,
+    access: Option<&dyn DeviceGuard>,
 ) -> Result<Value> {
     let request: Request =
         serde_json::from_value(args.clone()).map_err(|_| Error::Invalid("control request"))?;
@@ -442,6 +459,23 @@ pub async fn control_with_zoom(
     };
     let mut valid = true;
     for (item, device) in request.items.into_iter().zip(devices) {
+        if let Some(access) = access {
+            let Item::Property { property, .. } = &item else {
+                return Err(Error::NotSent("device grant"));
+            };
+            let mut matches = device["properties"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| capability_matches(p, property));
+            let target = matches
+                .next()
+                .and_then(|p| Address::from_port(device["did"].as_str()?, p))
+                .ok_or(Error::NotSent("device grant"))?;
+            if matches.next().is_some() || !access.allows_device(&device, &target) {
+                return Err(Error::NotSent("device grant"));
+            }
+        }
         let mut row = json!({"device":device["name"],"did":device["did"]});
         if let Some(t) = routes.transport {
             row["transport"] = json!(t);

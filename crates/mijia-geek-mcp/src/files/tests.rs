@@ -56,6 +56,10 @@ impl Remote {
         if args["dryRun"] == true {
             result["message"] = json!("preview");
             result["warnings"] = json!(["preview warning"]);
+            if args["includeCandidate"] == true {
+                result["candidate"] = snapshot(next)["graph"].clone();
+                result["candidateKey"] = json!("7".repeat(64));
+            }
         } else {
             self.writes = next;
             result["text"] = args["text"].clone();
@@ -222,7 +226,7 @@ async fn push_uses_the_last_complete_receipt_and_preview_leaves_bytes_alone() {
     assert!(second.matches_status(&remote.saved).unwrap());
     assert!(!first.matches_status(&remote.saved).unwrap());
     let sent = peer.sent.lock().unwrap();
-    assert_eq!(sent.len(), 15);
+    assert_eq!(sent.len(), 17);
     assert_eq!(
         history::versions(&root, "demo").unwrap()["versions"]
             .as_array()
@@ -232,7 +236,7 @@ async fn push_uses_the_last_complete_receipt_and_preview_leaves_bytes_alone() {
     );
     assert_eq!(sent[0].0, "mijia_get_graphs");
     assert_eq!(sent[1].1, json!({"id":"demo","format":"text"}));
-    for i in [2, 14] {
+    for i in [2, 16] {
         assert_eq!(sent[i].1, json!({"id":"demo","format":"text"}));
     }
     for (i, dry_run) in [(3, true), (4, true)] {
@@ -246,7 +250,7 @@ async fn push_uses_the_last_complete_receipt_and_preview_leaves_bytes_alone() {
         json!({"id":"demo","text":text,"baseHash":CONTENT,"baseLayoutHash":LAYOUT,"dryRun":false})
     );
     assert_eq!(
-        sent[13].1,
+        sent[14].1,
         json!({"id":"demo","text":next,"baseHash":first.base,
         "baseLayoutHash":first.layout,"dryRun":false})
     );
@@ -437,7 +441,7 @@ async fn concurrent_edit_during_a_confirmed_push_survives() {
         .await;
     assert!(matches!(result, Err(Error::Partial(_))));
     assert_eq!(peer.remote.lock().unwrap().writes, 1);
-    assert_eq!(peer.sent.lock().unwrap().len(), 5);
+    assert_eq!(peer.sent.lock().unwrap().len(), 6);
     assert_eq!(read(&path).unwrap(), format!("{EXAMPLE}b delay 5s\n"));
 }
 
@@ -573,5 +577,64 @@ async fn older_server_cannot_receive_graph_previews_with_new_write_verbs() {
         let mut no_plan: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         no_plan.push("--execute".into());
         assert!(Command::parse(&no_plan).is_err());
+    }
+}
+#[tokio::test]
+async fn text_export_and_reviewed_push_bind_the_candidate_and_original_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let peer = Fake::default();
+    let path = temp.path().join("demo.rule");
+    let out = temp.path().join("review");
+    let text = format!("{EXAMPLE}b delay 1s\n");
+    fs::write(&path, &text).unwrap();
+    let paths = std::slice::from_ref(&path);
+    let review = workflow::reviewed(&peer, paths, true, Some(&out), None)
+        .await
+        .unwrap();
+    assert_eq!(review["executed"], false);
+    assert!(review["previews"][0].get("candidate").is_none());
+    let exported = Path::new(review["exported"][0].as_str().unwrap());
+    assert_eq!(
+        serde_json::from_str::<Value>(&read(exported).unwrap()).unwrap(),
+        snapshot(1)["graph"]
+    );
+    assert!(
+        workflow::reviewed(&peer, paths, true, Some(&out), None)
+            .await
+            .is_err()
+    );
+    let key = review["plan"].as_str();
+    assert!(key.is_some_and(history::valid_key));
+    fs::write(&path, format!("{text}c delay 3s\n")).unwrap();
+    assert!(
+        workflow::reviewed(&peer, paths, false, None, key)
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.remote.lock().unwrap().writes, 0);
+    fs::write(&path, &text).unwrap();
+    let applied = workflow::reviewed(&peer, paths, false, None, key)
+        .await
+        .unwrap();
+    assert_eq!(applied["executed"], true);
+    assert_eq!(peer.remote.lock().unwrap().writes, 1);
+    let calls = peer.sent.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(_, a)| a["dryRun"] == false)
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1["expectedCandidate"], "7".repeat(64));
+}
+#[test]
+fn incompatible_push_review_options_fail_closed() {
+    for words in [
+        &["push", "f.rule", "--export", "out"][..],
+        &["push", "f.rule", "--dry-run", "--plan", &"a".repeat(64)],
+        &["push", "f.rule", "--plan", "xxxx"],
+        &["prune", "a", "--keep-days", "0"],
+        &["undo", "file.json", "--execute"],
+    ] {
+        assert!(Command::parse(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>()).is_err());
     }
 }

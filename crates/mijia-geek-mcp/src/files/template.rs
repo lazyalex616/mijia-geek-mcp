@@ -208,6 +208,7 @@ pub(in crate::files) async fn export(
             let node = string(&nodes[i]["id"])?;
             caps[node] = hint(p, n)?;
             caps[node]["device"] = json!(slot);
+            caps[node]["multipleChannels"] = json!(channels(&model, p) > 1);
             caps[node]["model"] = json!(history::digest(string(&model["urn"])?.as_bytes()));
         }
     }
@@ -324,8 +325,12 @@ async fn materialize(
         return Err(INVALID);
     }
     if b.as_object().is_none_or(|o| {
-        o.keys()
-            .any(|k| !matches!(k.as_str(), "devices" | "variables" | "values" | "note"))
+        o.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "devices" | "variables" | "values" | "note" | "channels"
+            )
+        })
     }) {
         return Err(BINDING);
     }
@@ -338,6 +343,11 @@ async fn materialize(
     let mut nodes = vec![];
     let mut devices = HashMap::new();
     let mut caps = 0;
+    let mut assigned = ChannelMap::default();
+    let mut mapped = 0;
+    if b.get("channels").is_some_and(|m| !m.is_object()) {
+        return Err(BINDING);
+    }
     let mut note = false;
     let text = match b.get("note") {
         Some(s) => string(s)?,
@@ -383,13 +393,17 @@ async fn materialize(
                 devices.insert(s.clone(), d);
             }
             let d = &devices[&s];
-            let (field, key, _) = address(p)?;
+            let (_, key, src) = address(p)?;
             string(&hint["domain"])?;
-            let target = if hint["model"] == history::digest(string(&d["urn"])?.as_bytes()) {
-                by_address(d, p)?
-            } else {
-                by_domain(d, field, key, hint)?
-            };
+            let explicit = b["channels"].get(id);
+            if explicit.is_some() {
+                mapped += 1
+            }
+            let target = select(d, p, hint, explicit)?;
+            assigned.bind(
+                format!("{s}/{src}"),
+                format!("{}/{}", string(&d["did"])?, address(target)?.2),
+            )?;
             let changed = scaled(p, hint, target)?;
             if changed.as_object().is_some_and(|m| !m.is_empty()) {
                 let mut old_values = json!({});
@@ -409,6 +423,7 @@ async fn materialize(
         nodes.push(node);
     }
     if nodes.is_empty()
+        || b["channels"].as_object().map_or(0, |v| v.len()) != mapped
         || t["capabilities"].as_object().ok_or(INVALID)?.len() != caps
         || b.get("devices").is_some_and(|v| !v.is_object())
         || devices.len() != b["devices"].as_object().map_or(0, |m| m.len())

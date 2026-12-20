@@ -540,7 +540,32 @@ async fn synthetic_writes_have_complete_catalog_receipts() {
         ops.invoke("mijia_patch_graph", patch).await.is_error,
         Some(true)
     );
-    let put=invoke("mijia_put_graph_text",json!({"id":"demo","text":"a onLoad","baseHash":saved["hash"],"baseLayoutHash":saved["layoutHash"]})).await;
+    let attempts = peer.writes().len();
+    let exported=invoke("mijia_put_graph_text",json!({"id":"demo","text":"a onLoad","baseHash":saved["hash"],"baseLayoutHash":saved["layoutHash"],"dryRun":true,"includeCandidate":true})).await;
+    assert_eq!(exported["candidate"]["nodes"].as_array().unwrap().len(), 1);
+    let mut write = json!({"id":"demo","text":"a onLoad","baseHash":saved["hash"],"baseLayoutHash":saved["layoutHash"],"expectedCandidate":"8".repeat(64)});
+    assert_eq!(
+        ops.invoke("mijia_put_graph_text", write.clone())
+            .await
+            .is_error,
+        Some(true)
+    );
+    write["expectedCandidate"] = exported["candidateKey"].clone();
+    write["includeCandidate"] = json!(true);
+    assert_eq!(
+        ops.invoke("mijia_put_graph_text", write.clone())
+            .await
+            .is_error,
+        Some(true)
+    );
+    write
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("includeCandidate");
+    assert_eq!(peer.writes().len(), attempts);
+    let put = invoke("mijia_put_graph_text", write).await;
+    assert_eq!(put["hash"], exported["hash"]);
+    assert_eq!(put["layoutHash"], exported["layoutHash"]);
     assert_eq!(put["text"], "a onLoad");
     assert_eq!(put["hash"], before["hash"]);
     invoke(

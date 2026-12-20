@@ -52,3 +52,54 @@ generatedAt and items. Only the latest value per device and field is retained.
 Exit status 0 means all expected fields appeared for the configured sensors,
 2 means incomplete observation, 1 means an error. Neither completion nor
 a verified broadcast proves that an imported document remains trustworthy.
+## Continuous monitor for Linux
+
+The optional `watch.py` companion uses the same private sensor roster, keys, passive BlueZ driver and verified decoder. Run it as an ordinary account which already has passive scanning access. It does not enroll hardware, log in to Xiaomi or require a running HA instance. Keep the receiver files together. The shipped CLI and server never start the companion on their own.
+
+Prepare a separate private state directory (mode 0700) per receiver, and an owner-only policy file (0400/0600). This sample monitors a humidity threshold without controlling anything.
+
+```json
+{
+  "retentionDays": 30,
+  "maxSamples": 200000,
+  "quietSeconds": 3600,
+  "allowActions": false,
+  "rules": [
+    {
+      "id": "highHumidity",
+      "device": "study",
+      "property": "humidity",
+      "operator": "gt",
+      "threshold": 70,
+      "cooldown": 900
+    }
+  ]
+}
+```
+
+```sh
+python -IB deploy/ble/watch.py --monitor --state /private/ble-state \
+  --config /private/watch.json --policy /private/sensors.json --keys /private/keys.json
+python -IB deploy/ble/watch.py --status --state /private/ble-state --limit 50
+```
+
+- Use an existing supervisor to run the monitor. Only one process can own a state directory. A changed roster, key or rule configuration stops an active process. Start a new, private state directory after reviewing changes to the roster or rules. Preserve unresolved receipts for investigation before changing any state.
+- SQLite retains observed values, receipt times in Unix milliseconds, RSSI, local alerts and the latest verified sighting. The oldest samples are pruned by age and count approximately every 30 seconds. The event log keeps at most 4096 entries. The normal deduplication window stores up to 250000 packet fingerprints for one day. No addresses, keys or raw frames go into the report. SQLite history is private and unencrypted.
+- `--status` only reads the local database. Review `generatedAt`, `lastSeen`, `quiet`, `events` and `unconfirmed`. A quiet stream raises a local `no_recent_frames` event once. New authenticated data records `frames_resumed`. A silent motion or contact sensor may simply be idle. A stopped monitor cannot alert on itself. There is no network notification recipient.
+- Rules use `gt`, `lt` or `eq` and a 30–86400 second cooldown. The first sample after startup or a long gap only establishes a baseline. A transition from false to true creates a local threshold event. Repeated high samples do not keep triggering the same action. Imported observations and self-tests cannot trigger this service.
+
+### Optional authorized local lighting
+
+Only use this mode after independent hardware and signal verification. The BLE stack validates the model and bindkey on every radio frame. A receiver timestamp and a bounded duplicate filter cannot prove a captured broadcast was never replayed. Do not rely on it for safety, security or occupancy guarantees.
+
+The only supported plan is a reviewed, single-device local lighting step. Use an exact DID and one of `light/on`, `light/brightness` or `light/color-temperature`. No socket, action, variable, delay or dynamic target is accepted. Example structure with a synthetic device ID:
+
+```json
+{"steps":[{"devices":[{"device":"did:fixture","property":"light/brightness","value":30}]}]}
+```
+
+1. Store the reviewed scene in an absolute owner-only file. Inspect it with `mijia scene run FILE --dry-run --json`. Pin the exact file SHA-256 in the rule's `sha256` field and its absolute path in `scene`. Changing even whitespace invalidates the approval.
+2. Set `allowActions` to true and `hubKey` to the verified installation fingerprint returned by `mijia status --json`. Use the existing local HTTP profile via the service environment, with a loopback OH_MY_SAGE_URL ending in /mcp. Keep its authorization credentials out of files in this repository and command arguments.
+3. Start the monitor with its normal arguments and `--execute --cli /absolute/path/to/mijia`. The program checks its private policy, the hub fingerprint and the age of the validated frame before dispatch. It creates a pending record before attempting the command. A missing receipt or timeout leaves the rule blocked. Inspect actual state before manually retiring an unresolved configuration. Never replay it automatically.
+
+Run `python -IB deploy/ble/test_receiver.py` to exercise the monitor with synthetic radio and CLI peers. A successful offline run does not validate the sensor firmware, live reception, real scene execution or signal coverage.

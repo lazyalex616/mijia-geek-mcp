@@ -13,8 +13,10 @@ use mijia_service::{
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
+mod archive;
+mod batch;
 mod history;
-pub(crate) use transfer::compatible;
+pub(crate) use transfer::compatible_port;
 mod layout;
 #[cfg(test)]
 mod scenarios;
@@ -22,6 +24,16 @@ mod scenarios;
 mod tests;
 mod transfer;
 mod workflow;
+
+pub(crate) fn guard_graph(path: &Path) -> Result<Value> {
+    history::load(path)
+}
+
+/// Preview only. Callers receive no capability to replay ambiguous writes.
+pub(crate) async fn guard_preview(client: &dyn Tools, path: &Path) -> Result<Value> {
+    let hub = workflow::identity(client).await?;
+    batch::undo(client, &hub, path, None).await
+}
 
 pub(crate) fn save_revision(dir: &Path, r: &Value) -> Result<PathBuf> {
     let key = r["hubKey"]
@@ -41,6 +53,8 @@ pub enum Command {
     Pull(PathBuf, Vec<String>),
     Status(PathBuf),
     Push(Vec<PathBuf>, bool),
+    Export(Vec<PathBuf>, PathBuf),
+    Reviewed(Vec<PathBuf>, String),
     Call(String, Value),
     Check(Vec<String>),
     Extended(workflow::Task),
@@ -298,11 +312,28 @@ impl Command {
         }
         let mut dir = None;
         let mut preview = false;
+        let mut export = None;
+        let mut plan = None;
         let mut items = vec![];
         let mut args = rest.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--dry-run" if command == "push" => preview = true,
+                "--dry-run" if command == "push" && !preview => preview = true,
+                "--export" if command == "push" && export.is_none() => {
+                    export = Some(PathBuf::from(
+                        args.next()
+                            .filter(|s| !s.starts_with('-') && !s.trim().is_empty())
+                            .ok_or("missing export directory")?,
+                    ))
+                }
+                "--plan" if command == "push" && plan.is_none() => {
+                    plan = Some(
+                        args.next()
+                            .filter(|s| history::valid_key(s))
+                            .ok_or("missing reviewed plan digest")?
+                            .clone(),
+                    )
+                }
                 "--dir" if matches!(command.as_str(), "pull" | "status") => {
                     dir = Some(PathBuf::from(
                         args.next()
@@ -318,10 +349,15 @@ impl Command {
         match command.as_str() {
             "pull" => Ok(Self::Pull(dir, items)),
             "status" if items.is_empty() => Ok(Self::Status(dir)),
-            "push" if !items.is_empty() => Ok(Self::Push(
-                items.into_iter().map(PathBuf::from).collect(),
-                preview,
-            )),
+            "push" if !items.is_empty() => {
+                let paths = items.into_iter().map(PathBuf::from).collect();
+                match (preview, export, plan) {
+                    (true, Some(path), None) => Ok(Self::Export(paths, path)),
+                    (false, None, Some(key)) => Ok(Self::Reviewed(paths, key)),
+                    (_, None, None) => Ok(Self::Push(paths, preview)),
+                    _ => Err("use --dry-run --export DIR for preview or --plan DIGEST to apply"),
+                }
+            }
             "check" => Ok(Self::Check(items)),
             "call" if (1..=2).contains(&items.len()) => {
                 require_callable(&items[0])?;
@@ -413,6 +449,14 @@ impl Command {
                 }
             }
             Self::Push(paths, preview) => workflow::push(client, paths, *preview).await?,
+            Self::Export(paths, dir) => println!(
+                "{}",
+                workflow::reviewed(client, paths, true, Some(dir), None).await?
+            ),
+            Self::Reviewed(paths, key) => println!(
+                "{}",
+                workflow::reviewed(client, paths, false, None, Some(key)).await?
+            ),
             Self::Check(ids) => {
                 let mut listing = client
                     .call("mijia_call_api", json!({"method":"getDevList","params":{}}))

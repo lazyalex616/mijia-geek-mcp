@@ -52,7 +52,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     gateway.network.install().map_err(std::io::Error::other)?;
     let sessions = Arc::new(Sessions::new(connector(gateway.connector)));
     let private = state_directory().map_err(std::io::Error::other)?;
-    let state = FileState::new(private.clone());
+    let state = FileState::with_retention(private.clone(), gateway.history);
     let models = Miot::new()
         .map_err(std::io::Error::other)?
         .with_cache(private);
@@ -87,6 +87,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         Arc::new(RandomIds),
         gateway.address,
     )
+    .with_activity(gateway.activity)
     .with_reader(gateway.reader)
     .with_bridge(gateway.bridge, gateway.automation.1.clone())
     .with_automation(gateway.automation.0, gateway.automation.1)

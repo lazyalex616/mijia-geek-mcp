@@ -318,3 +318,47 @@ fn ambiguous_or_recovering_sessions_never_prompt() {
         assert!(reusable(&s).is_err());
     }
 }
+#[test]
+fn bundled_demo_never_overwrites_an_existing_agent() {
+    let (_temp, root) = sandbox();
+    let config = root.join("config.toml");
+    let dir = root.join("skills");
+    let args = [
+        "setup",
+        "--bundle",
+        "--agent",
+        "codex",
+        "--config",
+        config.to_str().unwrap(),
+        "--dir",
+        dir.to_str().unwrap(),
+    ];
+    let preview = run_args(&args).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["offlineDemo"]["gatewayRequests"], 0);
+    assert!(!config.exists());
+    fs::write(
+        &config,
+        "[mcp_servers.mijia-geek]\nurl = 'https://localhost/mcp'\n",
+    )
+    .unwrap();
+    assert!(run_args(&args).is_err());
+    assert!(!dir.exists());
+}
+#[test]
+fn codex_appends_top_level_table_after_unrelated_table() {
+    let (_, text) = agents::append(
+        "[other]\nmode='test'\n",
+        "codex",
+        json!({"command":"mijia"}),
+    )
+    .unwrap();
+    let doc = format!("[other]\nmode='test'\n{text}")
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        doc["mcp_servers"]["mijia-geek"]["command"].as_str(),
+        Some("mijia")
+    );
+    assert!(doc["other"].get("mcp_servers").is_none());
+}

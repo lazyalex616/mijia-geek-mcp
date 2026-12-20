@@ -5,6 +5,10 @@ use super::*;
 type Parsed<T> = std::result::Result<T, &'static str>;
 
 pub enum Task {
+    Batch(PathBuf),
+    Undo(PathBuf, Option<String>),
+    Drift(PathBuf),
+    Prune(PathBuf, u64, Option<u64>, Option<String>),
     Layout(String, PathBuf, Option<String>),
     History(String, PathBuf),
     Diff(PathBuf, PathBuf),
@@ -27,7 +31,17 @@ impl Task {
     pub(super) fn parse(verb: &str, args: &[String]) -> Parsed<Option<Self>> {
         if !matches!(
             verb,
-            "layout" | "history" | "diff" | "restore" | "migrate" | "template" | "copy"
+            "batch"
+                | "undo"
+                | "drift"
+                | "prune"
+                | "layout"
+                | "history"
+                | "diff"
+                | "restore"
+                | "migrate"
+                | "template"
+                | "copy"
         ) {
             return Ok(None);
         }
@@ -37,7 +51,11 @@ impl Task {
         let mut export = None;
         let mut json_output = false;
         let mut values = vec![];
-        let writable = matches!(verb, "layout" | "restore" | "migrate" | "copy");
+        let writable = matches!(
+            verb,
+            "layout" | "restore" | "migrate" | "copy" | "undo" | "prune"
+        );
+        let (mut keep_days, mut max_mib) = (None, None);
         while let Some(arg) = iter.next() {
             let mut value = || {
                 iter.next()
@@ -46,6 +64,24 @@ impl Task {
             };
             match arg.as_str() {
                 "--json" if !json_output => json_output = true,
+                "--keep-days" if verb == "prune" && keep_days.is_none() => {
+                    keep_days = Some(
+                        value()?
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| (1..=3650).contains(n))
+                            .ok_or("expected 1..3650 retention days")?,
+                    )
+                }
+                "--max-mib" if verb == "prune" && max_mib.is_none() => {
+                    max_mib = Some(
+                        value()?
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| (1..=1_048_576).contains(n))
+                            .ok_or("expected 1..1048576 MiB")?,
+                    )
+                }
                 "--execute" | "--dry-run" if writable && execute.is_none() => {
                     execute = Some(arg == "--execute")
                 }
@@ -76,6 +112,15 @@ impl Task {
         let dir = dir.unwrap_or_else(|| "rules".into());
         Ok(Some(match (verb, values.as_slice()) {
             ("layout", [id]) => Self::Layout(id.clone(), dir, plan),
+            ("batch", [path]) => Self::Batch(path.into()),
+            ("undo", [path]) => Self::Undo(path.into(), plan),
+            ("drift", [path]) => Self::Drift(path.into()),
+            ("prune", [path]) => Self::Prune(
+                path.into(),
+                keep_days.ok_or("specify --keep-days N")?,
+                max_mib,
+                plan,
+            ),
             ("history", [id]) => Self::History(id.clone(), dir),
             ("diff", [file]) => Self::RemoteDiff(file.into()),
             ("diff", [a, b]) => Self::Diff(a.into(), b.into()),
@@ -100,6 +145,9 @@ impl Task {
     pub(super) fn offline(&self) -> Result<bool> {
         let value = match self {
             Self::History(id, path) => history::versions(path, id)?,
+            Self::Prune(dir, days, limit, key) => {
+                archive::prune(dir, *days, *limit, key.as_deref())?
+            }
             Self::Diff(left, right) => history::compare(left, right)?,
             _ => return Ok(false),
         };
@@ -114,6 +162,9 @@ impl Task {
         let hub = identity(client).await?;
         let result = match self {
             Self::RemoteDiff(path) => history::remote_diff(client, &hub, path).await?,
+            Self::Batch(path) => batch::inspect(client, &hub, path).await?,
+            Self::Undo(path, key) => batch::undo(client, &hub, path, key.as_deref()).await?,
+            Self::Drift(path) => archive::drift(client, &hub, path).await?,
             Self::Layout(id, dir, plan) => {
                 layout::run(client, &hub, id, dir, plan.as_deref()).await?
             }
@@ -303,13 +354,14 @@ pub(super) async fn restore(
             "restore would change a card or an explicit coordinate",
         ));
     }
-    let plan = approval(hub, "restore", &json!([args, rev]), expected)?;
+    let metadata = json!({"name":current["graph"]["cfg"]["userData"]["name"],"enable":current["graph"]["cfg"]["enable"]});
+    let plan = approval(hub, "restore", &json!([args, rev, metadata]), expected)?;
     let proposed = client.call("mijia_update_graph", args.clone()).await?;
     preview_receipt(&proposed, Some(id))?;
     if proposed["hash"] != previous["hash"] || proposed["layoutHash"] != rev.layout_hash.as_str() {
         return Err(Error::Conflict("server proposed different cards or layout"));
     }
-    let mut result = json!({"id":id,"plan":plan,"preview":proposed,"layoutAdjustments":adjusted,"restored":false,"preserved":["name","enable","variableValues"]});
+    let mut result = json!({"id":id,"base":[current["hash"],current["layoutHash"]],"metadata":metadata,"plan":plan,"preview":proposed,"layoutAdjustments":adjusted,"restored":false,"preserved":["name","enable","variableValues"]});
     if expected.is_none() {
         return Ok(result);
     }
@@ -352,7 +404,23 @@ struct Proposed<'a> {
 }
 
 pub(super) async fn push(client: &dyn Tools, paths: &[PathBuf], preview: bool) -> Result<()> {
-    if paths.is_empty() {
+    reviewed(client, paths, preview, None, None)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn reviewed(
+    client: &dyn Tools,
+    paths: &[PathBuf],
+    preview: bool,
+    dir: Option<&Path>,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let guarded = dir.is_some() || expected.is_some();
+    if guarded && (preview != dir.is_some() || preview == expected.is_some()) {
+        return Err(Error::Invalid("review mode"));
+    }
+    if paths.is_empty() || paths.len() > 1024 {
         return Err(Error::Invalid("missing rules"));
     }
     let mut pending = vec![];
@@ -374,9 +442,11 @@ pub(super) async fn push(client: &dyn Tools, paths: &[PathBuf], preview: bool) -
     }
     // Validate the entire batch before sending its first mutation.
     for p in &mut pending {
-        let data = client
-            .call("mijia_put_graph_text", p.rule.arguments(true))
-            .await?;
+        let mut args = p.rule.arguments(true);
+        if guarded {
+            args["includeCandidate"] = json!(true)
+        }
+        let data = client.call("mijia_put_graph_text", args).await?;
         if data["truncated"] == true
             || data["valid"] == false
             || data.get("id").is_some_and(|id| id != p.rule.id.as_str())
@@ -386,15 +456,52 @@ pub(super) async fn push(client: &dyn Tools, paths: &[PathBuf], preview: bool) -
         {
             return Err(Error::Protocol("incomplete or mismatched preview"));
         }
-        if preview {
+        if preview && !guarded {
             println!("{data}");
         }
         p.preview = data;
     }
-    if preview {
-        return Ok(());
+    if preview && !guarded {
+        return Ok(Value::Null);
     }
     let hub = identity(client).await?;
+    let mut result = json!({"executed":false});
+    if guarded {
+        let mut proposals = vec![];
+        let mut candidates = vec![];
+        for p in &pending {
+            preview_receipt(&p.preview, Some(&p.rule.id))?;
+            history::check_origin(p.path, &p.rule, &hub)?;
+            if p.preview["hubKey"] != hub
+                || !p.preview["candidateKey"]
+                    .as_str()
+                    .is_some_and(history::valid_key)
+            {
+                return Err(Error::Protocol("expected a 1.0+ service candidate"));
+            }
+            let mut image = p.preview.clone();
+            image["graph"] = image["candidate"].take();
+            history::check_graph(&image, &p.rule.id, &hub)?;
+            if read(p.path)? != p.source {
+                return Err(Error::Conflict("file changed during review"));
+            }
+            proposals.push(json!({"id":p.rule.id,"body":history::digest(p.source.as_bytes()),"candidateKey":p.preview["candidateKey"]}));
+            candidates.push((image["graph"].take(), &p.preview));
+        }
+        result["plan"] = json!(approval(&hub, "push", &json!(proposals), expected)?);
+        recheck(client, &hub).await?;
+        if let Some(export) = dir {
+            result["exported"] = json!(transfer::export_candidates(export, candidates)?);
+            for item in &mut pending {
+                if let Some(map) = item.preview.as_object_mut() {
+                    map.shift_remove("candidate");
+                }
+            }
+            result["previews"] = json!(pending.iter().map(|p| &p.preview).collect::<Vec<_>>());
+            return Ok(result);
+        }
+    }
+    let mut snapshots = vec![];
     // Persist every pre-image before committing anything. Failure here is
     // safe: the hub has not received a write, and no local edit is overwritten.
     for p in &mut pending {
@@ -419,22 +526,36 @@ pub(super) async fn push(client: &dyn Tools, paths: &[PathBuf], preview: bool) -
             // actually archived so concurrent moves still cause a conflict.
             p.rule.layout = layout_receipt(&snapshot, true)?;
         }
-        history::archive(
+        snapshots.push(history::archive(
             history::parent(p.path),
             &snapshot,
             "rules push",
             "Apply local text edits",
-        )?;
+        )?);
     }
+    let batch = batch::Batch::create(
+        &hub,
+        "push",
+        &snapshots,
+        &pending.iter().map(|p| &p.preview).collect::<Vec<_>>(),
+    )?;
+    result["batch"] = json!(batch.path);
+    if !guarded {
+        eprintln!("Private batch {}", batch.path.display());
+    }
+    let mut receipts = vec![];
     for (index, p) in pending.iter().enumerate() {
         let apply = async {
             recheck(client, &hub).await?;
             if read(p.path)? != p.source {
                 return Err(Error::NotSent("rule file changed during preflight"));
             }
-            let receipt = client
-                .call("mijia_put_graph_text", p.rule.arguments(false))
-                .await?;
+            let mut args = p.rule.arguments(false);
+            if guarded {
+                args["expectedCandidate"] = p.preview["candidateKey"].clone();
+            }
+            batch.dispatched(index)?;
+            let receipt = client.call("mijia_put_graph_text", args).await?;
             let partial = || {
                 Error::Partial(format!(
                     "{}: verify the hub before retrying; keep the local file",
@@ -450,12 +571,32 @@ pub(super) async fn push(client: &dyn Tools, paths: &[PathBuf], preview: bool) -
             {
                 return Err(partial());
             }
+            verify_saved(client, &p.rule.id, &hub, &p.preview).await?;
+            batch.confirmed(index).map_err(|_| partial())?;
             save(&updated, p.path, Some(&p.source)).map_err(|_| partial())?;
             history::record_head(p.path, &updated, Some(&hub)).map_err(|_| partial())?;
-            println!("{receipt}");
+            if guarded {
+                receipts.push(receipt)
+            } else {
+                let mut receipt = receipt;
+                receipt["batch"] = json!(batch.path);
+                println!("{receipt}");
+            }
             Ok(())
         };
-        apply.await.map_err(|e| outcome(&ids, index, e))?;
+        apply
+            .await
+            .map_err(|e| batch_error(&batch.path, &ids, index, e))?;
     }
-    Ok(())
+    result["executed"] = json!(true);
+    result["receipts"] = json!(receipts);
+    Ok(result)
+}
+pub(super) fn batch_error(path: &Path, ids: &[String], index: usize, error: Error) -> Error {
+    let error = outcome(ids, index, error);
+    match error {
+        Error::Partial(msg) => Error::Partial(format!("{msg}. Review batch {}", path.display())),
+        Error::Unknown(msg) => Error::Unknown(format!("{msg}. Review batch {}", path.display())),
+        _ => error,
+    }
 }

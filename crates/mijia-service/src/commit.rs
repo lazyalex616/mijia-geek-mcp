@@ -47,6 +47,25 @@ struct Prepared {
     variables: RequiredVariables,
 }
 
+impl Prepared {
+    fn candidate_key(&self, hub: HubIdentity) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let graph = self
+            .plan
+            .graph()
+            .ok_or(Error::Invalid("missing preview graph"))?;
+        let input = canonical(&json!([
+            hub.0,
+            graph.id(),
+            graph.name(),
+            graph.enabled(),
+            graph.revisions()?,
+            self.plan.to_create()
+        ]))?;
+        Ok(format!("{:x}", Sha256::digest(input.as_bytes())))
+    }
+}
+
 /// A confirmed final write carries its journal slot until the receipt is ready.
 /// For draft submissions the durable draft update comes before releasing it.
 struct Applied {
@@ -1014,7 +1033,46 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Export the same resolved graph used by the ordinary preview. This
+    /// path never enters apply, acquires a writer or creates declarations.
+    pub async fn preview_graph(&self, intent: &Intent, ctx: &Context) -> Result<Value> {
+        let prepared = self.prepare(intent, ctx, true).await?;
+        let mut receipt = prepared.plan.preview();
+        receipt["candidateKey"] = json!(prepared.candidate_key(active_identity(self.hub()?)?)?);
+        receipt["candidate"] = prepared
+            .plan
+            .graph()
+            .ok_or(Error::Invalid("missing preview graph"))?
+            .raw()
+            .clone();
+        Ok(receipt)
+    }
+
     pub async fn execute(&self, intent: &Intent, ctx: &Context, preview: bool) -> Result<Value> {
+        self.execute_checked(intent, ctx, preview, None).await
+    }
+
+    /// Match the reviewed text proposal after resolving all device aliases
+    /// and declarations inside the same write queue that applies the edit.
+    pub async fn execute_checked(
+        &self,
+        intent: &Intent,
+        ctx: &Context,
+        preview: bool,
+        expected: Option<&str>,
+    ) -> Result<Value> {
+        if expected.is_some()
+            && (preview
+                || !matches!(
+                    intent,
+                    Intent::Existing {
+                        edit: plan::Edit::Text { .. },
+                        ..
+                    }
+                ))
+        {
+            return Err(Error::Invalid("only a text commit accepts a candidate key"));
+        }
         let _slot = if preview {
             None
         } else {
@@ -1041,6 +1099,13 @@ impl Coordinator {
             self.check_pending(&[Resource::Rule(id.clone())]).await?;
         }
         let prepared = self.prepare(intent, ctx, preview).await?;
+        if let Some(key) = expected
+            && prepared.candidate_key(active_identity(self.hub()?)?)? != key
+        {
+            return Err(Error::Conflict(
+                "candidate changed since the reviewed preview",
+            ));
+        }
         let result = self.apply(prepared, preview, None).await?;
         Ok(self.complete(result).await)
     }

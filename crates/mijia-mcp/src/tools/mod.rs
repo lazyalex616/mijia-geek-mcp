@@ -3,9 +3,10 @@ pub mod alignment;
 mod automation;
 pub use automation::lint_automation;
 mod bridge;
-pub use bridge::bridge_template;
+pub use bridge::{bridge_collection, bridge_template};
 mod climate_stats;
 mod display;
+mod journal;
 mod local;
 mod metrics;
 mod observe;
@@ -45,6 +46,7 @@ struct Connected {
 }
 
 pub struct Operations {
+    activity: bool,
     connections: Arc<dyn Connections>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdSource>,
@@ -142,6 +144,7 @@ impl Operations {
             clock,
             ids,
             address,
+            activity: false,
             reader: None,
             camera: None,
             camera_window: AtomicU64::new(0),
@@ -153,6 +156,11 @@ impl Operations {
             observations: observe::Observations::default(),
             cache: Mutex::new(None),
         }
+    }
+
+    pub fn with_activity(mut self, enabled: bool) -> Self {
+        self.activity = enabled;
+        self
     }
 
     pub fn with_reader(mut self, reader: Option<Arc<dyn Reader>>) -> Self {
@@ -167,6 +175,9 @@ impl Operations {
             reader.start_native();
             if reader.native_hub() {
                 tokio::spawn(self.clone().watch_roster());
+                if self.activity && self.state.archive().is_some() {
+                    tokio::spawn(self.clone().watch_journal());
+                }
             }
             if reader.native_vrf().is_some() && self.state.archive().is_some() {
                 tokio::spawn(self.clone().watch_climate());
@@ -267,7 +278,15 @@ impl Operations {
 
     /// The adapter checks schema declarations without printing rejected values.
     /// This method does not register additional names with either transport.
-    pub async fn invoke(&self, name: &str, mut args: Value) -> CallToolResult {
+    pub async fn invoke(&self, name: &str, args: Value) -> CallToolResult {
+        self.invoke_from(name, args, None).await
+    }
+    pub(crate) async fn invoke_from(
+        &self,
+        name: &str,
+        mut args: Value,
+        guard: Option<&dyn mijia_service::control::DeviceGuard>,
+    ) -> CallToolResult {
         let Ok(contract) = catalog::contract(name) else {
             return result::error("Error: 未知工具");
         };
@@ -353,7 +372,7 @@ impl Operations {
                 if name == "mijia_climate" && args["execute"] == true {
                     self.manual_climate(&args);
                 }
-                self.device_control(name, &args).await
+                self.device_control_for(name, &args, guard).await
             }
             "mijia_device_preferences" => self.preferences(&args).await,
             "mijia_calibrate_camera" => self.calibrate_camera(&args).await,
@@ -410,6 +429,14 @@ impl Operations {
     }
 
     async fn device_control(&self, name: &str, args: &Value) -> Result<Value> {
+        self.device_control_for(name, args, None).await
+    }
+    async fn device_control_for(
+        &self,
+        name: &str,
+        args: &Value,
+        access: Option<&dyn mijia_service::control::DeviceGuard>,
+    ) -> Result<Value> {
         use mijia_service::control;
         let reader = self.reader.as_deref();
         if name == "mijia_climate"
@@ -451,12 +478,13 @@ impl Operations {
             return control::climate::run(&session.inventory, reader, args).await;
         }
         let zoom = return_signal::HomeZoom(self, &session);
-        let result = control::control_with_zoom(
+        let result = control::control_authorized(
             &session.inventory,
             &session.preferences().await?,
             reader,
             args,
             Some(&zoom),
+            access,
         )
         .await?;
         if args["execute"] == true {

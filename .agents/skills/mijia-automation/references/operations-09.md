@@ -12,7 +12,7 @@
 
 1. 先搜索实际引用，排除 BAK、备份与用户明确排除的房间。读当前图、备注、作用域、设备可用能力。用 `rules archive DIR` 留存当天的版本，或 `backup home.json` 私下快照。不要把文件提交到仓库。
 2. 执行 `rules pull ID1 ID2 --dir DIR`，编辑文本正文和对应备注，保留原始 ID 和版本。用 `rules status --dir DIR` 检查本地和网关变化。双方都改过时重新读取并合并。逐条 `rules diff FILE` 核对卡片、变量、连线和参数。用 `rules push FILE1 FILE2 --dry-run` 整批预检。列出每条实际受影响的规则与修改前后值。
-3. 模拟用原生图 JSON，不能直接把 .rule 文本当图。用 `rules simulate GRAPH SCENARIO`、`rules compare BEFORE AFTER SCENARIO`，或 `rules rehearse SCENARIO GRAPH1 GRAPH2`。GRAPH 可用 ID、图文件，或带引号的 "home.json#ID"。同一测试输入至少覆盖阈值两侧、跨午夜、重复触发、手动打断和离线。禁用副本仅在模拟文件内将 cfg.enable 设为 true。模拟输出动作不表示硬件已执行。缺值时给出影响，勿用猜测的初值冒充实测。
+3. 模拟用原生图 JSON，1.0 可通过 rules push FILE --dry-run --export DIR 生成候选图。用 `rules simulate GRAPH SCENARIO`、`rules compare BEFORE AFTER SCENARIO`，或 `rules rehearse SCENARIO GRAPH1 GRAPH2`。GRAPH 可用 ID、图文件，或带引号的 "home.json#ID"。同一测试输入至少覆盖阈值两侧、跨午夜、重复触发、手动打断和离线。禁用副本仅在模拟文件内将 cfg.enable 设为 true。模拟输出动作不表示硬件已执行。缺值时给出影响，勿用猜测的初值冒充实测。
 4. 明确授权写入后再执行整批 push。任何部分失败立即停止，独立回读已执行项，禁止整批重发。用 `rules history ID --dir DIR` 查历史。恢复时 `rules restore SNAPSHOT.json` 先预览，核对后附 `--execute --plan DIGEST`。恢复不覆盖当前开关、名字和变量实时值。
 5. 替换设备用 `rules migrate OLD NEW [ID...] --export DIR` 预览。只匹配能力和量程相容的端口。复制房间先 `rules template ID room.json`，再 `rules suggest room.json 房间名`。单独保存 bindings 对象，补全所有空缺，核对传感器位置和多路开关通道。用 `rules copy room.json bindings.json 新名字 --export DIR` 预览。确认后移除 --export，附 `--execute --plan DIGEST`。副本保持停用，启用另作判断。排版用 `rules layout ID`，确认版本和坐标后才执行。
 

@@ -1,7 +1,10 @@
 //! Inspection commands. Never call a gateway writer, including for simulation.
 mod diagram;
+mod diagram_notes;
+mod guard;
 mod helpers;
 mod relations;
+mod trials;
 use super::{Client, Error, Result, Tools, Value, analyze, json};
 use mijia_rules::simulation;
 use std::{io::Read, path::Path};
@@ -11,7 +14,7 @@ pub(crate) fn handles(args: &[String]) -> bool {
     if args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
         return false;
     }
-    matches!(args,[v,k,..] if (v=="rules"&&matches!(k.as_str(),"simulate"|"suggest"|"archive"|"rehearse"|"compare"|"render"|"map"|"investigate"))||(v=="bridge"&&k=="template"))
+    matches!(args,[v,k,..] if (v=="rules"&&matches!(k.as_str(),"guard"|"cases"|"test"|"replay"|"shadow"|"audit"|"simulate"|"suggest"|"archive"|"rehearse"|"compare"|"render"|"map"|"investigate"))||(v=="bridge"&&k=="template"))
 }
 fn read(path: &str) -> Result<Value> {
     let path = Path::new(path);
@@ -45,7 +48,8 @@ impl Source {
     }
     async fn graph(&mut self, s: &str) -> Result<Value> {
         let mut v = if let Some((file, id)) = s.rsplit_once('#') {
-            read(file)?["rules"][id].take()
+            let mut snapshot = read(file)?;
+            snapshot["rules"].get_mut(id).map(Value::take).ok_or(BAD)?
         } else if Path::new(s).exists() || s.ends_with(".json") {
             read(s)?
         } else {
@@ -119,6 +123,15 @@ impl Source {
             ["bridge", "template", kind, did, siid, iid, extra @ ..] => {
                 self.bridge(kind, did, siid, iid, extra).await
             }
+            [
+                "rules",
+                verb @ ("cases" | "test" | "replay" | "shadow" | "audit"),
+                tail @ ..,
+            ] => trials::run(self, verb, tail).await,
+            ["rules", "guard", batch, suite] => {
+                let tests = read(suite)?;
+                guard::check(self.service().await?, Path::new(batch), &tests).await
+            }
             ["rules", "archive", dir] => helpers::archive(self, Path::new(dir)).await,
             ["rules", "suggest", file, room] => {
                 let t = read(file)?;
@@ -169,30 +182,95 @@ impl Source {
                 pic.save(file)
             }
             ["rules", "map", file, extra @ ..] => {
-                let raw = match extra {
-                    [] => analyze::graphs(self.service().await?).await?,
-                    ["--backup", path] => read(path)?["rules"].take(),
-                    _ => return Err(OPT),
+                let opts = trials::Options::parse(
+                    extra,
+                    &["--backup", "--focus", "--room", "--hops", "--nas"],
+                )?;
+                let nas = opts.0.contains_key("--nas");
+                if nas && opts.0.contains_key("--backup") {
+                    return Err(OPT);
+                }
+                let focus = opts.0.get("--focus").copied();
+                let room = opts.0.get("--room").copied();
+                if room.is_some() && (focus.is_some() || opts.0.contains_key("--backup")) {
+                    return Err(OPT);
+                }
+                if room.is_none() && focus.is_none() && opts.0.contains_key("--hops") {
+                    return Err(OPT);
+                }
+                let mut raw = if let Some(path) = opts.0.get("--backup") {
+                    read(path)?.get_mut("rules").map(Value::take).ok_or(BAD)?
+                } else {
+                    analyze::graphs(self.service().await?).await?
                 };
-                let net = relations::Home::new(&raw)?;
-                let mut result = net.diagram()?.save(file)?;
+                let mut net = relations::Home::new(&raw)?;
+                if room.is_some() || focus.is_some() {
+                    let mut keys = std::collections::BTreeSet::new();
+                    if let Some(room) = room {
+                        let r = self
+                            .service()
+                            .await?
+                            .call(
+                                "mijia_get_devices",
+                                json!({"room":room,"response_format":"json"}),
+                            )
+                            .await?;
+                        if r["truncated"] == true {
+                            return Err(BAD);
+                        }
+                        for d in r["devices"]
+                            .as_array()
+                            .ok_or(BAD)?
+                            .iter()
+                            .filter(|d| d["roomName"] == room)
+                        {
+                            keys.insert(format!("device/{}", d["did"].as_str().ok_or(BAD)?));
+                        }
+                    }
+                    let ids = net.focused(focus, &keys, opts.num("--hops", 0, 0, 16)?)?;
+                    raw.as_object_mut()
+                        .ok_or(BAD)?
+                        .retain(|id, _| ids.contains(id));
+                    net = relations::Home::new(&raw)?;
+                }
+                let mut pic = net.diagram()?;
+                let mut local = Value::Null;
+                if nas {
+                    let c = self.service().await?;
+                    let hub = analyze::verified_hub(c).await?;
+                    if raw
+                        .as_object()
+                        .ok_or(BAD)?
+                        .values()
+                        .any(|v| v["hubKey"] != hub)
+                    {
+                        return Err(Error::Replaced);
+                    }
+                    let status = c
+                        .call("mijia_status", json!({"section":"automation"}))
+                        .await?;
+                    if analyze::verified_hub(c).await? != hub {
+                        return Err(Error::Replaced);
+                    }
+                    local = net.overlay(
+                        &mut pic,
+                        &status["local"],
+                        room.is_some() || focus.is_some(),
+                    )?;
+                }
+                let mut result = pic.save(file)?;
+                if nas {
+                    result["localRelations"] = local;
+                }
                 result["relations"] = json!(net.edges);
                 Ok(result)
             }
             ["rules", "investigate", key, extra @ ..] => {
-                let minutes = match extra {
-                    [] => 60,
-                    ["--minutes", m] => m
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|n| (1..=10080).contains(n))
-                        .ok_or(OPT)?,
-                    _ => return Err(OPT),
-                };
+                let options = relations::TraceOptions::parse(extra)?;
                 let c = self.service().await?;
                 let raw = analyze::graphs(c).await?;
                 let net = relations::Home::new(&raw)?;
-                net.investigate(c, key, minutes).await
+                net.investigate(c, key, options).await
             }
             _ => Err(OPT),
         }

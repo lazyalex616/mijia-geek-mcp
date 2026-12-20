@@ -131,6 +131,12 @@ fn brightness(p: &Value) -> Option<[i64; 3]> {
 fn hint(port: &Value, card: &Value) -> Result<Value> {
     let mut h =
         json!({"service":port["serviceName"],"feature":port["name"],"domain":domain(port)?});
+    if let Some(urn) = card["cfg"]["urn"].as_str() {
+        h["model"] = json!(history::digest(urn.as_bytes()));
+        if let Some(kind) = device_class(urn) {
+            h["deviceClass"] = json!(kind);
+        }
+    }
     if port["piid"].is_number() {
         let required = match card["type"].as_str() {
             Some("deviceInput" | "deviceInputSetVar") => "notify",
@@ -149,7 +155,50 @@ fn hint(port: &Value, card: &Value) -> Result<Value> {
     Ok(h)
 }
 
-pub(crate) fn compatible(port: &Value, hint: &Value) -> bool {
+fn device_class(urn: &str) -> Option<&str> {
+    let mut parts = urn.split(':');
+    if parts.next()? != "urn"
+        || !matches!(parts.next()?, "miot-spec-v2" | "miot-spec-v3")
+        || parts.next()? != "device"
+    {
+        return None;
+    }
+    parts.next().filter(|s| {
+        !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+fn same_class(device: &Value, hint: &Value) -> bool {
+    let Some(urn) = device["urn"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(kind) = hint.get("deviceClass") {
+        return device_class(urn).is_some_and(|s| kind == s);
+    }
+    // v0.9 templates did not keep the device class. Their URN digest
+    // still permits an exact-model match.
+    hint["model"] == history::digest(urn.as_bytes())
+}
+fn channels(device: &Value, p: &Value) -> usize {
+    let Some((field, key, _)) = address(p).ok() else {
+        return 0;
+    };
+    device[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| {
+            x[key].is_number() && x["name"] == p["name"] && x["serviceName"] == p["serviceName"]
+        })
+        .count()
+}
+pub(crate) fn compatible_port(device: &Value, port: &Value, hint: &Value) -> bool {
+    same_class(device, hint)
+        && hint["multipleChannels"] != true
+        && channels(device, port) == 1
+        && compatible(port, hint)
+}
+
+fn compatible(port: &Value, hint: &Value) -> bool {
     if let Some(access) = hint.get("access")
         && port["access"]
             .as_array()
@@ -164,6 +213,64 @@ pub(crate) fn compatible(port: &Value, hint: &Value) -> bool {
         || brightness(port).is_some()
             && brightness(&hint["brightness"]).is_some()
             && domain(&hint["brightness"]).is_ok_and(|s| hint["domain"] == s)
+}
+
+// Device and channel identity are independent of the numeric property
+// domain. A wall switch and an outlet can expose identical switch/on ports.
+const CLASS: Error = Error::Invalid(
+    "device class mismatch or missing class; re-export old templates to change models",
+);
+const CHANNEL: Error =
+    Error::Invalid("ambiguous device channel; supply an explicit one-to-one channel map");
+fn select<'a>(
+    model: &'a Value,
+    source: &Value,
+    h: &Value,
+    explicit: Option<&Value>,
+) -> Result<&'a Value> {
+    if !same_class(model, h) {
+        return Err(CLASS);
+    }
+    let (field, key, _) = address(source)?;
+    let selected = if let Some(target) = explicit {
+        if address(target)?.1 != key || target.as_object().is_none_or(|o| o.len() != 2) {
+            return Err(CHANNEL);
+        }
+        by_address(model, target)?
+    } else {
+        if h["multipleChannels"] == true {
+            return Err(CHANNEL);
+        }
+        if h["model"] == history::digest(model["urn"].as_str().ok_or(DEVICE)?.as_bytes()) {
+            by_address(model, source)?
+        } else {
+            by_domain(model, field, key, h)?
+        }
+    };
+    if explicit.is_none() && channels(model, selected) != 1 {
+        return Err(CHANNEL);
+    }
+    if !compatible(selected, h) {
+        return Err(PORT);
+    }
+    Ok(selected)
+}
+#[derive(Default)]
+struct ChannelMap {
+    forward: HashMap<String, String>,
+    reverse: HashMap<String, String>,
+}
+impl ChannelMap {
+    fn bind(&mut self, source: String, target: String) -> Result<()> {
+        if self.forward.get(&source).is_some_and(|old| old != &target)
+            || self.reverse.get(&target).is_some_and(|old| old != &source)
+        {
+            return Err(CHANNEL);
+        }
+        self.forward.insert(source.clone(), target.clone());
+        self.reverse.insert(target, source);
+        Ok(())
+    }
 }
 
 fn convert_literal(v: &Value, src: &Value, target: &Value) -> Result<Value> {
@@ -213,7 +320,7 @@ fn scaled(props: &Value, hint: &Value, target: &Value) -> Result<Value> {
     Ok(changes)
 }
 
-fn export_candidates(dir: &Path, graphs: Vec<(Value, &Value)>) -> Result<Vec<PathBuf>> {
+pub(super) fn export_candidates(dir: &Path, graphs: Vec<(Value, &Value)>) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
     for (graph, preview) in graphs {
         let id = graph["id"].as_str().ok_or(PORT)?;
@@ -309,6 +416,7 @@ impl Migration<'_> {
         old: &Value,
         new: &Value,
         used: &mut HashSet<String>,
+        assignments: &mut ChannelMap,
         conversions: &mut Vec<Value>,
     ) -> Result<Vec<Value>> {
         let mut edits = vec![];
@@ -329,7 +437,7 @@ impl Migration<'_> {
             ) {
                 return Err(PORT);
             }
-            let (field, key, source) = address(props)?;
+            let (_, key, source) = address(props)?;
             let previous = if old["found"] == false {
                 if card["cfg"]["urn"] != new["urn"] {
                     return Err(Error::Invalid(
@@ -343,18 +451,15 @@ impl Migration<'_> {
                 }
                 by_address(old, props)?
             };
-            let sig = hint(previous, card)?;
-            let next = if let Some(target) = self.map.get(&source) {
-                used.insert(source);
-                if address(target)?.1 != key || target.as_object().is_none_or(|v| v.len() != 2) {
-                    return Err(PORT);
-                }
-                by_address(new, target)?
-            } else if card["cfg"]["urn"] == new["urn"] {
-                by_address(new, props)?
-            } else {
-                by_domain(new, field, key, &sig)?
-            };
+            let mut sig = hint(previous, card)?;
+            sig["multipleChannels"] =
+                json!(channels(if old["found"] == false { new } else { old }, previous) > 1);
+            let mapping = self.map.get(&source);
+            if mapping.is_some() {
+                used.insert(source.clone());
+            }
+            let next = select(new, props, &sig, mapping)?;
+            assignments.bind(source, address(next)?.2)?;
             if !compatible(next, &sig)
                 || (card["cfg"]["urn"] != new["urn"]
                     || props["siid"] != next["siid"]
@@ -399,6 +504,7 @@ impl Migration<'_> {
         let mut ids = vec![];
         let mut skipped = vec![];
         let mut used = HashSet::new();
+        let mut assignments = ChannelMap::default();
         let mut conversions = vec![];
         let (mut images, mut requests, mut previews) = (vec![], vec![], vec![]);
         for id in self.ids {
@@ -414,7 +520,14 @@ impl Migration<'_> {
                 continue;
             }
             ids.push(id.clone());
-            let edits = self.changes(&image, &old, &new, &mut used, &mut conversions)?;
+            let edits = self.changes(
+                &image,
+                &old,
+                &new,
+                &mut used,
+                &mut assignments,
+                &mut conversions,
+            )?;
             let mut args = json!({"id":id,"baseHash":image["hash"],"baseLayoutHash":image["layoutHash"],"merge":edits,
                 "note":[{"changelog":"迁移设备绑定，保留原有连线和条件。"}],"dryRun":true});
             let cards = image["graph"]["nodes"].as_array().ok_or(PORT)?;
@@ -480,10 +593,15 @@ impl Migration<'_> {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let batch =
+            batch::Batch::create(hub, "migrate", &paths, &previews.iter().collect::<Vec<_>>())?;
+        result["batch"] = json!(batch.path);
+        eprintln!("Private batch {}", batch.path.display());
         for (index, (id, mut args)) in ids.iter().zip(requests).enumerate() {
             let apply = async {
                 workflow::recheck(client, hub).await?;
                 args["dryRun"] = json!(false);
+                batch.dispatched(index)?;
                 let saved = client.call("mijia_patch_graph", args).await?;
                 if saved["truncated"] == true
                     || saved["dryRun"] == true
@@ -494,9 +612,14 @@ impl Migration<'_> {
                     return Err(Error::Unknown(format!("migration {id}")));
                 }
                 workflow::verify_saved(client, id, hub, &saved).await?;
+                batch.confirmed(index).map_err(|_| {
+                    Error::Partial(format!("migration {id} read back but not recorded"))
+                })?;
                 Ok(())
             };
-            apply.await.map_err(|e| workflow::outcome(&ids, index, e))?;
+            apply
+                .await
+                .map_err(|e| workflow::batch_error(&batch.path, &ids, index, e))?;
         }
         result["undo"] = json!(paths);
         result["executed"] = json!(true);
@@ -550,5 +673,50 @@ mod tests {
             other[k] = v;
             assert!(!compatible(&other, &spec));
         }
+    }
+}
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    fn model(kind: &str, channels: u32) -> Value {
+        let ports=(2..channels+2).map(|n|json!({"serviceName":"switch","name":"on","siid":n,"piid":1,"dtype":"bool","access":["read","write"]})).collect::<Vec<_>>();
+        json!({"urn":format!("urn:miot-spec-v2:device:{kind}:fixture"),"properties":ports})
+    }
+    #[test]
+    fn never_confuse_a_wall_switch_with_an_outlet() {
+        let source = model("switch", 1);
+        let socket = model("outlet", 1);
+        let p = &source["properties"][0];
+        let card = json!({"type":"deviceOutput","cfg":{"urn":source["urn"]}});
+        let h = hint(p, &card).unwrap();
+        assert!(compatible(&socket["properties"][0], &h));
+        assert!(compatible_port(&source, p, &h));
+        assert!(!compatible_port(&socket, &socket["properties"][0], &h));
+        assert!(select(&socket, p, &h, Some(&json!({"siid":2,"piid":1}))).is_err());
+        let mut old = h.clone();
+        old.as_object_mut().unwrap().shift_remove("deviceClass");
+        assert!(select(&socket, p, &old, None).is_err());
+        assert!(select(&source, p, &old, None).is_ok());
+    }
+    #[test]
+    fn repeated_channels_require_an_explicit_bijection() {
+        let multi = model("switch", 3);
+        let p = &multi["properties"][0];
+        let mut h = hint(
+            p,
+            &json!({"type":"deviceOutput","cfg":{"urn":multi["urn"]}}),
+        )
+        .unwrap();
+        assert!(select(&multi, p, &h, None).is_err());
+        assert!(!compatible_port(&multi, p, &h));
+        h["multipleChannels"] = json!(true);
+        assert!(select(&model("switch", 1), p, &h, None).is_err());
+        let target = select(&multi, p, &h, Some(&json!({"siid":3,"piid":1}))).unwrap();
+        assert_eq!(target["siid"], 3);
+        let mut assignments = ChannelMap::default();
+        assignments.bind("a".into(), "c".into()).unwrap();
+        assignments.bind("a".into(), "c".into()).unwrap();
+        assert!(assignments.bind("a".into(), "d".into()).is_err());
+        assert!(assignments.bind("b".into(), "c".into()).is_err());
     }
 }

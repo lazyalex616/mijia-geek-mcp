@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 const CHANGED: Error = Error::Conflict("Geek bridge graph changed");
 const PORT: Error = Error::Conflict("Geek bridge device or property changed");
+pub(super) const FIELDS: &[&str] = &[
+    "readVal1", "readVal2", "readVal3", "readVal4", "readVal5", "readVal6", "readVal7",
+];
 const READ: &[&str] = &["readReq", "readVal", "readAck"];
 const SWITCH: &[&str] = &["onReq", "onAck", "offReq", "offAck"];
 const EVENT: &[&str] = &["eventAt"];
@@ -24,7 +27,11 @@ impl Binding {
             READ
         };
         let extra = if self.writable { SWITCH } else { &[] };
-        primary.iter().chain(extra).copied()
+        primary
+            .iter()
+            .chain(extra)
+            .chain(FIELDS.iter().take(self.extra.len()))
+            .copied()
     }
 
     /// Only device addresses from the private binding, never any tool inputs,
@@ -45,6 +52,30 @@ readDone vset $R.readAck = "{{{{$R.readReq}}}}""#,
                 self.piid.ok_or(PORT)?
             ),
         };
+        if !self.extra.is_empty() {
+            body = format!(
+                "readTrigger vchange $R.readReq > 0 -> readValue\nreadValue getvar {did} {s}/{} $R.readVal -> next1",
+                self.piid.ok_or(PORT)?
+            );
+            for (idx, field) in self.extra.iter().enumerate() {
+                let dest = if idx + 1 == self.extra.len() {
+                    "readDone".to_owned()
+                } else {
+                    format!("next{}", idx + 2)
+                };
+                body.push_str(&format!(
+                    "\nnext{} getvar {did} {}/{} $R.{} -> {dest}",
+                    idx + 1,
+                    field.siid,
+                    field.piid,
+                    FIELDS[idx]
+                ));
+            }
+            body.push_str(
+                r#"
+readDone vset $R.readAck = "{{$R.readReq}}""#,
+            );
+        }
         if self.writable {
             let p = self.piid.ok_or(PORT)?;
             let [high, low] = self
@@ -112,6 +143,14 @@ offDone vset $R.offAck = "{{{{$R.offReq}}}}""#
         Ok(())
     }
     fn check_model(&self, d: &Value) -> Result<()> {
+        for p in &self.extra {
+            let mut other = self.clone();
+            other.extra.clear();
+            other.kind = p.kind;
+            other.siid = p.siid;
+            other.piid = Some(p.piid);
+            other.check_model(d)?;
+        }
         if self.kind == Kind::Event {
             return Ok(());
         }

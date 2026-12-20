@@ -39,12 +39,13 @@ pub(super) fn rehearse(graphs: &[Value], events: &Value) -> Result<Value> {
             continue;
         }
         let nodes = g["nodes"].as_array().ok_or(BAD)?;
+        let hash = simulation::revision(g);
         let ix = WireIndex::new(nodes);
         for n in nodes {
             let mut card = n.clone();
             let name = format!("{prefix}_{}", n["id"].as_str().ok_or(BAD)?);
             card["id"] = json!(name);
-            index.insert(name, json!({"rule":rule,"card":n["id"]}));
+            index.insert(name, json!({"rule":rule,"hash":hash,"card":n["id"]}));
             localize(&mut card["props"], &format!("R{rule}"));
             if let Some(outputs) = card.get_mut("outputs").and_then(Value::as_object_mut) {
                 for wires in outputs.values_mut() {
@@ -68,10 +69,11 @@ pub(super) fn rehearse(graphs: &[Value], events: &Value) -> Result<Value> {
     }
     let mut out = simulation::simulate(&json!({"nodes":net}), events)
         .map_err(|_| Error::Invalid("invalid combined graph or scenario"))?;
-    for k in ["actions", "timeline", "warnings"] {
+    for k in ["actions", "timeline", "warnings", "timers"] {
         for row in out[k].as_array_mut().into_iter().flatten() {
             if let Some(info) = row["node"].as_str().and_then(|id| index.get(id)) {
                 row["rule"] = info["rule"].clone();
+                row["hash"] = info["hash"].clone();
                 row["node"] = info["card"].clone();
             }
         }
@@ -147,7 +149,7 @@ pub(super) async fn suggest(c: &dyn Tools, t: &Value, room: &str) -> Result<Valu
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|p| crate::files::compatible(p, cap))
+                    .filter(|p| crate::files::compatible_port(model, p, cap))
                     .count()
                     == 1
             }) {
@@ -203,6 +205,15 @@ fn isolated_nodes_and_blocked_control() {
     assert_eq!(b["actions"].as_array().unwrap().len(), 0);
     assert_eq!(b["warnings"][0]["code"], "device_offline");
 }
+fn restrict(_path: &Path, _mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_path, std::fs::Permissions::from_mode(_mode))
+            .map_err(|_| Error::Storage("private archive permissions"))?;
+    }
+    Ok(())
+}
 pub(super) async fn archive(src: &mut Source, dir: &Path) -> Result<Value> {
     use std::{
         fs,
@@ -227,13 +238,35 @@ pub(super) async fn archive(src: &mut Source, dir: &Path) -> Result<Value> {
         + 28800)
         / 86400;
     let target = dir.join(format!("day-{day}"));
-    if target.symlink_metadata().is_ok_and(|m| m.is_dir()) && target.join("index.json").is_file() {
+    if target.try_exists().map_err(|_| STORE)? {
+        if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(STORE);
+        }
+        let file = target.join("index.json");
+        let index = read(file.to_str().ok_or(STORE)?)?;
+        if index["day"] != day
+            || !index["versions"].is_object()
+            || !target
+                .join("backup.json")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return Err(STORE);
+        }
+        if index["hubKey"] != analyze::verified_hub(src.service().await?).await? {
+            return Err(Error::Conflict(
+                "archive day already belongs to another hub",
+            ));
+        }
+        restrict(&target, 0o700)?;
+        restrict(&file, 0o600)?;
         return Ok(json!({"alreadySaved":true,"day":day}));
     }
     let stage = tempfile::Builder::new()
         .prefix(".incomplete-")
         .tempdir_in(dir)
         .map_err(|_| STORE)?;
+    restrict(stage.path(), 0o700)?;
     let path = stage.path().join("backup.json");
     let service = src.service().await?;
     let summary = analyze::backup(service, &path).await?;
@@ -245,7 +278,9 @@ pub(super) async fn archive(src: &mut Source, dir: &Path) -> Result<Value> {
     }
     let record =
         json!({"day":day,"timezone":"UTC+08:00","hubKey":snapshot["hubKey"],"versions":files});
-    fs::write(stage.path().join("index.json"), record.to_string()).map_err(|_| STORE)?;
+    let path = stage.path().join("index.json");
+    fs::write(&path, record.to_string()).map_err(|_| STORE)?;
+    restrict(&path, 0o600)?;
     fs::rename(stage.path(), &target).map_err(|_| STORE)?;
     let _ = stage.keep();
     Ok(

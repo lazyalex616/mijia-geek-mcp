@@ -23,6 +23,7 @@ use std::{borrow::Cow, sync::Arc};
 pub struct Handler {
     operations: Arc<tools::Operations>,
     tools: Arc<[Tool]>,
+    principal: Option<http::access::Principal>,
 }
 
 impl Handler {
@@ -30,6 +31,7 @@ impl Handler {
         Ok(Self {
             operations,
             tools: catalog::tools()?,
+            principal: None,
         })
     }
 
@@ -73,12 +75,21 @@ impl ServerHandler for Handler {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if !self.tools.iter().any(|tool| tool.name == request.name) {
+            if let Some(actor) = &self.principal {
+                actor.denied(&request.name);
+            }
             return Err(ErrorData::invalid_params(
                 "Tool unavailable in this profile",
                 None,
             ));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
+        if let Some(actor) = &self.principal {
+            return Ok(actor
+                .call(&self.operations, &request.name, args)
+                .await
+                .into());
+        }
         Ok(self.operations.invoke(&request.name, args).await.into())
     }
 }

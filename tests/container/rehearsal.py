@@ -394,6 +394,16 @@ class Rehearsal:
         if self.prebuilt:
             print(report, end="")
         else:
+            tag=f"mijia-geek-mcp:{version}-{self.arch}"
+            self.docker("tag", self.image, tag)
+            target=ROOT/"target"/"container"
+            target.mkdir(exist_ok=True,parents=True)
+            name=f"mijia-geek-mcp-{version}-docker-{self.arch}.tar.gz"
+            import gzip
+            with gzip.open(target/name,"wb",compresslevel=1) as f:
+                f.write(self.docker("save",tag,timeout=240))
+            sha=hashlib.sha256((target/name).read_bytes()).hexdigest()
+            (target/(name+".sha256")).write_text(f"{sha}  {name}\n",encoding="ascii")
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
                 summary.write(report)
 

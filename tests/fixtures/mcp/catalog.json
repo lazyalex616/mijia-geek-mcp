@@ -151,7 +151,9 @@
               "bridge",
               "network",
               "metrics",
-              "certDoctor"
+              "certDoctor",
+              "journal",
+              "energy"
             ]
           },
           "device": {
@@ -1868,6 +1870,15 @@
           "verifyLayout": {
             "type": "boolean",
             "description": "写入后回读确认坐标已保存（多一次网关往返，默认不做）"
+          },
+          "includeCandidate": {
+            "type": "boolean",
+            "description": "仅用于 dryRun=true，返回通过服务端预检的完整候选规则供本地模拟。"
+          },
+          "expectedCandidate": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "写入前在提交队列内校验预览的 candidateKey。"
           }
         },
         "required": [
@@ -2021,6 +2032,16 @@
             "items": {
               "type": "object"
             }
+          },
+          "candidate": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "预检通过的候选规则，含原生卡片和连线。"
+          },
+          "candidateKey": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "与网关、候选图和新变量绑定的预览指纹。"
           }
         },
         "required": [

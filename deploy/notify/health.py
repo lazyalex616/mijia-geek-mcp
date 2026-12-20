@@ -27,6 +27,7 @@ LABELS = {
     "cooling_weak": "制冷效果需核对",
     "device_offline": "设备持续离线",
     "low_battery": "设备电量低于 20%",
+    "chatter": "设备连续快速开关，请检查重复触发和相反动作",
     "archive": "历史记录异常",
     "automation": "本地自动化异常",
     "other": "其他检查异常",
@@ -43,8 +44,15 @@ def count(value):
 
 def evidence(report, codes):
     """Extract bounded counts. Positive evidence can survive incomplete coverage."""
-    unknown = set()
+    unknown = {"chatter"}
     notes = {}
+    activity = report.get("activity")
+    if isinstance(activity, dict) and count(activity.get("rapidSwitches")):
+        if activity["rapidSwitches"]:
+            codes.add("chatter")
+        if (activity.get("complete") is True and report.get("geekConnected") is True
+                and "hub_offline" not in codes):
+            unknown.discard("chatter")
     battery = report.get("battery")
     unknown.add("low_battery")
     if isinstance(battery, dict) and battery.get("belowPercent") == 20:

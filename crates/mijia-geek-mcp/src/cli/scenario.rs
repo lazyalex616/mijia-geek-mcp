@@ -183,8 +183,13 @@ async fn dispatch(client: &dyn Tools, step: Prepared) -> Result<Value> {
 pub(super) async fn run(client: &dyn Tools, args: &Value) -> Result<Value> {
     let raw = control::load(Path::new(args["file"].as_str().ok_or(BAD)?), false)
         .map_err(Error::Invalid)?;
-    let plan = parse(&raw)?;
-    let execute = args["execute"] == true;
+    evaluate(client, &raw, args["execute"] == true).await
+}
+pub(super) async fn validate(client: &dyn Tools, plan: &Value) -> Result<Value> {
+    evaluate(client, &plan.to_string(), false).await
+}
+async fn evaluate(client: &dyn Tools, raw: &str, execute: bool) -> Result<Value> {
+    let plan = parse(raw)?;
     let start = Instant::now();
     let mut prepared = vec![];
     let mut previews = vec![];

@@ -632,6 +632,11 @@ async fn health_report(client: &dyn Tools) -> Result<Value> {
         Value::Null
     };
     h["battery"] = battery_report(&battery);
+    if h["history"] == true
+        && let Ok(counts) = super::studio::journal::check_activity(client).await
+    {
+        h["activity"] = counts;
+    }
     h["offline"] = offline_report(&h, &audit);
     Ok(h)
 }

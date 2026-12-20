@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 pub struct Gateway {
+    pub history: (u32, u32),
+    pub activity: bool,
     pub network: mijia_gateway::network::Policy,
     pub bridge: Option<String>,
     pub automation: (Option<String>, Option<String>),
@@ -164,7 +166,24 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
     } else {
         reader
     };
+    let days = env("OH_MY_SAGE_HISTORY_DAYS")
+        .map_or(Ok(0), |s| s.parse::<u32>())
+        .ok()
+        .filter(|n| *n <= 365)
+        .ok_or("invalid OH_MY_SAGE_HISTORY_DAYS")?;
+    let rows = env("OH_MY_SAGE_HISTORY_MAX_ROWS")
+        .map_or(Ok(200_000), |s| s.parse::<u32>())
+        .ok()
+        .filter(|n| (1000..=1_000_000).contains(n))
+        .ok_or("invalid OH_MY_SAGE_HISTORY_MAX_ROWS")?;
+    let activity = match env("MIJIA_ACTIVITY_LOG").as_deref() {
+        None | Some("0") => false,
+        Some("1") if days > 0 => true,
+        _ => return Err("MIJIA_ACTIVITY_LOG requires 0 or 1 and enabled history"),
+    };
     let gateway = Gateway {
+        activity,
+        history: (days, rows),
         network: mijia_gateway::network::Policy::parse(&env)?,
         bridge: env("MIJIA_BRIDGE_FILE"),
         automation: (env("MIJIA_AUTOMATION_FILE"), env("MIJIA_TRUSTED_HUB_DID")),
@@ -200,6 +219,11 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MIJIA_AUTO_LOGIN"
                 | "MIJIA_ACCOUNT_FILE"
                 | "MIJIA_BRIDGE_FILE"
+                | "MIJIA_ACCESS_DIR"
+                | "MIJIA_LOCAL_API"
+                | "MIJIA_ACTIVITY_LOG"
+                | "OH_MY_SAGE_HISTORY_DAYS"
+                | "OH_MY_SAGE_HISTORY_MAX_ROWS"
                 | "MIJIA_STRICT_LOCAL"
                 | "MIJIA_ALLOW_LOGIN"
                 | "MIJIA_ALLOW_MODELS"
@@ -329,6 +353,11 @@ mod tests {
                 | "MIJIA_CAMERA_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
                 | "MIJIA_BRIDGE_FILE"
+                | "MIJIA_ACCESS_DIR"
+                | "MIJIA_LOCAL_API"
+                | "MIJIA_ACTIVITY_LOG"
+                | "OH_MY_SAGE_HISTORY_DAYS"
+                | "OH_MY_SAGE_HISTORY_MAX_ROWS"
                 | "MIJIA_STRICT_LOCAL"
                 | "MIJIA_ALLOW_LOGIN"
                 | "MIJIA_ALLOW_MODELS"
@@ -422,6 +451,19 @@ mod tests {
         }
         std::fs::write(path, format!("{base}MIJIA_CAMERA_DID=101")).unwrap();
         assert!(parse(&args, env).is_err());
+    }
+
+    #[test]
+    fn activity_settings_use_only_the_selected_service_file() {
+        let input = "MCP_HTTP_HOST=127.0.0.1\nMCP_HTTP_PORT=3790\nMIJIA_ACTIVITY_LOG=1\nOH_MY_SAGE_HISTORY_DAYS=7\nOH_MY_SAGE_HISTORY_MAX_ROWS=12345";
+        let settings = service_settings(input).unwrap();
+        let Command::Http(_, g) = server(true, |k| settings.get(k).map(|s| s.to_string())).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(g.history, (7, 12345));
+        assert!(g.activity);
+        assert!(server(true, |k| (k == "MIJIA_ACTIVITY_LOG").then(|| "1".into())).is_err());
     }
 
     #[test]

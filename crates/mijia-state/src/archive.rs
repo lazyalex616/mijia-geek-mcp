@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::atomic;
 
+mod timeline;
 const DAY: u64 = 86_400_000;
 const CHECKPOINT_MS: u64 = 5 * 60_000;
 const QUERY_CAP: usize = 32_768;
@@ -39,7 +40,10 @@ pub(crate) fn configured(root: PathBuf) -> Option<Arc<dyn Archive>> {
             .filter(|n| (1000..=1_000_000).contains(n))
             .unwrap_or(0)
     });
-    Some(Arc::new(Database::new(root, days, rows)))
+    scoped(root, days, rows)
+}
+pub(crate) fn scoped(root: PathBuf, days: u32, rows: u32) -> Option<Arc<dyn Archive>> {
+    (days > 0).then(|| Arc::new(Database::new(root, days, rows)) as Arc<dyn Archive>)
 }
 
 struct Database {
@@ -110,6 +114,12 @@ fn open(root: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS device_window ON samples(hub,did,stamp);
         CREATE INDEX IF NOT EXISTS last_port ON samples(hub,did,siid,piid,stamp);
         CREATE INDEX IF NOT EXISTS expiry ON samples(stamp);
+        CREATE TABLE IF NOT EXISTS activity(
+            seq INTEGER PRIMARY KEY, hub BLOB NOT NULL, stamp INTEGER NOT NULL,
+            body TEXT NOT NULL, UNIQUE(hub,stamp,body)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS activity_time ON activity(stamp);
+        CREATE INDEX IF NOT EXISTS sample_time ON samples(hub,stamp);
         CREATE TABLE IF NOT EXISTS cutoffs(
             hub BLOB PRIMARY KEY, evicted INTEGER NOT NULL
         ) STRICT;
@@ -165,6 +175,12 @@ impl Database {
 }
 
 impl Archive for Database {
+    fn record_events(&self, hub: HubIdentity, rows: Vec<Value>, now: u64) -> Result<()> {
+        self.add_events(hub, rows, now)
+    }
+    fn timeline(&self, hub: HubIdentity, args: &Value, now: u64) -> Result<Value> {
+        self.window(hub, args, now)
+    }
     fn append(&self, hub: HubIdentity, rows: Vec<ArchivedPoint>, now: u64) -> Result<()> {
         let cutoff = self.cutoff(now);
         self.run(|db| {

@@ -627,3 +627,19 @@ fn wall_channel_grant_never_matches_a_plug_with_switch_service() {
         );
     }
 }
+#[test]
+fn multiple_reads_use_one_ack_and_no_output_cards() {
+    let mut d = Value::Object(mijia_service::inventory::normalize(&definition()).unwrap());
+    d["did"] = json!("fixture1");
+    d["urn"] = json!(URN);
+    let first = bridge_template(&d, "light", 2, 1, true, None).unwrap();
+    let second = bridge_template(&d, "temperature", 3, 1001, false, None).unwrap();
+    let group = bridge_collection(&d, &[first.clone(), second]).unwrap();
+    assert_eq!(group["binding"]["writable"], false);
+    assert_eq!(group["variables"].as_array().unwrap().len(), 4);
+    let text = group["template"].as_str().unwrap();
+    assert_eq!(text.matches(" getvar ").count(), 2);
+    assert_eq!(text.matches(" set ").count(), 0);
+    assert_eq!(text.matches("readAck").count(), 1);
+    assert!(bridge_collection(&d, &[first.clone(), first]).is_err());
+}
