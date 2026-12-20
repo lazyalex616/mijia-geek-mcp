@@ -59,6 +59,13 @@ fn args_untrusted_bridge(args: &Value, data: &Value) -> bool {
     if args["execute"] != true {
         return item["status"] != "preview";
     }
+    if item["name"] != args["bridge"]["name"] || item["op"] != args["bridge"]["op"] {
+        return true;
+    }
+    if args["bridge"]["op"] == "reset" {
+        return !matches!(item["status"].as_str(), Some("reset" | "unchanged"))
+            || item["actual"] != 0;
+    }
     if args["bridge"]["op"] == "refresh" {
         return item["status"] != "sampled" || item["actual"].is_null();
     }
@@ -274,7 +281,7 @@ impl Command {
                 }
                 Task::Local
             }
-            ("bridge", ["refresh", n] | ["set", n, _]) => {
+            ("bridge", ["refresh" | "reset", n] | ["set", n, _]) => {
                 let mut cmd = json!({"op":names[0],"name":n});
                 if let Some(v) = names.get(2) {
                     cmd["value"] = match *v {

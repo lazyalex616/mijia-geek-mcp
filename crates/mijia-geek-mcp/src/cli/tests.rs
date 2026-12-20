@@ -9,6 +9,28 @@ fn parse(args: &[&str]) -> Parsed<Command> {
 }
 
 #[test]
+fn bridge_commands_are_explicit_and_validate_receipts() {
+    let preview = parse(&["bridge", "reset", "Desk"]).unwrap();
+    assert_eq!(
+        preview.args,
+        json!({"bridge":{"name":"Desk","op":"reset"},"execute":false})
+    );
+    for bad in [
+        &["bridge", "reset", "Desk", "off"][..],
+        &["bridge", "status", "Desk", "--execute"],
+        &["bridge", "refresh", "Desk", "--dry-run", "--execute"],
+    ] {
+        assert!(parse(bad).is_err())
+    }
+    let req = parse(&["bridge", "reset", "Desk", "--execute"])
+        .unwrap()
+        .args;
+    let mut report = json!({"complete":true,"execute":true,"transport":"geek_bridge","items":[{"name":"Desk","op":"reset","actual":0,"status":"reset"}]});
+    assert!(!args_untrusted_bridge(&req, &report));
+    report["items"][0]["name"] = json!("Other");
+    assert!(args_untrusted_bridge(&req, &report));
+}
+#[test]
 fn strict_options_prevent_accidental_writes_and_invalid_filters() {
     for input in [
         &["batch", r#"{"items":[],"execute":true}"#][..],

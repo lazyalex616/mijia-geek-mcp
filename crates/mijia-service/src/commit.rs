@@ -949,9 +949,21 @@ impl Coordinator {
         graph: &GraphId,
         pin: &mijia_rules::ContentRevision,
         request: &str,
+        expected: (u64, u64),
         stamp: u64,
     ) -> Result<()> {
-        if !matches!(request, "readReq" | "onReq" | "offReq") || stamp == 0 {
+        let ack = match request {
+            "readReq" => "readAck",
+            "onReq" => "onAck",
+            "offReq" => "offAck",
+            _ => return Err(Error::Invalid("bridge pulse")),
+        };
+        // A pending device request may never be erased. Only the dedicated
+        // read slot accepts explicit maintenance of an unmatched request.
+        if (stamp == 0 && (expected.0 == 0 || (request != "readReq" && expected.0 != expected.1)))
+            || (stamp != 0
+                && (expected.0 != 0 || stamp <= expected.1 || stamp > 9_007_199_254_740_991))
+        {
             return Err(Error::Invalid("bridge pulse"));
         }
         let _slot = self
@@ -966,11 +978,30 @@ impl Coordinator {
         if !current.enabled() || current.revisions()?.hash != *pin {
             return Err(Error::Conflict("bridge rule disabled or edited"));
         }
-        if self
-            .clock
-            .millis()
-            .checked_sub(stamp)
-            .is_none_or(|age| age > 3000)
+        let scope = graph.scope();
+        for (slot, expected_value) in [(request, expected.0), (ack, expected.1)] {
+            let row = self
+                .hub()?
+                .read(
+                    crate::ports::ReadMethod::GetVarValue,
+                    json!({"scope":scope,"id":slot}),
+                    READ_TIMEOUT,
+                )
+                .await?;
+            if row.get("scope").is_some_and(|s| s != scope.as_str())
+                || row.get("id").is_some_and(|k| k != slot)
+                || !(row["value"] == expected_value
+                    || row["value"].as_str() == Some(expected_value.to_string().as_str()))
+            {
+                return Err(Error::Conflict("bridge request changed while queued"));
+            }
+        }
+        if stamp != 0
+            && self
+                .clock
+                .millis()
+                .checked_sub(stamp)
+                .is_none_or(|age| age > 3000)
         {
             return Err(Error::NotSent("stale bridge pulse"));
         }

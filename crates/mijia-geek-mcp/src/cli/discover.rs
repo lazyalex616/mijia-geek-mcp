@@ -52,6 +52,15 @@ const ENTRIES: &[Entry] = &[
         None,
     ),
     entry(
+        "bridge reset",
+        "NAME",
+        &[],
+        "device",
+        "Clear only a stalled read marker after independent inspection",
+        "bridge reset Study",
+        Some("mijia_control"),
+    ),
+    entry(
         "bridge refresh",
         "NAME",
         &[],

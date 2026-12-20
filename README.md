@@ -53,6 +53,10 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
 
+## 0.8.2 首次 Rust 发布
+
+包含 0.8.0 的全部功能、摄像机变焦的连续两次回读和极客版备用通道的重复触发修复。变量卡片依赖条件从假变为真。每次发新请求前复核复位状态，控制回执不明时停止，不重发。仅对核实过的挂起读请求使用 `mijia bridge reset NAME --execute`。
+
 ## 0.8.0 用自然语言维护极客版规则
 
 可以先让 Agent 尝试“找出所有控制客厅灯的规则，说明每条规则在什么情况下开灯，先不修改”。确认目标以后，再指定需要调整的条件和必须保留的行为。检查预览中的卡片、连线、条件和备注，写入完成后以网关回读为准。遇到超时，先看最新状态，不能自动重发。

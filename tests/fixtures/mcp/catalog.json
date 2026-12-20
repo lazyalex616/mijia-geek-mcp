@@ -5871,7 +5871,8 @@
               "op": {
                 "enum": [
                   "set",
-                  "refresh"
+                  "refresh",
+                  "reset"
                 ]
               },
               "value": {

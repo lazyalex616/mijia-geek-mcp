@@ -99,12 +99,37 @@ The service checks the graph's enabled state and revisions under the shared
 writer lock, but edits from other clients are outside that lock. Do not edit
 bridge rules during a request.
 
+Each request must produce a **false-to-true** transition of the local
+`> 0` card. Successive positive values alone may not trigger the card.
+Before a new explicitly requested operation, a previously acknowledged
+request is deasserted with zero. The bridge checks both the request and
+acknowledgement, waits 150 ms and checks again. The request must stay at
+zero and the previous acknowledgement must remain unchanged. Only then
+can the bridge set a new timestamp, strictly newer than the old receipt.
+An interrupted cycle with a zero request and a nonzero acknowledgement
+is a reset state. No cached value is reported as fresh in that state.
+Recovery never replays the previous pulse.
+
 A `mismatch` or `uncertain` result requires inspection. No command is
 automatically retried, reversed, or sent over another route. A pending
-request with an unmatched acknowledgement prevents another pulse of the
-same request. Inspect the matching graph, variables and actual device.
-Never edit acknowledgement values to simulate success. If needed, disable
-the affected rule, preserve its state for review and re-enroll separately.
+positive request with an unmatched acknowledgement blocks another pulse.
+Inspect the matching graph, variables and actual device. After confirming
+that a failed read has settled, an operator may explicitly clear the
+**read request only**. The reset uses the same enrolled identity, graph
+revision and exact wiring checks as the request. First preview the reset.
+
+```sh
+mijia bridge reset room --dry-run
+mijia bridge reset room --execute
+mijia bridge status room
+```
+
+Reset sets only `readReq` to zero. It preserves `readAck` and all command
+slots. It cannot serve as a sample or an acknowledgement. A later refresh
+is a separate explicit request. A control request missing its receipt
+cannot be cleared this way. Never edit acknowledgement values to simulate
+success. If needed, disable the affected rule, preserve its state for
+review and re-enroll separately.
 For rollback remove the optional policy setting and mount, then restore
 the prior image. Keep previously active rules and the credential mounts
 unchanged. Review any new bridge rule before retiring it.

@@ -98,10 +98,60 @@ impl Binding {
     }
     async fn settled(&self, session: &Connected, prefix: &str) -> Result<u64> {
         let (req, ack) = self.pair(session, prefix).await?;
-        if req != ack {
+        if req != 0 && req != ack {
             return Err(Error::Conflict("pending Geek bridge request"));
         }
         Ok(req)
+    }
+    // Positive -> positive updates may never generate an edge. Zero can
+    // only deassert these fixed (> 0, preload=false) templates. It must not
+    // change the acknowledgement, even after restart or a delayed card.
+    async fn reset_edge(
+        &self,
+        ops: &Operations,
+        session: &Arc<Connected>,
+        prefix: &str,
+        maintenance: bool,
+    ) -> Result<(u64, bool)> {
+        let prior = self.pair(session, prefix).await?;
+        if prior.0 != 0 && prior.0 != prior.1 && !(maintenance && prefix == "read") {
+            return Err(Error::Conflict("pending Geek bridge request"));
+        }
+        if prior.0 != 0 {
+            if !ops.bridge.policy().await?.bindings.contains(self) {
+                return Err(Error::NotSent("bridge grant withdrawn"));
+            }
+            ops.check_bridge_session(session)?;
+            session
+                .writer
+                .request_bridge(&self.graph, &self.hash, &format!("{prefix}Req"), prior, 0)
+                .await?;
+        }
+        if prior != (0, 0) || maintenance {
+            for n in 0..2 {
+                if n == 1 {
+                    sleep(Duration::from_millis(150)).await;
+                }
+                ops.check_bridge_session(session)?;
+                if self.pair(session, prefix).await? != (0, prior.1) {
+                    return Err(Error::Conflict("bridge reset interrupted"));
+                }
+            }
+        }
+        Ok((prior.1, prior.0 != 0))
+    }
+    async fn reset_read(
+        &self,
+        ops: &Operations,
+        session: &Arc<Connected>,
+        row: &mut Value,
+    ) -> Result<&'static str> {
+        let (_, changed) = self.reset_edge(ops, session, "read", true).await?;
+        ops.check_bridge_binding(session, self).await?;
+        row["actual"] = json!(0);
+        row["resetVariable"] = json!("readReq");
+        row["ackPreserved"] = json!(true);
+        Ok(if changed { "reset" } else { "unchanged" })
     }
     async fn sample(&self, session: &Connected, expected: u64) -> Result<Value> {
         let value = scalar(self.kind, self.variable(session, "readVal").await?)?;
@@ -122,7 +172,15 @@ impl Binding {
             if self.writable {
                 tokio::try_join!(self.settled(session, "on"), self.settled(session, "off"))?;
             }
-            let req = self.settled(session, "read").await?;
+            let (req, ack) = self.pair(session, "read").await?;
+            if req != 0 && req != ack {
+                row["ready"] = json!(false);
+                row["status"] = json!("read_pending");
+                row["resetRequired"] = json!(true);
+                row["fresh"] = json!(false);
+                return Ok(row);
+            }
+            row["readReset"] = json!(req == 0 && ack != 0);
             if req > 0 {
                 row["value"] = self.sample(session, req).await?
             }
@@ -132,7 +190,9 @@ impl Binding {
         let age = ops.clock.millis().checked_sub(stamp).filter(|_| stamp > 0);
         let fresh = age.is_some_and(|n| n <= MAX_AGE);
         row["ready"] = json!(true);
-        row["status"] = json!(if stamp == 0 {
+        row["status"] = json!(if row["readReset"] == true {
+            "reset"
+        } else if stamp == 0 {
             "never_sampled"
         } else if fresh {
             "sampled"
@@ -148,12 +208,15 @@ impl Binding {
     // A nonce is the NAS request time in milliseconds. The downstream
     // completion card must echo that exact value in this graph's scope.
     async fn pulse(&self, ops: &Operations, session: &Arc<Connected>, prefix: &str) -> Result<u64> {
+        let (last, _) = self.reset_edge(ops, session, prefix, false).await?;
         // Recheck the exact grant before each side effect. If permission was
         // withdrawn during the preflight, never dispatch the device write.
         if !ops.bridge.policy().await?.bindings.contains(self) {
             return Err(Error::NotSent("bridge grant withdrawn"));
         }
-        let last = self.settled(session, prefix).await?;
+        if self.pair(session, prefix).await? != (0, last) {
+            return Err(PROTOCOL);
+        }
         let now = ops.clock.millis();
         if now <= last || now > 9_007_199_254_740_991 {
             return Err(Error::Conflict("bridge request clock"));
@@ -161,7 +224,13 @@ impl Binding {
         ops.check_bridge_session(session)?;
         session
             .writer
-            .request_bridge(&self.graph, &self.hash, &format!("{prefix}Req"), now)
+            .request_bridge(
+                &self.graph,
+                &self.hash,
+                &format!("{prefix}Req"),
+                (0, last),
+                now,
+            )
             .await?;
         timeout(Duration::from_secs(5), async {
             loop {
@@ -316,7 +385,7 @@ impl Operations {
             _ => return Err(BAD),
         };
         let target = match (request["op"].as_str(), request.get("value")) {
-            (Some("refresh"), None) => None,
+            (Some("refresh" | "reset"), None) => None,
             (Some("set"), Some(Value::Bool(v))) => Some(*v),
             _ => return Err(BAD),
         };
@@ -344,7 +413,10 @@ impl Operations {
         if target.is_some() {
             tokio::try_join!(b.settled(&session, "on"), b.settled(&session, "off"))?;
         }
-        b.settled(&session, "read").await?;
+        let reset = request["op"] == "reset";
+        if !reset {
+            b.settled(&session, "read").await?;
+        }
         self.check_bridge_session(&session)?;
         let mut row = b.summary();
         row["op"] = request["op"].clone();
@@ -352,10 +424,13 @@ impl Operations {
             row["value"] = json!(v)
         }
         let status = if execute {
-            let result = timeout(
-                Duration::from_secs(50),
-                b.run(self, &session, target, &mut row),
-            )
+            let result = timeout(Duration::from_secs(50), async {
+                if reset {
+                    b.reset_read(self, &session, &mut row).await
+                } else {
+                    b.run(self, &session, target, &mut row).await
+                }
+            })
             .await;
             if target.is_some() {
                 session.telemetry.invalidate_device(&b.did)
@@ -371,7 +446,10 @@ impl Operations {
             "preview"
         };
         row["status"] = json!(status);
-        let complete = matches!(status, "unchanged" | "verified" | "preview" | "sampled");
+        let complete = matches!(
+            status,
+            "unchanged" | "verified" | "preview" | "sampled" | "reset"
+        );
         Ok(
             json!({"transport":VIA,"localOnly":true,"execute":execute,"count":1,"items":[row],"complete":complete}),
         )

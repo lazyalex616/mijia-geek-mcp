@@ -152,10 +152,22 @@ impl Hub for Peer {
             assert_eq!(args["scope"], "Rdemo");
             let id = args["id"].as_str().unwrap();
             let mut values = self.values.lock().unwrap();
-            self.writes.lock().unwrap().push(id.into());
             let stamp = &args["value"];
+            let was_low = values[id] == 0;
             assert_ne!(stamp, &values[id]);
             values[id] = stamp.clone();
+            if stamp == 0 {
+                self.writes.lock().unwrap().push(format!("{id}=0"));
+                if self.scenario == "reset_race" {
+                    values["readAck"] = json!(14);
+                }
+                return Ok(json!({}));
+            }
+            self.writes.lock().unwrap().push(id.into());
+            // This gateway emits only false -> true transitions.
+            if !was_low {
+                return Ok(json!({}));
+            }
             match id {
                 "readReq" => {
                     values["readVal"] = if self.scenario == "temperature" {
@@ -327,7 +339,14 @@ async fn direct_legacy_bridge_reads_and_controls_without_an_mips_reader() {
     assert_eq!(reply["items"][0]["actual"], true);
     assert_eq!(
         *f.peer.writes.lock().unwrap(),
-        ["readReq", "readReq", "onReq", "readReq"]
+        [
+            "readReq",
+            "readReq=0",
+            "readReq",
+            "onReq",
+            "readReq=0",
+            "readReq"
+        ]
     );
     assert_eq!(f.peer.pending.lock().unwrap().as_object().unwrap().len(), 0);
     let row = f.ops.bridge_status(&json!({})).await.unwrap();
@@ -372,7 +391,7 @@ async fn failed_verification_never_actuates_or_replays() {
             "edited" => assert!(sent.is_empty()),
             "lost_read" => assert_eq!(sent, ["readReq"]),
             "lost_control" => assert_eq!(sent, ["readReq", "onReq"]),
-            "mismatch" => assert_eq!(sent, ["readReq", "onReq", "readReq"]),
+            "mismatch" => assert_eq!(sent, ["readReq", "onReq", "readReq=0", "readReq"]),
             _ => unreachable!(),
         }
     }
@@ -453,5 +472,116 @@ async fn status_and_tool_previews_cannot_trigger_or_route_generic_pulses() {
         sample.structured_content.unwrap()["items"][0]["actual"],
         false
     );
+    assert_eq!(*f.peer.writes.lock().unwrap(), ["readReq"]);
+}
+
+fn read_command(op: &str) -> Value {
+    json!({"bridge":{"name":"test","op":op},"execute":true})
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_positive_commands_require_falling_edge_but_never_replay() {
+    let f = fixture(Kind::Light, "good");
+    for desired in [true, false, true, false] {
+        let reply = f.ops.bridge_command(&set(desired)).await.unwrap();
+        assert_eq!(reply["items"][0]["status"], "verified", "{reply}");
+        assert_eq!(reply["items"][0]["actual"], desired);
+    }
+    let log = f.peer.writes.lock().unwrap();
+    for key in ["onReq", "offReq"] {
+        assert_eq!(log.iter().filter(|s| *s == key).count(), 2);
+        assert_eq!(log.iter().filter(|s| **s == format!("{key}=0")).count(), 1);
+    }
+    assert_eq!(log.iter().filter(|s| *s == "readReq").count(), 8);
+    assert_eq!(log.iter().filter(|s| *s == "readReq=0").count(), 7);
+}
+#[tokio::test(start_paused = true)]
+async fn explicit_reset_repairs_read_request_preserves_old_ack_never_uses_old_value() {
+    let f = fixture(Kind::Temperature, "temperature");
+    {
+        let mut v = f.peer.values.lock().unwrap();
+        v["readVal"] = json!(80);
+        v["readReq"] = json!(19);
+        v["readAck"] = json!(15);
+    }
+    assert!(
+        f.ops
+            .bridge_command(&read_command("refresh"))
+            .await
+            .is_err()
+    );
+    let view = f.ops.bridge_status(&json!({})).await.unwrap();
+    assert_eq!(view["bindings"][0]["status"], "read_pending");
+    let mut preview = read_command("reset");
+    preview["execute"] = json!(false);
+    assert_eq!(
+        f.ops.bridge_command(&preview).await.unwrap()["items"][0]["status"],
+        "preview"
+    );
+    assert!(f.peer.writes.lock().unwrap().is_empty());
+    let result = f.ops.bridge_command(&read_command("reset")).await.unwrap();
+    assert_eq!(result["items"][0]["status"], "reset");
+    assert_eq!(result["items"][0]["actual"], 0);
+    assert_eq!(f.peer.values.lock().unwrap()["readAck"], 15);
+    let view = f.ops.bridge_status(&json!({})).await.unwrap();
+    assert_eq!(view["bindings"][0]["status"], "reset");
+    assert!(view["bindings"][0].get("value").is_none());
+    assert_eq!(view["bindings"][0]["fresh"], false);
+    assert_eq!(
+        f.ops.bridge_command(&read_command("reset")).await.unwrap()["items"][0]["status"],
+        "unchanged"
+    );
+    let refreshed = f
+        .ops
+        .bridge_command(&read_command("refresh"))
+        .await
+        .unwrap();
+    assert_eq!(refreshed["items"][0]["actual"], 21.5);
+    assert_eq!(*f.peer.writes.lock().unwrap(), ["readReq=0", "readReq"]);
+}
+#[tokio::test(start_paused = true)]
+async fn interrupted_reset_cannot_become_a_receipt_or_clear_a_control() {
+    let f = fixture(Kind::Light, "reset_race");
+    {
+        let mut v = f.peer.values.lock().unwrap();
+        v["readReq"] = json!(15);
+        v["readAck"] = json!(15);
+    }
+    let result = f.ops.bridge_command(&set(true)).await.unwrap();
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["items"][0]["status"], "uncertain");
+    assert_eq!(*f.peer.writes.lock().unwrap(), ["readReq=0"]);
+
+    let f = fixture(Kind::Light, "good");
+    f.peer.values.lock().unwrap()["onReq"] = json!(999);
+    assert!(f.ops.bridge_command(&set(true)).await.is_err());
+    let mut extra = read_command("reset");
+    extra["bridge"]["id"] = json!("onReq");
+    assert!(f.ops.bridge_command(&extra).await.is_err());
+    let response = f.ops.bridge_command(&read_command("reset")).await.unwrap();
+    assert_eq!(response["items"][0]["status"], "unchanged");
+    assert!(f.peer.writes.lock().unwrap().is_empty());
+    assert_eq!(f.peer.values.lock().unwrap()["onReq"], 999);
+    assert_eq!(f.peer.values.lock().unwrap()["onAck"], 0);
+    let grant = &parse(&policy(Kind::Light)).bindings[0];
+    assert!(
+        f.ops
+            .connected()
+            .unwrap()
+            .writer
+            .request_bridge(&grant.graph, &grant.hash, "onReq", (999, 0), 0)
+            .await
+            .is_err()
+    );
+}
+#[tokio::test(start_paused = true)]
+async fn zero_after_interruption_must_not_accept_a_stale_ack() {
+    let f = fixture(Kind::Light, "lost_read");
+    f.peer.values.lock().unwrap()["readAck"] = json!(10);
+    f.peer.values.lock().unwrap()["readVal"] = json!(1);
+    let res = f.ops.bridge_command(&set(true)).await.unwrap();
+    assert_eq!(res["complete"], false);
+    assert_eq!(res["items"][0]["status"], "uncertain");
+    assert!(!f.peer.current.load(Relaxed));
     assert_eq!(*f.peer.writes.lock().unwrap(), ["readReq"]);
 }
