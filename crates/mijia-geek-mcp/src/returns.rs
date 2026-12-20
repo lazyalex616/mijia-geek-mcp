@@ -90,7 +90,58 @@ struct MeterReading {
     local_rate: Option<u64>,
     frozen: bool,
     last_block: Option<Instant>,
+    last_viewing: Option<Instant>,
+    last_unknown: Option<Instant>,
     tentative: bool,
+}
+
+impl MeterReading {
+    fn viewing(&self) -> bool {
+        self.wan == State::Viewing || self.wifi == State::Viewing
+    }
+    fn unknown(&self) -> bool {
+        self.wan == State::Unknown || self.wifi == State::Unknown || self.frozen
+    }
+    fn update_edges(
+        &mut self,
+        previous: Self,
+        now: Instant,
+        wan_end: Option<Instant>,
+        wifi_end: Option<Instant>,
+    ) {
+        self.last_block = previous
+            .last_block
+            .max(edge(previous.wan, self.wan, wan_end, now))
+            .max(edge(previous.wifi, self.wifi, wifi_end, now));
+        // Remember interruptions even between two motor polls. A pending
+        // WAN burst cannot by itself qualify a gap for recovery.
+        self.last_unknown = if self.unknown() {
+            Some(now)
+        } else {
+            previous.last_unknown
+        };
+        self.last_viewing = if self.unknown() || self.tentative {
+            None
+        } else if self.viewing() {
+            Some(now)
+        } else {
+            previous.last_viewing
+        };
+    }
+    fn released_after(&self, before: Instant) -> Option<Instant> {
+        if self.viewing()
+            || self.unknown()
+            || self.tentative
+            || self.last_unknown.is_some_and(|at| at >= before)
+            || self.last_viewing? <= before
+        {
+            return None;
+        }
+        // Having observed a real viewer since the last good pose and no
+        // unknown feed, both holds must now have cleared. last_block is the
+        // later of the two release edges, including their verified tails.
+        self.last_block.filter(|at| *at > before)
+    }
 }
 #[derive(Default)]
 struct Meter {
@@ -120,20 +171,6 @@ impl Meter {
             State::Disabled
         };
         let previous = self.reading;
-        let last_block = previous
-            .last_block
-            .max(edge(
-                previous.wan,
-                wan,
-                self.relay.end.confirmed(now, 24),
-                now,
-            ))
-            .max(edge(
-                previous.wifi,
-                wifi,
-                self.local.end.confirmed(now, 18),
-                now,
-            ));
         self.reading = MeterReading {
             wan,
             wifi,
@@ -141,8 +178,14 @@ impl Meter {
             tentative: self.relay.tentative,
             local_rate: self.local.rate,
             frozen: self.local.frozen,
-            last_block,
+            ..MeterReading::default()
         };
+        self.reading.update_edges(
+            previous,
+            now,
+            self.relay.end.confirmed(now, 24),
+            self.local.end.confirmed(now, 18),
+        );
         self.reading
     }
 }
@@ -219,7 +262,8 @@ struct Track {
     meter: MeterReading,
     session: Option<Arc<Channel>>,
     last_pose: Option<PoseRead>,
-    zoom_event: Option<u64>,
+    before_gap: Option<PoseRead>,
+    marker: Option<u64>,
     defer_until: Option<Instant>,
     check_failure: Option<&'static str>,
     skipped_checks: u32,
@@ -236,6 +280,63 @@ struct PoseRead {
     position: (i32, i32),
 }
 impl Track {
+    fn context(
+        &mut self,
+        now: Instant,
+        primary: bool,
+        marker: Option<u64>,
+        index: u8,
+        target: Option<(i32, i32, u8)>,
+    ) {
+        // Consume a zoom notification on first sight, even when a viewer
+        // occupies the slot. Re-reading it after reconnect must not redate it.
+        let changed = self.marker != marker;
+        let invalid = marker.is_none()
+            || target.is_none()
+            || (changed && (primary || self.marker.is_none()))
+            || self
+                .last_pose
+                .or(self.before_gap)
+                .is_some_and(|old| old.index != index || Some(old.target) != target);
+        if invalid {
+            // Door changes and edits to a preset invalidate the old context
+            // even if the original target comes back before the next read.
+            self.last_pose = None;
+            self.before_gap = None;
+        }
+        if invalid || changed {
+            self.quiet.visit(now, Duration::ZERO);
+        }
+        self.marker = marker;
+    }
+
+    fn missing_pose(&mut self) {
+        if let Some(last) = self.last_pose.take() {
+            self.before_gap = self.shared_slots.then_some(last);
+        }
+        self.quiet.hold(true);
+    }
+
+    fn observe_pose(&mut self, pose: PoseRead, zoom: Option<u8>) {
+        let PoseRead {
+            time,
+            position,
+            target,
+            index,
+        } = pose;
+        if self.last_pose.is_none() {
+            let exit = self
+                .before_gap
+                .take()
+                .and_then(|p| self.meter.released_after(p.time));
+            self.quiet
+                .recover(time, position, zoom, target, index, exit);
+        } else {
+            self.quiet.observe(time, position, zoom, target, index);
+        }
+        self.last_pose = Some(pose);
+    }
+
     fn recent(&self, now: Instant, target: (i32, i32, u8), index: u8) -> Option<PoseRead> {
         let last = self.last_pose?;
         let interval = if self.quiet.home() {
@@ -251,9 +352,7 @@ impl Track {
             .then_some(last)
     }
     fn blocked(&self) -> bool {
-        [self.meter.wan, self.meter.wifi]
-            .iter()
-            .any(|s| matches!(s, State::Viewing | State::Unknown))
+        self.meter.viewing() || self.meter.unknown()
     }
     async fn check_traffic(&mut self, meters: &Meters<'_>, did: &str) -> bool {
         let reading = meters.read(did).await;
@@ -421,11 +520,13 @@ impl Watch {
             for (&did, track) in ids.iter().zip(&mut tracks) {
                 let pro = did == self.primary;
                 let index = if pro && stamp == 0 { 2 } else { 1 };
-                let Some(s) = props.get(did) else { continue };
-                let Some(&target) = s.targets.get(&index) else {
+                let event = if pro { Some(stamp) } else { zoom_event(did) };
+                let sample = props.get(did);
+                let target = sample.and_then(|s| s.targets.get(&index)).copied();
+                track.context(Instant::now(), pro, event, index, target);
+                let (Some(s), Some(target)) = (sample, target) else {
                     continue;
                 };
-                let event = zoom_event(did);
                 // The primary camera refused phone video with two active video
                 // paths plus our idle motor connection. Do not reserve a slot.
                 let shared = pro && self.viewers.relay_enabled();
@@ -433,19 +534,23 @@ impl Watch {
                     track.quiet.share_slot();
                     if let Some(last) = track.recent(Instant::now(), target, index) {
                         track.check_traffic(meters, did).await;
-                        self.report.save(
-                            did,
-                            track,
-                            report(track, last.position, target, index, s),
-                        );
-                        continue;
+                        // Even a short visit can move a lens between two
+                        // cached home reads. Yield until the viewer leaves.
+                        if !track.meter.viewing() {
+                            self.report.save(
+                                did,
+                                track,
+                                report(track, last.position, target, index, s),
+                            );
+                            continue;
+                        }
                     }
                 }
                 // Do not compete with a viewer for a new connection. A
                 // working channel can continue reporting motor coordinates.
                 let wait_for_slot = track.session.is_none() && {
                     track.check_traffic(meters, did).await;
-                    track.meter.wifi == State::Viewing || track.meter.wan == State::Viewing
+                    track.meter.viewing()
                 };
                 let pos = if wait_for_slot {
                     None
@@ -453,9 +558,8 @@ impl Watch {
                     track.position(io, did).await
                 };
                 let Some(pos) = pos else {
-                    track.last_pose = None;
                     track.check_traffic(meters, did).await;
-                    track.quiet.visit(Instant::now(), Duration::ZERO);
+                    track.missing_pose();
                     let mut missing = traffic_report(track);
                     missing["status"] = json!("unknown");
                     missing["returnHeld"] = json!(true);
@@ -466,20 +570,16 @@ impl Watch {
                 if shared {
                     track.session = None;
                 }
-                let now = Instant::now();
-                track.last_pose = Some(PoseRead {
-                    time: now,
-                    index,
-                    target,
-                    position: pos,
-                });
-                track.quiet.observe(now, pos, s.zoom, target, index);
-                if event.is_some() && track.zoom_event != event {
-                    // Even a quick zoom and reversal between two reads reprimes the timer.
-                    track.quiet.visit(now, Duration::ZERO);
-                    track.zoom_event = event;
-                }
                 let held = track.check_traffic(meters, did).await;
+                track.observe_pose(
+                    PoseRead {
+                        time: Instant::now(),
+                        index,
+                        target,
+                        position: pos,
+                    },
+                    s.zoom,
+                );
                 if track.skipped_checks != 0
                     && (track.quiet.home() || track.quiet.remaining(Instant::now()) > 0)
                 {
@@ -548,7 +648,7 @@ impl Watch {
                         .save(did, track, report(track, pos, target, index, s));
                     continue;
                 }
-                let Some(expected) = (if pro { Some(stamp) } else { event }) else {
+                let Some(expected) = event else {
                     track.defer_check("markerMissing", Instant::now());
                     continue;
                 };
@@ -582,7 +682,7 @@ impl Watch {
 }
 
 fn needs_refresh(track: &Track, hint: Option<u64>, age: Duration) -> bool {
-    if hint.is_some() && hint != track.zoom_event {
+    if hint.is_some() && hint != track.marker {
         return true;
     }
     let now = Instant::now();
@@ -600,7 +700,7 @@ fn traffic_report(track: &Track) -> Value {
         State::Unknown => "unknown",
         State::Viewing => "likelyViewing",
     };
-    let viewing = track.meter.wan == State::Viewing || track.meter.wifi == State::Viewing;
+    let viewing = track.meter.viewing();
     json!({
         "wanState":name(track.meter.wan),
         "wanBytesPerSecond":track.meter.rates.map(|v|v.0),
@@ -637,20 +737,145 @@ fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: 
 mod tests {
     use super::*;
     fn observe_states(track: &mut Track, wan: State, wifi: State, now: Instant) -> bool {
-        let old = track.meter;
-        let last_block = old
-            .last_block
-            .max(edge(old.wan, wan, None, now))
-            .max(edge(old.wifi, wifi, None, now));
-        track.apply_meter(
-            MeterReading {
-                wan,
-                wifi,
-                last_block,
+        let mut reading = MeterReading {
+            wan,
+            wifi,
+            ..MeterReading::default()
+        };
+        reading.update_edges(track.meter, now, None, None);
+        track.apply_meter(reading, now)
+    }
+
+    fn pose(time: Instant, angle: i32) -> PoseRead {
+        PoseRead {
+            time,
+            target: (40, 50, 10),
+            position: (angle, 50),
+            index: 1,
+        }
+    }
+
+    fn occupied(start: Instant, primary: bool) -> Track {
+        let mut track = Track {
+            shared_slots: true,
+            ..Track::default()
+        };
+        let home = pose(start, 40);
+        track.context(start, primary, Some(1), 1, Some(home.target));
+        observe_states(&mut track, State::Quiet, State::Quiet, start);
+        track.observe_pose(home, (!primary).then_some(10));
+        observe_states(&mut track, State::Viewing, State::Viewing, start + TICK);
+        track.missing_pose();
+        track
+    }
+
+    #[test]
+    fn shared_slot_uses_last_exit_in_either_order_once() {
+        use State::{Quiet, Viewing};
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (primary, delay) in [(true, 22), (false, 70)] {
+            let mut track = occupied(start, primary);
+            let zoom = (!primary).then_some(13);
+            let (wan, wifi) = if primary {
+                (Quiet, Viewing)
+            } else {
+                (Viewing, Quiet)
+            };
+            for i in 20..=135 {
+                assert!(observe_states(&mut track, wan, wifi, at(i)));
+                track.missing_pose();
+                assert_eq!(track.quiet.remaining(at(i)), 90);
+            }
+            // Only at second 136 does the long window confirm that the last
+            // stream ended at second 120. The first viewer left at second 20.
+            let mut reading = MeterReading {
+                wan: Quiet,
+                wifi: Quiet,
                 ..MeterReading::default()
-            },
-            now,
-        )
+            };
+            reading.update_edges(track.meter, at(136), Some(at(120)), Some(at(120)));
+            assert!(!track.apply_meter(reading, at(136)));
+            track.missing_pose();
+            for i in (120 + delay..=210).step_by(2) {
+                let now = at(i);
+                assert!(!observe_states(&mut track, Quiet, Quiet, now));
+                track.observe_pose(pose(now, 45), zoom);
+                assert_eq!(track.quiet.remaining(now), 210 - i);
+                assert_eq!(track.quiet.due(now), i == 210);
+            }
+            // A later failure must never spend the same exit twice.
+            track.missing_pose();
+            track.observe_pose(pose(at(212), 45), zoom);
+            assert_eq!(track.quiet.remaining(at(212)), 90);
+        }
+    }
+
+    #[test]
+    fn marker_seen_during_an_outage_only_restarts_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut track = occupied(start, false);
+        let target = Some(pose(start, 40).target);
+        observe_states(&mut track, State::Quiet, State::Quiet, at(30));
+        for i in 40..=70 {
+            track.context(at(i), false, Some(2), 1, target);
+            track.missing_pose();
+        }
+        for i in 71..=130 {
+            track.context(at(i), false, Some(2), 1, target);
+            observe_states(&mut track, State::Quiet, State::Quiet, at(i));
+            track.observe_pose(pose(at(i), 40), Some(13));
+            assert_eq!(track.quiet.remaining(at(i)), 130 - i);
+            assert_eq!(track.quiet.due(at(i)), i == 130);
+        }
+        track.context(at(131), false, Some(3), 1, target);
+        assert_eq!(track.quiet.remaining(at(131)), 90);
+    }
+
+    #[test]
+    fn recovery_requires_continuous_meter_and_unchanged_context() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let target = Some(pose(start, 40).target);
+        for failure in ["meter", "door", "preset", "marker", "cold", "noView"] {
+            let mut track = occupied(start, true);
+            match failure {
+                "meter" => {
+                    // An interruption between position polls is still visible.
+                    let mut missing = MeterReading {
+                        wan: State::Unknown,
+                        wifi: State::Viewing,
+                        ..MeterReading::default()
+                    };
+                    missing.update_edges(track.meter, at(5), None, None);
+                    track.meter = missing;
+                    observe_states(&mut track, State::Viewing, State::Viewing, at(6));
+                }
+                "door" => track.context(at(5), true, Some(0), 2, target),
+                "preset" => track.context(at(5), true, Some(1), 1, Some((51, 50, 10))),
+                "marker" => track.context(at(5), true, None, 1, target),
+                "cold" => {
+                    track = Track {
+                        meter: track.meter,
+                        shared_slots: true,
+                        ..Track::default()
+                    }
+                }
+                "noView" => {
+                    track.meter = MeterReading {
+                        wan: State::Quiet,
+                        wifi: State::Quiet,
+                        ..MeterReading::default()
+                    }
+                }
+                _ => unreachable!(),
+            }
+            track.context(at(8), true, Some(1), 1, target);
+            observe_states(&mut track, State::Quiet, State::Quiet, at(10));
+            track.observe_pose(pose(at(30), 45), None);
+            assert_eq!(track.quiet.remaining(at(30)), 90, "{failure}");
+        }
     }
     #[test]
     fn wan_release_needs_ninety_seconds_and_does_not_rearm_a_sent_pose() {
@@ -866,7 +1091,7 @@ mod tests {
     #[test]
     fn zoom_notifications_wake_only_the_affected_sampler() {
         let t = Track {
-            zoom_event: Some(123),
+            marker: Some(123),
             ..Track::default()
         };
         assert!(!needs_refresh(&t, Some(123), Duration::ZERO));

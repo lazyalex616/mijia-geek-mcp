@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_secs(90);
+// Even a slow reconnect must leave time for fresh, stable motor samples.
+const MAX_RECOVERY_CREDIT: Duration = Duration::from_secs(70);
 const MAX_GAP: Duration = Duration::from_secs(15);
 const REFRESH_HOME: Duration = Duration::from_secs(31);
 const FRESH: Duration = Duration::from_secs(8);
@@ -83,6 +85,39 @@ impl Quiet {
             last_event: now,
             sent: false,
         });
+    }
+
+    // Only the first real pose after yielding a motor slot can use an exit
+    // timestamp. The new position may differ from the pre-viewing position.
+    // Preserve any newer visit or marker, and never reuse a stale exit.
+    pub(crate) fn recover(
+        &mut self,
+        now: Instant,
+        position: (i32, i32),
+        zoom: Option<u8>,
+        target: (i32, i32, u8),
+        index: u8,
+        exit: Option<Instant>,
+    ) {
+        let since = self.observation.as_ref().and_then(|old| {
+            let exit = exit?;
+            let age = now.checked_duration_since(exit)?;
+            if age > QUIET
+                || old.sampled >= exit
+                || old.last_event > now
+                || old.pose.index != index
+                || old.pose.target != target
+            {
+                return None;
+            }
+            Some(old.since.max(now - age.min(MAX_RECOVERY_CREDIT)))
+        });
+        // Normal pose comparison preserves the sent latch on an unchanged
+        // lens. A gap with no qualified release starts a full new interval.
+        self.observe(now, position, zoom, target, index);
+        if let Some(o) = &mut self.observation {
+            o.since = since.unwrap_or(now);
+        }
     }
 
     pub(crate) fn visit(&mut self, now: Instant, age: Duration) {
@@ -281,6 +316,40 @@ mod tests {
         assert!(q.due(end));
         q.visit(end, Duration::ZERO);
         assert_eq!(q.remaining(end), 90);
+    }
+
+    #[test]
+    fn recovery_credit_is_bounded_and_requires_fresh_stable_readings() {
+        let t = Instant::now();
+        let exit = t + Duration::from_secs(30);
+        for (age, remaining) in [(22, 68), (70, 20), (80, 20), (91, 90)] {
+            let mut q = Quiet::default();
+            q.observe(t, (40, 45), Some(1), TARGET, 1);
+            let now = exit + Duration::from_secs(age);
+            q.recover(now, AWAY, Some(1), TARGET, 1, Some(exit));
+            assert_eq!(q.remaining(now), remaining);
+            assert!(!q.due(now + Duration::from_secs(remaining)));
+            let moved = now + Duration::from_secs(2);
+            q.observe(moved, (46, 45), Some(1), TARGET, 1);
+            assert_eq!(q.remaining(moved), 90);
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_latch_and_later_visit() {
+        let mut q = Quiet::default();
+        let start = Instant::now();
+        hold(&mut q, start);
+        let at = |s| start + Duration::from_secs(s);
+        q.sent();
+        q.visit(at(120), Duration::ZERO);
+        q.recover(at(150), AWAY, Some(1), TARGET, 1, Some(at(110)));
+        assert_eq!(q.remaining(at(150)), 60);
+        for i in (150..=210).step_by(10) {
+            tick(&mut q, at(i));
+            assert!(!q.due(at(i)));
+        }
+        assert!(q.idle(at(210)));
     }
 
     #[test]
