@@ -435,11 +435,13 @@ impl Operations {
         if name == "mijia_climate" {
             return control::climate::run(&session.inventory, reader, args).await;
         }
-        let result = control::control(
+        let zoom = return_signal::HomeZoom(self, &session);
+        let result = control::control_with_zoom(
             &session.inventory,
             &session.preferences().await?,
             reader,
             args,
+            Some(&zoom),
         )
         .await?;
         if args["execute"] == true {

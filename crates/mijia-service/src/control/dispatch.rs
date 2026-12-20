@@ -1,4 +1,4 @@
-//! Exactly one send attempt per authorized address. Never retry a mutation,
+//! Exactly one send attempt per planned value. Never retry a mutation,
 //! including when a readback matches the desired value after a lost reply.
 
 use super::{Address, Inventory, Reader, Step, paired, same_value};
@@ -162,6 +162,77 @@ async fn attempt(
         row["reason"] = json!("readback_unavailable");
         "uncertain"
     }
+}
+
+// The preset selector (10/2) may restore the reported ratio without
+// changing the last explicit 2/21 setpoint. Re-sync only the verified,
+// already visible value. This is never a retry of the user's target.
+pub(super) async fn prepare_zoom(
+    inv: &Inventory,
+    source: &dyn Reader,
+    guard: &dyn super::ZoomHome,
+    step: &Step,
+    row: &mut Value,
+    execute: bool,
+) -> bool {
+    let Address::Property { did, .. } = step.command.address() else {
+        return true;
+    };
+    if !step.confirm_zoom || row["transport"] != "native_mips" {
+        return true;
+    }
+    let Ok(Some((base @ 10..=90, stamp @ 1..))) = guard.home(did, false).await else {
+        return true;
+    };
+    if row["value"] == base {
+        return true;
+    }
+    let mut sync = json!({"value":base,"status":"preview","transport":"native_mips"});
+    if !execute {
+        row["zoomSync"] = sync;
+        return true;
+    }
+    let address = step.command.address().clone();
+    let current = readback(
+        inv,
+        source,
+        &address,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await;
+    if !matches!(current, Some((value,Some("native_mips"))) if value==base) {
+        sync["status"] = json!("skipped");
+        row["zoomSync"] = sync;
+        row["reason"] = json!("zoom_baseline_changed");
+        return false;
+    }
+    let baseline = Step {
+        index: step.index,
+        command: super::Command {
+            address,
+            input: json!(base),
+        },
+        confirm_zoom: true,
+    };
+    let status = attempt(
+        inv,
+        source,
+        baseline,
+        &mut sync,
+        Instant::now() + Duration::from_secs(6),
+    )
+    .await;
+    sync["status"] = json!(status);
+    row["zoomSync"] = sync;
+    if status != "verified" {
+        row["reason"] = json!("zoom_sync_unconfirmed");
+        return false;
+    }
+    if guard.home(did, true).await.ok().flatten() != Some((base, stamp)) {
+        row["reason"] = json!("zoom_context_changed");
+        return false;
+    }
+    true
 }
 
 pub(super) async fn run(

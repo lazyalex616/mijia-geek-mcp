@@ -58,6 +58,75 @@ async fn read_marker(active: &Connected, id: &str) -> std::result::Result<u64, &
     value(&read_bounded(get).await?, id).ok_or("invalidMarker")
 }
 
+/// Only the monitored peer that actually returned to its first preset
+/// qualifies. Neither the target nor the synchronization value comes from
+/// user-supplied context, a saved command or a fixed magnification.
+pub(super) struct HomeZoom<'a>(pub &'a Operations, pub &'a Connected);
+
+fn parked_zoom(v: &Value) -> Option<u64> {
+    let ratio = v["zoomTenths"].as_u64()?;
+    (v["status"] == "ok"
+        && v["activeIndex"] == 1
+        && v["targetIndex"] == 1
+        && v["atTarget"] == true
+        && v["targetZoomTenths"] == ratio
+        && (10..=90).contains(&ratio)
+        && v["positionAgeSeconds"].as_u64()? <= 5
+        && v["wanState"] == "quiet"
+        && v["wifiState"] == "quiet"
+        && v["returnHeld"] == false
+        && v["wanPending"] == false
+        && v["wifiCounterFrozen"] == false)
+        .then_some(ratio)
+}
+
+impl mijia_service::control::ZoomHome for HomeZoom<'_> {
+    fn home<'a>(
+        &'a self,
+        did: &'a str,
+        after_sync: bool,
+    ) -> mijia_service::ports::Operation<'a, Option<(u64, u64)>> {
+        Box::pin(async move {
+            let (ops, active) = (self.0, self.1);
+            let Some(camera) = ops
+                .camera
+                .as_ref()
+                .filter(|c| c.model(did) == Some("xiaomi.camera.083ac1"))
+            else {
+                return Ok(None);
+            };
+            let lease = active.inventory.lease();
+            let Some(id) = lease.hub.identity() else {
+                return Ok(None);
+            };
+            if !ops.return_lease(active, lease.generation, id) {
+                return Ok(None);
+            }
+            let args = json!({"op":"activity"});
+            let (report, returned, zoom_at, ratio) = tokio::join!(
+                active.writer.camera_control(camera, did, &args),
+                read_marker(active, "camZoomReturn"),
+                read_marker(active, ZOOM_AT),
+                read_marker(active, "camZoomRatio")
+            );
+            let (Ok(v), Ok(sent), Ok(at), Ok(value)) = (report, returned, zoom_at, ratio) else {
+                return Ok(None);
+            };
+            // A manual zoom or later edit no longer corresponds to this
+            // preset call. The sync itself can emit another ratio event.
+            if sent == 0
+                || at < sent
+                || (!after_sync && at - sent > 5_000)
+                || parked_zoom(&v) != Some(value)
+                || !ops.return_lease(active, lease.generation, id)
+            {
+                return Ok(None);
+            }
+            Ok(Some((value, sent)))
+        })
+    }
+}
+
 impl Operations {
     fn return_lease(&self, active: &Connected, generation: u64, identity: HubIdentity) -> bool {
         let pinned = active.inventory.lease();
@@ -327,6 +396,33 @@ fn wired(nodes: &[Value], id: &str, did: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_uses_the_bound_preset_only_with_fresh_quiet_reports() {
+        let home = json!({"status":"ok","activeIndex":1,"targetIndex":1,"atTarget":true,
+            "targetZoomTenths":13,"zoomTenths":13,"positionAgeSeconds":1,
+            "wanState":"quiet","wifiState":"quiet","returnHeld":false,"wanPending":false,"wifiCounterFrozen":false});
+        assert_eq!(parked_zoom(&home), Some(13));
+        for (field, changed) in [
+            ("wanState", json!("likelyViewing")),
+            ("wifiState", json!("unknown")),
+            ("activeIndex", json!(2)),
+            ("targetIndex", json!(2)),
+            ("zoomTenths", json!(15)),
+            ("positionAgeSeconds", json!(6)),
+            ("atTarget", json!(false)),
+            ("returnHeld", json!(true)),
+            ("wifiCounterFrozen", json!(true)),
+            ("wanPending", json!(true)),
+            ("status", json!("unknown")),
+        ] {
+            let mut edited = home.clone();
+            edited[field] = changed;
+            assert_eq!(parked_zoom(&edited), None, "{field}");
+            edited.as_object_mut().unwrap().remove(field);
+            assert_eq!(parked_zoom(&edited), None, "missing {field}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn read_errors_do_not_expose_raw_data() {

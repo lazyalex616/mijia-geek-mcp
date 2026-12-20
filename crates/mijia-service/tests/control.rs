@@ -2,7 +2,7 @@
 
 use mijia_service::{
     Error,
-    control::{Address, Command, capabilities, control},
+    control::{Address, Command, ZoomHome, capabilities, control, control_with_zoom},
     inventory::Inventory,
     ports::*,
     telemetry::Reader,
@@ -18,6 +18,7 @@ struct Peer {
     mode: &'static str,
     commands: Mutex<Vec<Value>>,
     readings: Mutex<VecDeque<u8>>,
+    reads_after_writes: Mutex<Vec<usize>>,
 }
 
 const DEVICES: &[(&str, &str)] = &[
@@ -45,6 +46,7 @@ impl Peer {
             mode,
             commands: Mutex::default(),
             readings: Mutex::default(),
+            reads_after_writes: Mutex::default(),
         })
     }
     fn inventory(self: &Arc<Self>) -> Inventory {
@@ -65,6 +67,18 @@ impl Peer {
     }
     fn sends(&self) -> usize {
         self.commands.lock().unwrap().len()
+    }
+
+    async fn guarded(self: &Arc<Self>, args: Value, guard: Option<&dyn ZoomHome>) -> Value {
+        control_with_zoom(
+            &self.inventory(),
+            &json!({}),
+            Some(self.as_ref()),
+            &args,
+            guard,
+        )
+        .await
+        .unwrap()
     }
 }
 
@@ -345,20 +359,30 @@ impl Reader for Peer {
                             "native_mips"
                         });
                     }
-                    let last = self.commands.lock().unwrap().last().unwrap().clone();
-                    for key in ["did", "siid", "piid"] {
-                        assert_eq!(row[key], last[key]);
+                    let (writes, last) = {
+                        let commands = self.commands.lock().unwrap();
+                        (commands.len(), commands.last().cloned())
+                    };
+                    self.reads_after_writes.lock().unwrap().push(writes);
+                    if let Some(last) = &last {
+                        for key in ["did", "siid", "piid"] {
+                            assert_eq!(row[key], last[key]);
+                        }
+                    } else {
+                        // Only the explicitly scripted, fresh pre-sync read
+                        // of this camera can occur before any command.
+                        assert_eq!(request["items"], json!([{"did":"zoom","siid":2,"piid":21}]));
                     }
                     if self.mode == "wrong_readback" {
                         row["did"] = json!("other");
                     }
-                    row["value"] = if self.mode == "via_scripted" {
-                        let next = self.readings.lock().unwrap().pop_front();
-                        json!(next.expect("unexpected extra readback"))
-                    } else if self.mode == "mismatch" {
-                        json!(false)
-                    } else {
-                        last["value"].clone()
+                    row["value"] = match (self.mode, last) {
+                        ("via_scripted", _) | (_, None) => {
+                            let next = self.readings.lock().unwrap().pop_front();
+                            json!(next.expect("unexpected extra readback"))
+                        }
+                        ("mismatch", _) => json!(false),
+                        (_, Some(last)) => last["value"].clone(),
                     };
                     Ok(json!({"items":[row]}))
                 }
@@ -712,6 +736,154 @@ async fn a_lost_zoom_ack_stays_uncertain_even_if_all_readbacks_match() {
     assert_eq!(peer.sends(), 1);
     assert_eq!(result["items"][0]["status"], "uncertain");
     assert_eq!(result["complete"], false);
+}
+
+struct Home {
+    before: Option<(u64, u64)>,
+    after: Option<(u64, u64)>,
+}
+
+impl ZoomHome for Home {
+    fn home<'a>(&'a self, did: &'a str, after_sync: bool) -> Operation<'a, Option<(u64, u64)>> {
+        assert_eq!(did, "zoom");
+        Box::pin(async move { Ok(if after_sync { self.after } else { self.before }) })
+    }
+}
+
+const RETURNED: Home = Home {
+    before: Some((10, 500)),
+    after: Some((10, 500)),
+};
+
+fn zoom_request(execute: bool) -> Value {
+    json!({"execute":execute,"items":[set("zoom","2/21",json!(14))]})
+}
+
+#[tokio::test]
+async fn zoom_sync_previews_both_steps_and_checks_each_value_in_order() {
+    let preview = Peer::new("via_scripted");
+    preview.readings.lock().unwrap().push_back(10);
+    let plan = preview.guarded(zoom_request(false), Some(&RETURNED)).await;
+    let first = &plan["items"][0];
+    assert_eq!(first["status"], "preview");
+    assert_eq!(first["value"], 14);
+    assert_eq!(first["zoomSync"]["status"], "preview");
+    assert_eq!(first["zoomSync"]["value"], 10);
+    assert_eq!(preview.sends(), 0);
+    assert!(preview.reads_after_writes.lock().unwrap().is_empty());
+
+    async fn confirm(base: u8) {
+        let peer = Peer::new("via_scripted");
+        let evidence = Some((u64::from(base), 500));
+        let home = Home {
+            before: evidence,
+            after: evidence,
+        };
+        peer.readings
+            .lock()
+            .unwrap()
+            .extend([base, base, base, 14, 14]);
+        let result = peer.guarded(zoom_request(true), Some(&home)).await;
+        let item = &result["items"][0];
+        assert_eq!(item["zoomSync"]["status"], "verified", "{result}");
+        assert_eq!(item["status"], "verified");
+        assert_eq!(result["complete"], true);
+        assert_eq!(*peer.reads_after_writes.lock().unwrap(), [0, 1, 1, 2, 2]);
+        assert_eq!(
+            peer.commands.lock().unwrap().as_slice(),
+            &[
+                json!({"op":"control","did":"zoom","siid":2,"piid":21,"value":base}),
+                json!({"op":"control","did":"zoom","siid":2,"piid":21,"value":14}),
+            ]
+        );
+    }
+    tokio::join!(confirm(10), confirm(16));
+}
+
+#[tokio::test]
+async fn zoom_sync_refuses_a_changed_home_and_never_replays_a_missing_ack() {
+    for (mode, ratio) in [("via_scripted", 12), ("via_changed", 10)] {
+        let peer = Peer::new(mode);
+        peer.readings.lock().unwrap().push_back(ratio);
+        let result = peer.guarded(zoom_request(true), Some(&RETURNED)).await;
+        assert_eq!(result["items"][0]["status"], "skipped", "{result}");
+        assert_eq!(result["complete"], false);
+        assert_eq!(peer.sends(), 0);
+        assert_eq!(*peer.reads_after_writes.lock().unwrap(), [0]);
+    }
+    async fn changed(after: Option<(u64, u64)>) {
+        let home = Home { after, ..RETURNED };
+        let peer = Peer::new("via_scripted");
+        peer.readings.lock().unwrap().extend([10, 10, 10]);
+        let result = peer.guarded(zoom_request(true), Some(&home)).await;
+        assert_eq!(result["items"][0]["status"], "skipped", "{result}");
+        assert_eq!(result["complete"], false);
+        assert_eq!(*peer.reads_after_writes.lock().unwrap(), [0, 1, 1]);
+        assert_eq!(peer.sends(), 1);
+        assert_eq!(peer.commands.lock().unwrap()[0]["value"], 10);
+    }
+    tokio::join!(
+        changed(None),
+        changed(Some((11, 500))),
+        changed(Some((10, 501)))
+    );
+    let lost = Peer::new("via_lost");
+    lost.readings.lock().unwrap().push_back(10);
+    let result = lost.guarded(zoom_request(true), Some(&RETURNED)).await;
+    assert_eq!(
+        result["items"][0]["zoomSync"]["status"], "uncertain",
+        "{result}"
+    );
+    assert_eq!(result["complete"], false);
+    assert_eq!(lost.sends(), 1);
+    assert_eq!(lost.commands.lock().unwrap()[0]["value"], 10);
+}
+
+#[tokio::test]
+async fn zoom_sync_is_exclusive_to_a_guarded_single_native_zoom_change() {
+    async fn normal(mode: &'static str, args: Value, guard: Option<&dyn ZoomHome>) {
+        let peer = Peer::new(mode);
+        let result = peer.guarded(args.clone(), guard).await;
+        assert_eq!(result["complete"], true, "{result}");
+        let requested = args["items"].as_array().unwrap();
+        let sent = peer.commands.lock().unwrap();
+        assert_eq!(sent.len(), requested.len());
+        for (msg, item) in sent.iter().zip(requested) {
+            assert_eq!(msg["did"], item["device"]);
+            assert_eq!(msg["value"], item["value"]);
+        }
+    }
+    let absent = Home {
+        before: None,
+        after: None,
+    };
+    let unstamped = Home {
+        before: Some((10, 0)),
+        after: None,
+    };
+    let mut scene = zoom_request(true);
+    scene["scene"] = json!("example");
+    let mut batch = zoom_request(true);
+    batch["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(set("a", "on", json!(true)));
+    let single = |device, property, value| json!({"execute":true,"items":[set(device,property,json!(value))]});
+    tokio::join!(
+        normal("via_native", zoom_request(true), None),
+        normal("via_native", zoom_request(true), Some(&absent)),
+        normal("via_native", zoom_request(true), Some(&unstamped)),
+        normal("normal", zoom_request(true), Some(&RETURNED)),
+        normal("via_native", scene, Some(&RETURNED)),
+        normal("via_native", batch, Some(&RETURNED)),
+        normal("via_native", single("zoom", "2/21", 10), Some(&RETURNED)),
+        normal(
+            "via_native",
+            single("zoom", "speaker/volume", 14),
+            Some(&RETURNED)
+        ),
+        normal("via_native", single("max", "2/20", 14), Some(&RETURNED)),
+    );
 }
 
 #[tokio::test]

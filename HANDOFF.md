@@ -2,7 +2,8 @@
 
 The working branch is `refactor/remove-web` on `lazyalex616/mijia-geek-mcp`. The owner approved retirement of the TypeScript runtime and replacement of the designated NAS service. Normal fixes, isolated tests, builds, pushes to this branch and read-only five-platform CI are preapproved under [AGENTS.md](AGENTS.md). No upstream changes, releases, tags or default-branch changes are implied. Real automations and device state require a separate request.
 
-- Current build **0.8.2** checks the zero-to-positive trigger edge on every bridge pulse. Reset only a reconciled, stalled read. Preserve the original acknowledgement. Never reset uncertain control commands.
+- Current build **0.8.3** synchronizes the already visible first-preset zoom before a separate 4 Zoom setpoint when a monitored automatic return is confirmed. Inspect the optional zoomSync receipt. Never retry either stage. See [camera returns](deploy/camera.md).
+- **0.8.2** checks the zero-to-positive trigger edge on every bridge pulse. Reset only a reconciled, stalled read. Preserve the original acknowledgement. Never reset uncertain control commands.
 - **0.8.1** requires two consecutive hub readbacks for the 4 Zoom ratio. One command only. Check the zoom notification and actual framing separately when testing [camera returns](deploy/camera.md).
 - **0.8.0** includes the 0.7.x reliability work, per-room VRF arbitration, hot-reloaded local policies, bounded diagnostics and [verified Geek card bindings](docs/geek-bridge.md). Preserve the sensor bindings, automation and measurement documents and every existing camera mount. No automatic duplicate dispatch across paths. See [local CLI](docs/cli-08.md).
 - **0.7.3** separates isolated WAN uploads from sustained streams, keeps a slower local stream protected and allows a new complete viewing interval to supersede startup uncertainty. The same 90-second policy, signal checks and motor readback still apply.

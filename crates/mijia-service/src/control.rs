@@ -383,11 +383,31 @@ impl Plan {
     }
 }
 
+/// Deployment-provided evidence of the current first-preset ratio and
+/// the matching automatic return timestamp. Never taken from tool input.
+pub trait ZoomHome: Send + Sync {
+    fn home<'a>(
+        &'a self,
+        did: &'a str,
+        after_sync: bool,
+    ) -> crate::ports::Operation<'a, Option<(u64, u64)>>;
+}
+
 pub async fn control(
     inv: &Inventory,
     prefs: &Value,
     reader: Option<&dyn Reader>,
     args: &Value,
+) -> Result<Value> {
+    control_with_zoom(inv, prefs, reader, args, None).await
+}
+
+pub async fn control_with_zoom(
+    inv: &Inventory,
+    prefs: &Value,
+    reader: Option<&dyn Reader>,
+    args: &Value,
+    guard: Option<&dyn ZoomHome>,
 ) -> Result<Value> {
     let request: Request =
         serde_json::from_value(args.clone()).map_err(|_| Error::Invalid("control request"))?;
@@ -441,9 +461,25 @@ pub async fn control(
                 row["reason"] = json!("preflight_failed");
             }
         }
-    } else if request.execute {
+    } else {
         let source = routes.reader.ok_or(Error::NotSent("no local reader"))?;
-        dispatch::run(inv, source, plan.commands, &mut plan.rows).await;
+        if !batch
+            && let Some(guard) = guard
+            && let [step] = plan.commands.as_slice()
+            && !dispatch::prepare_zoom(
+                inv,
+                source,
+                guard,
+                step,
+                &mut plan.rows[step.index],
+                request.execute,
+            )
+            .await
+        {
+            plan.rows[step.index]["status"] = json!("skipped");
+        } else if request.execute {
+            dispatch::run(inv, source, plan.commands, &mut plan.rows).await;
+        }
     }
     let mut summary = BTreeMap::<&str, usize>::new();
     for row in &plan.rows {
