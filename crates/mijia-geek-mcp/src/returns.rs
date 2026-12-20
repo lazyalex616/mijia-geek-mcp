@@ -23,6 +23,9 @@ const TICK: Duration = Duration::from_secs(2);
 const CLOUD_LIMIT: Duration = Duration::from_secs(4);
 const VALID: Duration = Duration::from_secs(8);
 const REFRESH: Duration = Duration::from_secs(30);
+// Longer than both the 24 s WAN and 23 s Wi-Fi windows. A single
+// lingering burst or repeated reads of one sample cannot qualify.
+const FULL_VIEW: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone)]
 pub struct Report(
@@ -92,7 +95,11 @@ struct MeterReading {
     last_block: Option<Instant>,
     last_viewing: Option<Instant>,
     last_unknown: Option<Instant>,
+    polled: Option<Instant>,
+    viewing_since: Option<Instant>,
     tentative: bool,
+    burst_pending: bool,
+    isolated: Option<crate::relay_guard::Isolated>,
 }
 
 impl MeterReading {
@@ -127,6 +134,39 @@ impl MeterReading {
         } else {
             previous.last_viewing
         };
+        // A new uninterrupted viewing interval can supersede uncertainty
+        // from startup or a previous outage. Do not join two short views.
+        let continuous = previous.polled.is_some_and(|at| {
+            now.checked_duration_since(at)
+                .is_some_and(|age| age <= VALID)
+        });
+        self.polled = Some(now);
+        self.viewing_since = if self.unknown()
+            || self.tentative
+            || self.wan == State::Disabled
+            || self.wifi == State::Disabled
+        {
+            None
+        } else if self.viewing() {
+            if continuous && previous.viewing() {
+                previous.viewing_since.or(Some(now))
+            } else {
+                Some(now)
+            }
+        } else if continuous {
+            previous.viewing_since
+        } else {
+            None
+        };
+    }
+    fn sustained_exit(&self, target_since: Instant) -> Option<Instant> {
+        if self.wan != State::Quiet || self.wifi != State::Quiet || self.tentative || self.frozen {
+            return None;
+        }
+        // Exclude the quiet tail itself from the required viewing window.
+        let start = self.viewing_since?.max(target_since);
+        let end = self.last_block?;
+        (end.min(self.last_viewing?).checked_duration_since(start)? >= FULL_VIEW).then_some(end)
     }
     fn released_after(&self, before: Instant) -> Option<Instant> {
         if self.viewing()
@@ -176,6 +216,8 @@ impl Meter {
             wifi,
             rates: self.relay.rates,
             tentative: self.relay.tentative,
+            burst_pending: self.relay.burst_pending(),
+            isolated: self.relay.isolated,
             local_rate: self.local.rate,
             frozen: self.local.frozen,
             ..MeterReading::default()
@@ -263,6 +305,7 @@ struct Track {
     session: Option<Arc<Channel>>,
     last_pose: Option<PoseRead>,
     before_gap: Option<PoseRead>,
+    baseline: Baseline,
     marker: Option<u64>,
     defer_until: Option<Instant>,
     check_failure: Option<&'static str>,
@@ -279,6 +322,20 @@ struct PoseRead {
     target: (i32, i32, u8),
     position: (i32, i32),
 }
+
+// Bind even a cold start to an actual preset and marker. Once invalidated,
+// this evidence cannot be reconstructed until a fresh motor read.
+#[derive(Clone, Copy, Default)]
+enum Baseline {
+    #[default]
+    New,
+    Stable {
+        since: Instant,
+        index: u8,
+        target: (i32, i32, u8),
+    },
+    Invalid,
+}
 impl Track {
     fn context(
         &mut self,
@@ -291,6 +348,25 @@ impl Track {
         // Consume a zoom notification on first sight, even when a viewer
         // occupies the slot. Re-reading it after reconnect must not redate it.
         let changed = self.marker != marker;
+        match self.baseline {
+            Baseline::New => {
+                if let (Some(_), Some(target)) = (marker, target) {
+                    self.baseline = Baseline::Stable {
+                        since: now,
+                        index,
+                        target,
+                    };
+                }
+            }
+            Baseline::Stable {
+                index: old,
+                target: preset,
+                ..
+            } if changed || old != index || Some(preset) != target => {
+                self.baseline = Baseline::Invalid;
+            }
+            _ => {}
+        }
         let invalid = marker.is_none()
             || target.is_none()
             || (changed && (primary || self.marker.is_none()))
@@ -328,13 +404,36 @@ impl Track {
             let exit = self
                 .before_gap
                 .take()
-                .and_then(|p| self.meter.released_after(p.time));
+                .and_then(|p| self.meter.released_after(p.time))
+                .or_else(|| match self.baseline {
+                    Baseline::Stable {
+                        since,
+                        index: old,
+                        target: preset,
+                    } if self.shared_slots
+                        && self.marker.is_some()
+                        && old == index
+                        && preset == target =>
+                    {
+                        self.meter.sustained_exit(since)
+                    }
+                    _ => None,
+                });
             self.quiet
                 .recover(time, position, zoom, target, index, exit);
         } else {
             self.quiet.observe(time, position, zoom, target, index);
         }
         self.last_pose = Some(pose);
+        self.baseline = if self.marker.is_some() {
+            Baseline::Stable {
+                since: time,
+                index,
+                target,
+            }
+        } else {
+            Baseline::Invalid
+        };
     }
 
     fn recent(&self, now: Instant, target: (i32, i32, u8), index: u8) -> Option<PoseRead> {
@@ -614,10 +713,13 @@ impl Watch {
                     }
                 };
                 if let Some(t) = last {
-                    track.quiet.visit(
-                        Instant::now(),
-                        Duration::from_millis(wall.saturating_sub(t)),
-                    );
+                    let now = Instant::now();
+                    let age = Duration::from_millis(wall.saturating_sub(t));
+                    let age = track
+                        .meter
+                        .isolated
+                        .map_or(age, |pulse| pulse.visit_age(now, age));
+                    track.quiet.visit(now, age);
                 }
                 if !track.quiet.due(Instant::now()) {
                     track.clear_check();
@@ -710,6 +812,8 @@ fn traffic_report(track: &Track) -> Value {
         "wifiCounterFrozen":track.meter.frozen,
         "returnHeld":track.blocked()||track.meter.tentative,
         "wanPending":track.meter.tentative,
+        "wanBurstPending":track.meter.burst_pending,
+        "isolatedUploadAgeSeconds":track.meter.isolated.map(|e| e.end.elapsed().as_secs()).filter(|&s|s<=300),
         "viewerState":if viewing{"likelyViewing"}else{"unknown"},
         "returnCheckFailure":track.check_failure,
         "returnRetryMs":track.defer_until.map(|t|t.saturating_duration_since(Instant::now()).as_millis() as u64),
@@ -808,6 +912,119 @@ mod tests {
             track.missing_pose();
             track.observe_pose(pose(at(212), 45), zoom);
             assert_eq!(track.quiet.remaining(at(212)), 90);
+        }
+    }
+
+    #[test]
+    fn uninterrupted_view_replaces_startup_uncertainty_even_without_a_first_pose() {
+        use State::{Quiet, Unknown, Viewing};
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (initial, recovery, due) in [(true, 187, 247), (false, 187, 247), (false, 237, 257)] {
+            let mut track = Track {
+                shared_slots: true,
+                ..Track::default()
+            };
+            for i in 0..=due {
+                let now = at(i);
+                let home = pose(now, 40);
+                track.context(now, true, Some(1), 1, Some(home.target));
+                let (wan, wifi) = match i {
+                    0..=24 => (Unknown, Unknown),
+                    25..=119 => (Viewing, Viewing),
+                    120..=178 => (Viewing, Quiet),
+                    _ => (Quiet, Quiet),
+                };
+                let mut reading = MeterReading {
+                    wan,
+                    wifi,
+                    ..MeterReading::default()
+                };
+                // The last viewer leaves at 157. The rolling window clears
+                // at 179 and the motor may take longer to become available.
+                reading.update_edges(track.meter, now, Some(at(157)), Some(at(104)));
+                track.apply_meter(reading, now);
+                if initial && (8..14).contains(&i) {
+                    track.observe_pose(home, None);
+                } else if i < recovery {
+                    track.missing_pose();
+                } else {
+                    track.observe_pose(pose(now, 45), None);
+                    assert_eq!(track.quiet.remaining(now), due - i);
+                }
+                assert_eq!(track.quiet.due(now), i == due);
+            }
+        }
+    }
+
+    #[test]
+    fn startup_needs_one_whole_view_and_a_stable_target() {
+        use State::{Disabled, Quiet, Unknown, Viewing};
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for reason in [
+            "quiet",
+            "short",
+            "split",
+            "tail",
+            "meter",
+            "gap",
+            "disabled",
+            "pending",
+            "door",
+            "marker",
+            "preset",
+            "missing",
+            "lateTarget",
+        ] {
+            let mut track = Track {
+                shared_slots: true,
+                ..Track::default()
+            };
+            for i in 0..=90 {
+                if reason == "gap" && (47..=57).contains(&i) {
+                    continue;
+                }
+                let now = at(i);
+                let target = Some(pose(now, 40).target);
+                let (marker, index, target) = match reason {
+                    "door" if i == 15 => (Some(0), 2, target),
+                    "marker" if i == 15 => (Some(2), 1, target),
+                    "preset" if i == 15 => (Some(1), 1, Some((41, 50, 10))),
+                    "missing" if i == 15 => (None, 1, target),
+                    "lateTarget" if i < 55 => (None, 1, None),
+                    _ => (Some(1), 1, target),
+                };
+                track.context(now, reason == "door", marker, index, target);
+                let wan = match reason {
+                    "quiet" => Quiet,
+                    "short" if i < 65 => Quiet,
+                    "split" if i < 22 || (43..50).contains(&i) => Quiet,
+                    "tail" if i < 30 => Quiet,
+                    _ if i < 70 => Viewing,
+                    _ => Quiet,
+                };
+                let wifi = match reason {
+                    "meter" if i == 55 => Unknown,
+                    "disabled" => Disabled,
+                    _ => Quiet,
+                };
+                let mut reading = MeterReading {
+                    wan,
+                    wifi,
+                    tentative: reason == "pending" && i == 55,
+                    ..MeterReading::default()
+                };
+                let end = (reason == "tail").then_some(at(48));
+                reading.update_edges(track.meter, now, end, None);
+                track.apply_meter(reading, now);
+                if i < 90 {
+                    track.missing_pose();
+                } else {
+                    track.observe_pose(pose(now, 45), Some(10));
+                    assert_eq!(track.quiet.remaining(now), 90, "{reason}");
+                }
+            }
         }
     }
 

@@ -99,18 +99,25 @@ impl Quiet {
         index: u8,
         exit: Option<Instant>,
     ) {
-        let since = self.observation.as_ref().and_then(|old| {
-            let exit = exit?;
+        let since = exit.and_then(|exit| {
             let age = now.checked_duration_since(exit)?;
-            if age > QUIET
-                || old.sampled >= exit
+            if age > QUIET {
+                return None;
+            }
+            let bounded = now - age.min(MAX_RECOVERY_CREDIT);
+            let Some(old) = self.observation.as_ref() else {
+                // First motor read: the caller requires a complete new
+                // viewing window and an unchanged target since startup.
+                return Some(bounded);
+            };
+            if old.sampled >= exit
                 || old.last_event > now
                 || old.pose.index != index
                 || old.pose.target != target
             {
                 return None;
             }
-            Some(old.since.max(now - age.min(MAX_RECOVERY_CREDIT)))
+            Some(old.since.max(bounded))
         });
         // Normal pose comparison preserves the sent latch on an unchanged
         // lens. A gap with no qualified release starts a full new interval.

@@ -41,6 +41,18 @@ fn residual(a: Point, b: Point, min_ms: u64) -> Option<(u64, u64)> {
     Some((local, other))
 }
 
+// A remaining low-rate viewer can dip below the entry threshold during
+// recording uploads. Keep the same lower floor for dating the last active
+// interval, so these dips cannot be counted as quiet before the actual exit.
+fn threshold(previous: State, other: u64, ceiling: u64) -> u64 {
+    let entry = (other / 5).clamp(10 * KIB, ceiling);
+    if previous == State::Viewing {
+        (entry / 2).clamp(8 * KIB, 18 * KIB)
+    } else {
+        entry
+    }
+}
+
 impl WifiGuard {
     pub(crate) fn update(&mut self, point: Option<Point>, now: Instant) -> State {
         let Some(p) = point.filter(|p| p[0].0 == p[1].0 && p[0].0.abs_diff(p[2].0) <= 4500) else {
@@ -80,7 +92,7 @@ impl WifiGuard {
             if ap == 0 || ap * 2 < u128::from(other) {
                 return None;
             }
-            Some(extra >= (other / 5).clamp(10 * KIB, 40 * KIB))
+            Some(extra >= threshold(self.last, other, 40 * KIB))
         });
         self.end.observe(now, recent);
         self.points.push_back(p);
@@ -138,8 +150,7 @@ impl WifiGuard {
             rates.sort_unstable();
             let (rate, other) = rates[rates.len() / 2];
             self.rate = Some(rate);
-            let threshold = (other / 5).clamp(10 * KIB, 36 * KIB);
-            if rate >= threshold {
+            if rate >= threshold(self.last, other, 36 * KIB) {
                 State::Viewing
             } else {
                 State::Quiet
@@ -205,6 +216,42 @@ mod tests {
             assert_eq!(state, g.update(Some(p), t));
         }
     }
+    #[test]
+    fn a_dip_during_recording_neither_opens_a_view_nor_ends_an_existing_one() {
+        let start = Instant::now();
+        let mut g = WifiGuard::default();
+        let mut bytes = 0;
+        let mut released = false;
+        for i in 0..=50 {
+            // The fixture already has 3600 B/s overhead after subtraction.
+            let rate = match i {
+                1..=10 | 21..=36 => 27 * KIB,
+                11..=20 => 60 * KIB,
+                _ => 3600,
+            };
+            bytes += (rate - 3600) * 3;
+            let now = start + Duration::from_secs(i * 3);
+            let previous = g.last;
+            let state = g.update(Some(sample(i, bytes)), now);
+            if (7..=10).contains(&i) || i >= 45 {
+                assert_eq!(state, State::Quiet);
+            }
+            if (19..=36).contains(&i) {
+                assert_eq!(state, State::Viewing);
+            }
+            if previous == State::Viewing && state == State::Quiet {
+                assert_eq!(
+                    g.end.confirmed(now, 18),
+                    Some(start + Duration::from_secs(108))
+                );
+                released = true;
+            }
+        }
+        assert!(released);
+        assert_eq!(threshold(State::Viewing, 0, 36 * KIB), 8 * KIB);
+        assert_eq!(threshold(State::Unknown, 0, 36 * KIB), 10 * KIB);
+    }
+
     #[test]
     fn never_deduct_a_relay_twice_or_assume_a_flat_station_is_idle() {
         let start = Instant::now();
