@@ -2,6 +2,7 @@
 //! never from a tool argument, and keep out of command lines and responses.
 use crate::{
     account::read,
+    prewarm::Prewarm,
     returns::{Report, Watch},
     vision::Vision,
 };
@@ -86,7 +87,7 @@ pub struct Settings {
     pub vision: Option<Arc<Vision>>,
     pub schedule: Option<Schedule>,
     pub watch: Option<Watch>,
-    pub prewarm: Option<String>,
+    pub prewarm: Option<Prewarm>,
     peers: Vec<(String, String)>,
     path: PathBuf,
     did: String,
@@ -155,9 +156,6 @@ pub fn configured(
         return Err("camera relay requires a WAN meter");
     }
     let prewarm = env("MIJIA_CAMERA_PREWARM").filter(|s| !s.is_empty());
-    if let Some(name) = &prewarm {
-        crate::prewarm::validate(name)?;
-    }
     let graph = env("MIJIA_CAMERA_RETURN_GRAPH").filter(|v| !v.is_empty());
     if graph.is_none() && (key_path.is_some() || prewarm.is_some()) {
         return Err("camera traffic and preview require a return monitor");
@@ -192,7 +190,7 @@ pub fn configured(
             if let Some(path) = relay_key {
                 feed = feed.with_relay(Path::new(&path), &allowed)?;
             }
-            if let (Some(path), Some(ids)) = (wifi_key, wifi_ids) {
+            if let (Some(path), Some(ids)) = (wifi_key, wifi_ids.as_deref()) {
                 let ids: Vec<_> = ids.split(',').map(|id| id.trim().to_owned()).collect();
                 feed = feed.with_wifi(Path::new(&path), &ids)?;
             }
@@ -211,6 +209,11 @@ pub fn configured(
     } else {
         None
     };
+    let prewarm = prewarm
+        .as_deref()
+        .zip(watch.as_ref())
+        .map(|(input, watch)| Prewarm::configured(input, watch, wifi_ids.as_deref()))
+        .transpose()?;
     Ok(Some(Settings {
         prewarm,
         watch,

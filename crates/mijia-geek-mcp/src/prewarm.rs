@@ -1,10 +1,12 @@
 //! Hold one existing TV transcode open for other clients. Only a deployment
 //! setting can opt in. There is no client-selected destination or media cache.
+use crate::returns::{Report, Watch};
 use reqwest::{
     Client, StatusCode,
     header::{ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap},
     redirect::Policy,
 };
+use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -15,6 +17,99 @@ const IDLE: Duration = Duration::from_secs(12);
 const STABLE: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(120);
+// Longer than Report's 8 s freshness bound: one cached report cannot start
+// a consumer. Never make the camera wait for a new 90 s idle interval.
+const SETTLE: Duration = Duration::from_secs(10);
+const PENDING_GRACE: Duration = Duration::from_secs(6);
+
+#[derive(Clone)]
+pub struct Prewarm {
+    name: String,
+    guard: Option<ZoomGuard>,
+}
+
+#[derive(Clone)]
+struct ZoomGuard {
+    report: Report,
+    did: String,
+}
+
+impl Prewarm {
+    pub fn configured(
+        input: &str,
+        watch: &Watch,
+        wifi_ids: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        let guarded = input.strip_suffix("@zoom");
+        let name = guarded.unwrap_or(input);
+        validate(name)?;
+        let guard = if guarded.is_some() {
+            let Some((did, _)) = watch
+                .peers
+                .iter()
+                .find(|(_, model)| model == "xiaomi.camera.083ac1")
+            else {
+                return Err("@zoom preview requires a bound zoom camera");
+            };
+            if !watch.viewers.enabled()
+                || watch.viewers.wifi().is_none()
+                || !wifi_ids.is_some_and(|ids| ids.split(',').any(|id| id.trim() == did.as_str()))
+            {
+                return Err(
+                    "@zoom preview requires both WAN and Wi-Fi monitoring for the zoom camera",
+                );
+            }
+            Some(ZoomGuard {
+                report: watch.report.clone(),
+                did: did.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            guard,
+        })
+    }
+}
+
+// A small unconfirmed WAN residual can be a single keyframe. It cannot
+// start a stream and can only keep an existing one briefly. All confirmed
+// holds, missing readings and off-preset poses take precedence.
+fn allowed(v: &Value, running: bool, since: &mut Option<Instant>, now: Instant) -> bool {
+    let clear = v["status"] == "ok"
+        && v["wanState"] == "quiet"
+        && v["wifiState"] == "quiet"
+        && v["wifiCounterFrozen"] == false
+        && v["positionAgeSeconds"].as_u64().is_some_and(|age| age <= 8)
+        && v["atTarget"] == true
+        && v["targetIndex"] == 1;
+    if clear && v["wanPending"] == false && v["returnHeld"] == false {
+        if !running {
+            return now.duration_since(*since.get_or_insert(now)) >= SETTLE;
+        }
+        *since = None;
+        return true;
+    }
+    if clear && running && v["wanPending"] == true && v["returnHeld"] == true {
+        return now.duration_since(*since.get_or_insert(now)) < PENDING_GRACE;
+    }
+    *since = None;
+    false
+}
+
+impl ZoomGuard {
+    async fn wait_for_change(&self, running: bool) {
+        let mut since = None;
+        loop {
+            let reading = self.report.status(&self.did);
+            if allowed(&reading, running, &mut since, Instant::now()) != running {
+                return;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
 
 pub fn validate(name: &str) -> Result<(), &'static str> {
     let stem = name.strip_suffix("_tv").ok_or(INVALID)?;
@@ -114,7 +209,7 @@ fn backoff(previous: Duration, stable: bool) -> Duration {
     }
 }
 
-pub async fn run(name: String) {
+pub async fn run(Prewarm { name, guard }: Prewarm) {
     if validate(&name).is_err() {
         eprintln!("camera prewarm: invalid TV alias");
         return;
@@ -134,7 +229,27 @@ pub async fn run(name: String) {
     };
     let mut pause = Duration::ZERO;
     loop {
-        let stable = consume(&client, &name).await;
+        let stable = if let Some(guard) = &guard {
+            guard.wait_for_change(false).await;
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                // Dropping consume closes only our HTTP/1 response, including
+                // when go2rtc has not sent headers or the next chunk yet.
+                _ = guard.wait_for_change(true) => None,
+                stable = consume(&client, &name) => Some(stable),
+            };
+            let Some(stable) = outcome else {
+                // Do not log a deliberate release as a stream failure. Back
+                // off repeated short starts to avoid an open/yield loop.
+                pause = backoff(pause, started.elapsed() >= STABLE);
+                sleep(pause).await;
+                continue;
+            };
+            stable
+        } else {
+            consume(&client, &name).await
+        };
         pause = backoff(pause, stable);
         if pause == FIRST_RETRY {
             eprintln!("camera prewarm: local stream ended, retrying");
@@ -147,6 +262,111 @@ pub async fn run(name: String) {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+    use serde_json::json;
+
+    #[test]
+    fn guarded_alias_pins_the_configured_zoom_and_both_meters() {
+        let wan = tempfile::NamedTempFile::new().unwrap();
+        let wifi = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(wan.path(), hex::encode([12; 32])).unwrap();
+        std::fs::write(wifi.path(), hex::encode([21; 32])).unwrap();
+        let settings = |name: &str, zoom: bool, stations: Option<&str>| {
+            crate::camera::configured(|key| match key {
+                "MIJIA_CAMERA_DID" => Some("101".into()),
+                "MIJIA_CAMERA_CREDENTIALS" => Some(
+                    wan.path()
+                        .with_file_name("unused.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                "MIJIA_CAMERA_RETURN_GRAPH" => Some("return1".into()),
+                "MIJIA_CAMERA_PREWARM" => Some(name.into()),
+                "MIJIA_CAMERA_ZOOM_DID" if zoom => Some("202".into()),
+                "MIJIA_CAMERA_TRAFFIC_KEY" if stations.is_some() => {
+                    Some(wan.path().to_string_lossy().into_owned())
+                }
+                "MIJIA_CAMERA_WIFI_KEY" if stations.is_some() => {
+                    Some(wifi.path().to_string_lossy().into_owned())
+                }
+                "MIJIA_CAMERA_WIFI_DIDS" => stations.map(str::to_owned),
+                _ => None,
+            })
+            .map(|s| s.unwrap().prewarm.unwrap())
+        };
+        let plain = settings("room_tv", false, None).unwrap();
+        assert_eq!(plain.name, "room_tv");
+        assert!(plain.guard.is_none());
+        let input = "room_tv@zoom";
+        assert!(settings(input, false, Some("101")).is_err());
+        assert!(settings(input, true, None).is_err());
+        assert!(settings(input, true, Some("101")).is_err());
+        for bad in [
+            "doorbell_tv@zoom",
+            "room_tv@max",
+            "room_tv@zoom@zoom",
+            "@zoom",
+        ] {
+            assert!(settings(bad, true, Some("202")).is_err());
+        }
+        let bound = settings(input, true, Some("101, 202")).unwrap();
+        assert_eq!(bound.name, "room_tv");
+        let guard = bound.guard.unwrap();
+        assert_eq!(guard.did, "202");
+        assert_eq!(guard.report.status(&guard.did)["status"], "unknown");
+    }
+
+    fn home() -> Value {
+        json!({
+            "status": "ok", "atTarget": true, "targetIndex": 1,
+            "wanState": "quiet", "wifiState": "quiet", "wifiCounterFrozen": false,
+            "wanPending": false, "returnHeld": false, "positionAgeSeconds": 0,
+            "remainingSeconds": 90, "idle": false
+        })
+    }
+
+    #[test]
+    fn release_is_immediate_and_only_stable_home_can_reopen() {
+        let now = Instant::now();
+        for (field, changed) in [
+            ("wanState", json!("likelyViewing")),
+            ("wifiState", json!("likelyViewing")),
+            ("wanState", json!("unknown")),
+            ("wifiState", json!("disabled")),
+            ("status", json!("unknown")),
+            ("wifiCounterFrozen", json!(true)),
+            ("returnHeld", json!(true)),
+            ("targetIndex", json!(2)),
+            ("positionAgeSeconds", json!(9)),
+            ("atTarget", json!(false)),
+        ] {
+            let mut v = home();
+            v[field] = changed;
+            let mut since = None;
+            assert!(!allowed(&v, true, &mut since, now), "{field}");
+            assert!(!allowed(&home(), false, &mut since, now));
+            assert!(!allowed(&v, false, &mut since, now + SETTLE));
+            assert!(!allowed(&home(), false, &mut since, now + SETTLE));
+            assert!(allowed(&home(), false, &mut since, now + SETTLE * 2));
+        }
+        assert!(!allowed(&json!({}), true, &mut None, now));
+    }
+
+    #[test]
+    fn only_an_existing_preview_can_ride_out_a_single_pending_burst() {
+        let now = Instant::now();
+        let mut pending = home();
+        pending["wanPending"] = json!(true);
+        pending["returnHeld"] = json!(true);
+        let mut since = None;
+        assert!(!allowed(&pending, false, &mut since, now));
+        assert!(allowed(&pending, true, &mut since, now));
+        assert!(allowed(&home(), true, &mut since, now + PENDING_GRACE));
+        let next = now + SETTLE;
+        assert!(allowed(&pending, true, &mut since, next));
+        assert!(!allowed(&pending, true, &mut since, next + PENDING_GRACE));
+        pending["wifiState"] = json!("likelyViewing");
+        assert!(!allowed(&pending, true, &mut None, next));
+    }
 
     #[test]
     fn only_short_tv_names_without_doorbell_aliases() {
