@@ -35,11 +35,17 @@ struct Renewal {
     error: Option<&'static str>,
     checked_at: Option<u64>,
     renewed_at: Option<u64>,
+    next_at: Option<u64>,
+    history_error: bool,
     expires: u64,
     renewed: bool,
 }
 fn problem(err: &Error) -> &'static str {
     match err {
+        Error::Unavailable("external operation disabled by local network policy") => {
+            "issuance_blocked"
+        }
+        Error::Unavailable("local property reader") => "paired_issuer_unreachable",
         Error::Invalid("missing MIPS issuer") => "issuer_not_configured",
         Error::Invalid("MIPS issuer pairing") => "invalid_pairing",
         Error::Invalid("independent MIPS authorization") => "invalid_authorization",
@@ -55,8 +61,70 @@ fn problem(err: &Error) -> &'static str {
     }
 }
 
-async fn renewal_worker(p: Arc<Provision>, tx: watch::Sender<Renewal>, stop: CancellationToken) {
+fn cadence(state: Renewal, t: u64) -> u64 {
+    let remaining = state.expires.saturating_sub(t);
+    if remaining > RENEW_MARGIN {
+        return CHECK_INTERVAL.min(remaining - RENEW_MARGIN);
+    }
+    if matches!(
+        state.error,
+        Some("issuer_timeout" | "issuer_unavailable" | "paired_issuer_unreachable")
+    ) && state.expires > 0
+    {
+        if remaining <= 86400 && state.provider == Some("direct") {
+            1800
+        } else {
+            3600
+        }
+    } else {
+        CHECK_INTERVAL
+    }
+}
+
+/// A real local discovery recovery can advance a failed due check. Never
+/// probe an external server just to infer availability of the internet.
+async fn await_check(
+    delay: u64,
+    mut route: watch::Receiver<Status>,
+    stop: &CancellationToken,
+) -> bool {
+    let started = tokio::time::Instant::now();
+    let mut connected = route.borrow_and_update().client.is_some();
+    let end = tokio::time::sleep(Duration::from_secs(delay));
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            biased;
+            _=stop.cancelled()=>return false,
+            _=&mut end=>return true,
+            result=route.changed(),if delay==1800||delay==3600=>{
+                if result.is_err(){return false}
+                let current=route.borrow_and_update().client.is_some();
+                if !connected&&current&&started.elapsed()>=Duration::from_secs(900){return true}
+                connected=current;
+            }
+        }
+    }
+}
+
+async fn history(p: Arc<Provision>) -> Result<(Option<u64>, Value)> {
+    tokio::task::spawn_blocking(move || {
+        crate::enrollment::renewal_history(&p.dir, &p.settings.hub_did)
+    })
+    .await
+    .map_err(|_| Error::Storage("renewal history worker"))?
+}
+async fn renewal_worker(
+    p: Arc<Provision>,
+    tx: watch::Sender<Renewal>,
+    stop: CancellationToken,
+    route: watch::Receiver<Status>,
+) {
     let mut state = Renewal::default();
+    match history(p.clone()).await {
+        Ok((t, _)) => state.renewed_at = t,
+        Err(_) => state.history_error = true,
+    }
     loop {
         let result = tokio::select! {
             biased;
@@ -65,19 +133,42 @@ async fn renewal_worker(p: Arc<Provision>, tx: watch::Sender<Renewal>, stop: Can
         };
         let outcome = result.and_then(|report| {
             state.provider = Some(report.provider);
+            if state.expires != 0 && state.expires != report.expires_at {
+                state.renewed_at = None
+            }
             state.expires = report.expires_at;
             report.renewed
         });
-        state.checked_at = Some(now());
+        let checked = now();
+        state.checked_at = Some(checked);
         state.renewed = matches!(outcome, Ok(true));
         if state.renewed {
             state.renewed_at = state.checked_at;
         }
         state.error = outcome.as_ref().err().map(problem);
+        if let Some(provider) = state.provider
+            && (state.renewed
+                || (state.error.is_some() && state.expires.saturating_sub(checked) <= RENEW_MARGIN))
+        {
+            let next = p.clone();
+            state.history_error = !matches!(
+                tokio::task::spawn_blocking(move || crate::enrollment::write_outcome(
+                    &next.dir,
+                    &next.settings.hub_did,
+                    provider,
+                    state.expires,
+                    checked,
+                    state.error
+                ))
+                .await,
+                Ok(Ok(()))
+            );
+        }
+        let delay = cadence(state, checked);
+        state.next_at = Some(checked.saturating_add(delay));
         tx.send_replace(state);
-        tokio::select! {
-            _=stop.cancelled()=>return,
-            _=tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL))=>{}
+        if !await_check(delay, route.clone(), &stop).await {
+            return;
         }
     }
 }
@@ -145,6 +236,7 @@ impl Status {
             (_, 0) => Some("expired"),
             (_, 1..=86400) => Some("critical"),
             (_, 1..=RENEW_MARGIN) => Some("due"),
+            (_, 1..=604800) => Some("upcoming"),
             _ => None,
         };
         let due = expires > 0 && remaining <= RENEW_MARGIN;
@@ -170,7 +262,10 @@ impl Status {
             "certificateWarning":warning, "renewalDue":due,"renewal":phase,
             "renewalProvider":renewal.provider,"renewalError":renewal.error,
             "lastRenewalCheckAt":renewal.checked_at,
-            "nextRenewalCheckAt":renewal.checked_at.map(|n|n.saturating_add(CHECK_INTERVAL)),
+            "nextRenewalCheckAt":renewal.next_at.or_else(|| renewal.checked_at.map(|n|n.saturating_add(CHECK_INTERVAL))),
+            "renewalHistoryUnavailable":renewal.history_error,
+            "postRenewalVerified":renewal.renewed_at.map(|_|verified&&renewal.expires==self.expires),
+            "issuanceAllowedByPolicy":crate::network::Purpose::Certificate.allowed(),
             "lastRenewalAt":renewal.renewed_at,
             "signalSubscriptions":routes["signalSubscriptions"].as_u64().unwrap_or_default(),
             "expectedSubscriptions":routes["expectedSubscriptions"].as_u64(),
@@ -246,7 +341,7 @@ impl Central {
                 let p = self.provision.clone();
                 let renewal = self.renewal.clone();
                 let stop = self.stop.clone();
-                tokio::spawn(renewal_worker(p, renewal, stop));
+                tokio::spawn(renewal_worker(p, renewal, stop, self.state.subscribe()));
             }
             let p = self.provision.clone();
             let tx = self.state.clone();
@@ -262,6 +357,67 @@ impl Central {
                 }
             });
         });
+    }
+    pub(super) async fn doctor(&self) -> Result<Value> {
+        // Never call active() or start() here. Diagnostics can inspect an
+        // installed identity without starting a signer or a second MQTT client.
+        let p = &self.provision;
+        let (probe, receipts) = tokio::join!(
+            crate::enrollment::preflight(&p.dir, &p.settings.hub_did),
+            history(p.clone())
+        );
+        let (mut preflight, leaf) = match probe {
+            Ok((details, leaf)) => (details, Some(leaf)),
+            Err(e) => (
+                json!({"error":problem(&e),"issuanceRequested":false,"authorityVerified":false}),
+                None,
+            ),
+        };
+        let snapshot = self.state.borrow().clone();
+        let routes = match &snapshot.client {
+            Some(client) if client.status() == "ready" => client
+                .fetch(json!({"op":"routes"}))
+                .await
+                .unwrap_or_default(),
+            _ => Value::Null,
+        };
+        let current = self.state.borrow().clone();
+        let same =
+            matches!((&snapshot.client,&current.client),(Some(a),Some(b)) if Arc::ptr_eq(a,b));
+        let time = now();
+        let mut renewal = *self.renewal.borrow();
+        let events = match receipts {
+            Ok((last, events)) => {
+                if renewal.renewed_at.is_none() {
+                    renewal.renewed_at = last
+                }
+                events
+            }
+            Err(_) => {
+                renewal.history_error = true;
+                Value::Array(vec![])
+            }
+        };
+        let mut info = current.info(
+            self.automatic,
+            renewal,
+            if same { &routes } else { &Value::Null },
+            time,
+        );
+        if let Some(exp) = preflight["installedExpiresAt"].as_u64() {
+            let matched = exp == current.expires && same && leaf.is_some() && current.epoch == leaf;
+            preflight["activeIdentityMatches"] = json!(matched);
+            preflight["providerMatchesLastCheck"] =
+                json!(renewal.provider.map(|v| preflight["provider"] == v));
+            if !matched && info["postRenewalVerified"] == true {
+                info["postRenewalVerified"] = json!(false);
+            }
+            info["remainingSeconds"] = json!(exp.saturating_sub(time));
+            info["renewalWindowAt"] = json!(exp.saturating_sub(RENEW_MARGIN));
+        }
+        info["preflight"] = preflight;
+        info["renewalHistory"] = events;
+        Ok(info)
     }
     async fn active(&self) -> Result<Arc<Mips>> {
         self.start();
@@ -504,7 +660,7 @@ mod tests {
         assert_eq!(known["subscriptionsVerified"], false);
         assert_eq!(known["lastRenewalAt"], 1);
         assert_eq!(known["nextRenewalCheckAt"], 1 + CHECK_INTERVAL);
-        assert!(known["certificateWarning"].is_null());
+        assert_eq!(known["certificateWarning"], "upcoming");
         let offline = status.info(true, last, &Value::Null, 1000);
         assert_eq!(offline["renewal"], "due");
         assert_eq!(offline["certificateWarning"], "due");
@@ -524,6 +680,22 @@ mod tests {
         assert_eq!(missing["renewalDue"], false);
     }
 
+    #[test]
+    fn schedule_targets_the_window_and_limits_due_retries() {
+        let mut state = Renewal {
+            provider: Some("direct"),
+            expires: RENEW_MARGIN + 901,
+            ..Default::default()
+        };
+        assert_eq!(cadence(state, 900), 1);
+        state.error = Some("issuer_timeout");
+        assert_eq!(cadence(state, 901), 3600);
+        assert_eq!(cadence(state, state.expires - 1), 1800);
+        state.provider = Some("ha_adapter");
+        assert_eq!(cadence(state, state.expires - 1), 3600);
+        state.error = Some("reauthorization_required");
+        assert_eq!(cadence(state, state.expires - 1), CHECK_INTERVAL);
+    }
     #[tokio::test]
     async fn certificate_worker_reports_a_missing_identity_without_network_or_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -536,12 +708,17 @@ mod tests {
         )
         .unwrap()
         .with_renewal(true);
+        let info = hub.doctor().await.unwrap();
+        assert_eq!(info["preflight"]["issuanceRequested"], false);
+        assert_eq!(info["preflight"]["error"], "private_file_unavailable");
+        assert!(hub.started.get().is_none());
         let mut rx = hub.renewal.subscribe();
         // Only run the certificate worker. No browser, MQTT, WebSocket or HA.
         let worker = tokio::spawn(renewal_worker(
             hub.provision.clone(),
             hub.renewal.clone(),
             hub.stop.clone(),
+            hub.state.subscribe(),
         ));
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
             .await

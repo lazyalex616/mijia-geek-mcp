@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 pub struct Gateway {
+    pub network: mijia_gateway::network::Policy,
+    pub bridge: Option<String>,
     pub automation: (Option<String>, Option<String>),
     pub address: Option<String>,
     pub connector: Option<WebSocketConnector>,
@@ -34,7 +36,7 @@ pub fn parse(
     }
     if args
         .first()
-        .is_some_and(|s| matches!(s.as_str(), "help" | "list" | "schema"))
+        .is_some_and(|s| matches!(s.as_str(), "help" | "list" | "schema" | "completion"))
         || args
             .iter()
             .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -154,6 +156,8 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
         reader
     };
     let gateway = Gateway {
+        network: mijia_gateway::network::Policy::parse(&env)?,
+        bridge: env("MIJIA_BRIDGE_FILE"),
         automation: (env("MIJIA_AUTOMATION_FILE"), env("MIJIA_TRUSTED_HUB_DID")),
         reader,
         automatic: crate::account::configured(&env, address.as_deref(), connector.is_some())?,
@@ -186,6 +190,12 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_AUTH_TOKEN"
                 | "MIJIA_AUTO_LOGIN"
                 | "MIJIA_ACCOUNT_FILE"
+                | "MIJIA_BRIDGE_FILE"
+                | "MIJIA_STRICT_LOCAL"
+                | "MIJIA_ALLOW_LOGIN"
+                | "MIJIA_ALLOW_MODELS"
+                | "MIJIA_ALLOW_CERT"
+                | "MIJIA_ALLOW_CAMERA"
                 | "MIJIA_AUTOMATION_FILE"
                 | "MIJIA_VRF_FILE"
                 | "MIJIA_MIPS_IDENTITY_DIR"
@@ -309,6 +319,12 @@ mod tests {
                 | "MIJIA_CAMERA_CREDENTIALS"
                 | "MIJIA_CAMERA_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
+                | "MIJIA_BRIDGE_FILE"
+                | "MIJIA_STRICT_LOCAL"
+                | "MIJIA_ALLOW_LOGIN"
+                | "MIJIA_ALLOW_MODELS"
+                | "MIJIA_ALLOW_CERT"
+                | "MIJIA_ALLOW_CAMERA"
                 | "MIJIA_AUTOMATION_FILE"
                 | "MIJIA_VRF_FILE"
                 | "MIJIA_MIPS_IDENTITY_DIR"

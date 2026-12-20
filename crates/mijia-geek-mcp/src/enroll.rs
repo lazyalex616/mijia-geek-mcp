@@ -103,13 +103,21 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         let [op] = args else {
             return Err(BAD_INPUT);
         };
-        if !matches!(op.as_str(), "init" | "csr" | "status" | "install") {
+        if !matches!(
+            op.as_str(),
+            "init" | "csr" | "status" | "install" | "direct-guide"
+        ) {
             return Err(BAD_INPUT);
         }
         let dir = std::env::var_os("MIJIA_MIPS_IDENTITY_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or(Error::Invalid("MIJIA_MIPS_IDENTITY_DIR"))?;
+        if op == "direct-guide" {
+            let trusted = std::env::var("MIJIA_TRUSTED_HUB_DID")
+                .map_err(|_| Error::Invalid("verified hub required"))?;
+            return mijia_gateway::enrollment::direct_guide(&dir, &trusted);
+        }
         handle(&dir, op, io::stdin().lock())
     })();
     match result {

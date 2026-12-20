@@ -16,6 +16,9 @@ import time
 LABELS = {
     "unreadable": "无法读取健康检查",
     "certificate": "中枢证书续签异常",
+    "cert_week": "中枢证书七天内到期，请检查续签条件",
+    "cert_due": "中枢证书已进入最后三天的续签期",
+    "quality": "设备通信质量或运行异常",
     "hub_offline": "中枢连接异常",
     "subscriptions": "设备订阅异常",
     "vrf_unavailable": "空调读数不可用",
@@ -49,6 +52,10 @@ def issues(raw, now):
         hub = report.get("nativeHub")
         remaining = hub.get("remainingSeconds") if isinstance(hub, dict) else None
         urgent = type(remaining) is int and 0 <= remaining <= 86400
+        if isinstance(hub, dict) and hub.get("certificateWarning") in ("upcoming", "due", "critical", "expired"):
+            result.add("cert_week")
+            if hub.get("certificateWarning") != "upcoming":
+                result.add("cert_due")
         if urgent:
             result.add("certificate")
         return result, urgent
@@ -97,12 +104,15 @@ def advance(state, current, urgent, now):
     reported = (prior | new) - recovered
     body = []
     if new:
-        body.append("持续异常 " + "、".join(LABELS[k] for k in LABELS if k in new))
+        shown = new - ({"cert_week"} if "cert_due" in new else set())
+        body.append("、".join(LABELS[k] for k in LABELS if k in shown))
     if recovered:
         body.append("已解除的告警 " + "、".join(LABELS[k] for k in LABELS if k in recovered))
     if reported:
         body.append(f"仍有 {len(reported)} 类告警，详见本地健康检查")
     title = "米家健康检查异常" if new else "米家健康检查恢复" if not reported else "米家部分告警解除"
+    if new and new <= {"cert_week", "cert_due"} and not recovered:
+        title = "米家中枢续签提醒"
     icon = "fnos-fail" if reported else "fnos-ok"
     return ((title, "。".join(body) + "。", icon), reported, state["escalated"] and "certificate" in reported)
 

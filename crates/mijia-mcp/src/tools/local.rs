@@ -10,7 +10,7 @@ use mijia_service::ports::{
 #[derive(Default)]
 pub(super) struct Native {
     standby: Mutex<Option<Arc<Connected>>>,
-    pub(super) climate: tokio::sync::Mutex<()>,
+    pub(super) climate: tokio::sync::RwLock<()>,
     pub(super) actions: tokio::sync::Mutex<()>,
 }
 impl Native {

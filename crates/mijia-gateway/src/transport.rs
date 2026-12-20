@@ -260,6 +260,7 @@ impl Connector for WebSocketConnector {
     fn connect(&self, address: String, code: LoginCode) -> Operation<'_, Arc<dyn Hub>> {
         Box::pin(async move {
             let url = self.target(&address)?;
+            crate::network::gateway_target(&url).map_err(Error::Unavailable)?;
             let config = WebSocketConfig::default()
                 .max_frame_size(Some(protocol::MAX_FRAME))
                 .max_message_size(Some(protocol::MAX_FRAME));

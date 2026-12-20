@@ -135,6 +135,8 @@ impl FileState {
                 Document::Pending => (crate::pending::directory(&root)?, "pending-writes.json"),
                 Document::Preferences => (root, PREFERENCES),
                 Document::LocalRoster => (root, "native-roster.json"),
+                Document::Automation => (root, "automation-state.json"),
+                Document::Measurements => (root, "monitor-state.json"),
             };
             let _guard = atomic::lock(&root.join(format!("{filename}.lock")), true)?;
             let path = root.join(filename);

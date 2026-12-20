@@ -11,6 +11,7 @@ use mijia_service::{
     },
     telemetry::Reader,
 };
+use std::sync::atomic::AtomicU64;
 use uuid::Uuid;
 
 fn cfg() -> Value {
@@ -201,10 +202,15 @@ fn native_event_requires_exact_topic_continuous_ids_and_fresh_observation() {
 #[derive(Default)]
 struct Peer {
     now: AtomicU64,
+    stored: Mutex<Option<Value>>,
     stamp: AtomicU64,
+    variables: Mutex<BTreeMap<String, Value>>,
+    unreadable: AtomicBool,
+    reads: AtomicU64,
     generation: AtomicU64,
     sent: AtomicU64,
     disabled: AtomicBool,
+    secondary_disabled: AtomicBool,
     temp: AtomicU64,
     all_rooms: AtomicBool,
     updated: AtomicU64,
@@ -219,10 +225,24 @@ impl HubReader for Peer {
     fn read(&self, method: ReadMethod, params: Value, _: Duration) -> Operation<'_, Value> {
         Box::pin(async move {
             match method {
-                ReadMethod::GetGraphList => {
-                    Ok(json!([{"id":"abc","enable":!self.disabled.load(Ordering::Relaxed)}]))
-                }
+                ReadMethod::GetGraphList => Ok(
+                    json!([{"id":"abc","enable":!self.disabled.load(Ordering::Relaxed)},
+                               {"id":"secondary","enable":!self.secondary_disabled.load(Ordering::Relaxed)}]),
+                ),
                 ReadMethod::GetVarValue => {
+                    assert!(matches!(
+                        params["scope"].as_str(),
+                        Some("Rabc" | "Rsecondary")
+                    ));
+                    if let Some(value) = self
+                        .variables
+                        .lock()
+                        .unwrap()
+                        .get(params["id"].as_str().unwrap())
+                        .cloned()
+                    {
+                        return Ok(json!({"value":value}));
+                    }
                     assert_eq!(params, json!({"scope":"Rabc","id":"pulse"}));
                     Ok(json!({"value":self.stamp.load(Ordering::Relaxed)}))
                 }
@@ -254,11 +274,13 @@ impl State for Peer {
     fn claim_writer(&self) -> Operation<'_, Box<dyn Owner>> {
         panic!()
     }
-    fn read(&self, _: Document) -> Operation<'_, Value> {
-        panic!()
+    fn read(&self, d: Document) -> Operation<'_, Value> {
+        assert_eq!(d, Document::Automation);
+        Box::pin(async move { Ok(self.stored.lock().unwrap().clone().unwrap_or(json!({}))) })
     }
-    fn update(&self, _: Document, _: Update) -> Operation<'_, Value> {
-        panic!()
+    fn update(&self, d: Document, op: Update) -> Operation<'_, Value> {
+        assert_eq!(d, Document::Automation);
+        Box::pin(async move { op(self.stored.lock().unwrap().get_or_insert_with(|| json!({}))) })
     }
     fn claim(&self, _: Uuid) -> Operation<'_, Box<dyn Owner>> {
         panic!()
@@ -312,6 +334,10 @@ impl Reader for Peer {
     fn fetch(&self, request: Value) -> Operation<'_, Value> {
         Box::pin(async move {
             assert_eq!(request["op"], "vrf_read");
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.unreadable.load(Ordering::Relaxed) {
+                return Err(Error::Timeout("synthetic missing"));
+            }
             let devices=self.native_vrf().unwrap().units.into_iter().enumerate()
                 .filter(|(_,u)|request.get("did").is_none_or(|id|id==&u.did))
                 .map(|(i,u)|{
@@ -375,7 +401,9 @@ fn mock(execute: bool) -> (Operations, Arc<Peer>, Policy, Runtime) {
 
 async fn tick(ops: &Operations, peer: &Peer, p: &Policy, s: &mut Runtime, t: u64) {
     peer.now.store(t, Ordering::Relaxed);
-    ops.evaluate_frame(p, s, ops.observe(p).await).await;
+    ops.evaluate_frame(p, s, ops.observe(p).await)
+        .await
+        .unwrap();
 }
 #[tokio::test(start_paused = true)]
 async fn graph_preview_confirm_lost_and_no_replays() {
@@ -448,7 +476,7 @@ async fn disabled_replaced_or_manually_overridden_never_dispatch() {
         match case {
             "disabled" => peer.disabled.store(true, Ordering::Relaxed),
             "replaced" => peer.generation.store(1, Ordering::Relaxed),
-            "manual" => ops.manual_climate(&json!({"execute":true})),
+            "manual" => ops.manual_climate(&json!({"execute":true,"device":"Study"})),
             "external" => peer.temp.store(24, Ordering::Relaxed),
             _ => {}
         }
@@ -459,7 +487,328 @@ async fn disabled_replaced_or_manually_overridden_never_dispatch() {
             "changed_during_verify" => peer.stamp.store(201, Ordering::Relaxed),
             _ => {}
         }
-        ops.evaluate_frame(&p, &mut s, frame).await;
+        ops.evaluate_frame(&p, &mut s, frame).await.unwrap();
         assert_eq!(peer.sent.load(Ordering::Relaxed), 0, "{case}");
     }
+}
+
+fn multi(peer: &Peer) -> Policy {
+    peer.all_rooms.store(true, Ordering::Relaxed);
+    let mut raw = cfg();
+    let units = peer.native_vrf().unwrap().units;
+    raw["mode"] = json!("execute");
+    raw["rules"] = json!([{"id":"first","preset":"night","trigger":{"graph":"abc","variable":"pulse"}},
+         {"id":"second","preset":"other","trigger":{"graph":"abc","variable":"another"}},
+         {"id":"third","preset":"stop","trigger":{"graph":"abc","variable":"stop"}}]);
+    let key = |i: usize| units[i].device_key(Reader::identity(peer));
+    raw["presets"][0]["steps"][0]["deviceKey"] = json!(key(0));
+    raw["presets"].as_array_mut().unwrap().extend([
+        json!({"id":"other","steps":[{"device":"Room2","deviceKey":key(1),"property":"temperature","value":26}]}),
+        json!({"id":"stop","steps":[{"device":"Study","deviceKey":key(0),"property":"power","value":false}]}),
+    ]);
+    peer.variables
+        .lock()
+        .unwrap()
+        .extend([("another".into(), json!(0)), ("stop".into(), json!(0))]);
+    policy(&raw)
+}
+
+#[tokio::test(start_paused = true)]
+async fn distinct_rooms_dispatch_once_and_manual_hold_is_local() {
+    for manual in [false, true] {
+        let (ops, peer, _, _) = mock(true);
+        let p = multi(&peer);
+        let mut state = Runtime::new(&p);
+        tick(&ops, &peer, &p, &mut state, 1).await;
+        if manual {
+            ops.manual_climate(&json!({"execute":true,"device":"Study"}))
+        }
+        peer.stamp.store(110, Ordering::Relaxed);
+        peer.variables
+            .lock()
+            .unwrap()
+            .insert("another".into(), json!(120));
+        tick(&ops, &peer, &p, &mut state, 130).await;
+        assert_eq!(
+            state.rules[0].status,
+            if manual { "manual_hold" } else { "confirmed" }
+        );
+        assert_eq!(state.rules[1].status, "confirmed");
+        assert_eq!(
+            peer.updated.load(Ordering::Relaxed),
+            if manual { 2 } else { 3 }
+        );
+        tick(&ops, &peer, &p, &mut state, 200).await;
+        assert_eq!(
+            state.rules[1].hold_until, 0,
+            "own confirmed write should not appear manual"
+        );
+        assert_eq!(
+            peer.sent.load(Ordering::Relaxed),
+            if manual { 1 } else { 2 }
+        );
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn arbitration_is_per_device_latest_then_stop_in_a_tie() {
+    let (ops, peer, _, _) = mock(false);
+    let p = multi(&peer);
+    for (when, expected) in [(220, true), (210, true), (200, false)] {
+        let mut s = Runtime::new(&p);
+        let mut b = Ledger::default();
+        peer.now.store(100, Ordering::Relaxed);
+        let mut f = ops.observe(&p).await;
+        f.markers = vec![Some(0), Some(0), Some(0)];
+        s.plan(&p, &f, 100, &mut b, &Default::default());
+        f.markers = vec![Some(210), Some(215), Some(when)];
+        let jobs = s.plan(&p, &f, 240, &mut b, &Default::default());
+        assert_eq!(jobs.iter().filter(|j| j.ready()).count(), 2);
+        assert_eq!(jobs.iter().find(|j| j.idx == 2).unwrap().ready(), expected);
+        assert_eq!(jobs.iter().find(|j| j.idx == 0).unwrap().ready(), !expected);
+        assert!(jobs.iter().find(|j| j.idx == 1).unwrap().ready());
+        f.markers = vec![Some(0), Some(0), Some(250)];
+        b.holds.insert("Study".into(), 60000);
+        b.cooldowns.insert("third".into(), 60000);
+        let jobs = s.plan(&p, &f, 260, &mut b, &Default::default());
+        assert!(
+            jobs[0].ready() && jobs[0].stop,
+            "explicit graph stop takes priority"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_sample_does_not_hold_or_replay_and_idle_avoids_vrf_poll() {
+    let (ops, peer, p, mut s) = mock(true);
+    tick(&ops, &peer, &p, &mut s, 100).await;
+    peer.now.store(150, Ordering::Relaxed);
+    let f = ops.observe_inner(&p, Some(&s)).await;
+    assert!(f.reused);
+    assert_eq!(peer.reads.load(Ordering::Relaxed), 1);
+    peer.stamp.store(200, Ordering::Relaxed);
+    peer.unreadable.store(true, Ordering::Relaxed);
+    tick(&ops, &peer, &p, &mut s, 250).await;
+    assert_eq!(s.rules[0].status, "no_fresh_data");
+    peer.unreadable.store(false, Ordering::Relaxed);
+    tick(&ops, &peer, &p, &mut s, 300).await;
+    assert_eq!(s.rules[0].hold_until, 0);
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 0);
+    peer.stamp.store(350, Ordering::Relaxed);
+    tick(&ops, &peer, &p, &mut s, 400).await;
+    assert_eq!(s.rules[0].status, "confirmed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_variable_plan_rejects_late_edits_and_out_of_range() {
+    for (n, race, expected) in [
+        (26, false, "confirmed"),
+        (26, true, "trigger_changed"),
+        (33, false, "invalid_parameters"),
+        (-1, false, "invalid_parameters"),
+    ] {
+        let (ops, peer, _, _) = mock(true);
+        let mut raw = cfg();
+        raw["mode"] = json!("execute");
+        raw["presets"][0]["steps"][0]["deviceKey"] =
+            json!(peer.native_vrf().unwrap().units[0].device_key(Reader::identity(&*peer)));
+        raw["rules"][0]["trigger"]["parameters"] = json!({"temperature":"setpoint"});
+        let p = policy(&raw);
+        let mut s = Runtime::new(&p);
+        tick(&ops, &peer, &p, &mut s, 100).await;
+        peer.variables
+            .lock()
+            .unwrap()
+            .insert("setpoint".into(), json!(n));
+        peer.stamp.store(150, Ordering::Relaxed);
+        peer.now.store(200, Ordering::Relaxed);
+        let frame = ops.observe(&p).await;
+        if race {
+            peer.variables
+                .lock()
+                .unwrap()
+                .insert("setpoint".into(), json!(27));
+        }
+        ops.evaluate_frame(&p, &mut s, frame).await.unwrap();
+        assert_eq!(s.rules[0].status, expected);
+        assert_eq!(
+            peer.sent.load(Ordering::Relaxed),
+            u64::from(expected == "confirmed")
+        );
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn pauses_and_uncertain_writes_survive_restart() {
+    let (ops, peer, p, mut s) = mock(true);
+    let p = Arc::new(p);
+    *ops.automation.policy.lock().unwrap() = Some(p.clone());
+    tick(&ops, &peer, &p, &mut s, 100).await;
+    let manage = |op: &str| json!({"op":op,"device":"Study","execute":true});
+    ops.automation_manage(&manage("pause")).await.unwrap();
+    assert!(
+        ops.load_ledger()
+            .await
+            .unwrap()
+            .paused
+            .contains("device/Study")
+    );
+    peer.stamp.store(120, Ordering::Relaxed);
+    tick(&ops, &peer, &p, &mut s, 125).await;
+    assert_eq!(s.rules[0].status, "paused");
+    ops.automation_manage(&manage("resume")).await.unwrap();
+    tick(&ops, &peer, &p, &mut s, 130).await;
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 0);
+    peer.stamp.store(150, Ordering::Relaxed);
+    peer.lost.store(true, Ordering::Relaxed);
+    tick(&ops, &peer, &p, &mut s, 160).await;
+    assert!(ops.load_ledger().await.unwrap().blocked.contains("Study"));
+    let mut next = Runtime::new(&p);
+    *ops.automation.ledger.lock().await = None;
+    tick(&ops, &peer, &p, &mut next, 170).await;
+    assert_eq!(next.rules[0].status, "review_required");
+    ops.automation_manage(&manage("acknowledge")).await.unwrap();
+    assert!(ops.load_ledger().await.unwrap().blocked.is_empty());
+    tick(&ops, &peer, &p, &mut next, 180).await;
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 1);
+    assert!(
+        ops.automation_manage(&json!({"op":"pause","device":"other"}))
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn thermostat_requires_continuous_independent_samples_and_hysteresis() {
+    let (ops, peer, _, _) = mock(false);
+    let addr = json!({"did":"sensor","siid":3,"piid":1});
+    let raw = json!({"hub_did":"12345","poll_seconds":60,"presets":[],"rules":[],
+        "comfort":[{"device":"Study","deviceKey":peer.native_vrf().unwrap().units[0].device_key(Reader::identity(&*peer)),
+          "mode":0,"target":26,"hysteresis":1.0,"sensor":addr,"min_on_seconds":300,"min_off_seconds":300,"enabled":true}]});
+    let mut p = policy(&raw);
+    p.expand_comfort().unwrap();
+    let mut s = Runtime::new(&p);
+    let mut b = Ledger::default();
+    let mut f = ops.observe(&p).await;
+    let sensor = p.comfort[0].sensor.clone();
+    f.ac["devices"][0]["power"] = json!(false);
+    for minute in 0..=9 {
+        f.start = minute * 60000 + 1;
+        if minute == 2 {
+            f.sensors.clear()
+        } else {
+            f.sensors
+                .insert(sensor.clone(), json!(if minute == 8 { 26 } else { 28 }));
+        }
+        let jobs = s.plan(&p, &f, f.start, &mut b, &Default::default());
+        assert_eq!(
+            jobs[0].status,
+            match minute {
+                2 => "no_fresh_data",
+                8 => "deadband",
+                9 => "ready",
+                _ => "minimum_cycle",
+            }
+        );
+        if minute == 9 {
+            assert_eq!(jobs[0].steps.len(), 3);
+        }
+    }
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 0);
+}
+#[tokio::test]
+async fn isolated_simulation_and_static_lint_have_no_writes() {
+    let (ops, peer, p, _) = mock(false);
+    *ops.automation.policy.lock().unwrap() = Some(Arc::new(p));
+    let sample = json!({"name":"Study","power":true,"temperature":25,"roomTemperature":22,"mode":0,"fan":1,"fault":0});
+    let args = json!({"op":"simulate","snapshot":{"frames":[{"at":100,"ac":[sample]},{"at":200,"ac":[sample],"markers":{"rule1":180}}]}});
+    let report = ops.automation_inspect(&args).await.unwrap();
+    assert_eq!(report["recent"][1]["status"], "ready");
+    assert_eq!(report["execute"], false);
+    assert_eq!(peer.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        lint_automation(cfg().to_string().as_bytes()).unwrap()["valid"],
+        true
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cross_graph_lost_marker_never_authorizes_an_older_start() {
+    for case in [
+        "unknown",
+        "disabled",
+        "re_enabled",
+        "recovered",
+        "tie_on_recovery",
+        "independent",
+    ] {
+        let (ops, peer, _, _) = mock(true);
+        let mut p = multi(&peer);
+        p.rules[2].trigger.as_mut().unwrap().graph = "secondary".parse().unwrap();
+        let mut state = Runtime::new(&p);
+        peer.secondary_disabled
+            .store(matches!(case, "disabled" | "re_enabled"), Ordering::Relaxed);
+        peer.variables
+            .lock()
+            .unwrap()
+            .insert("stop".into(), Value::Null);
+        tick(&ops, &peer, &p, &mut state, 100).await;
+        peer.stamp.store(150, Ordering::Relaxed);
+        if matches!(case, "recovered" | "tie_on_recovery") {
+            peer.variables.lock().unwrap().insert(
+                "stop".into(),
+                json!(if case == "recovered" { 170 } else { 150 }),
+            );
+        }
+        if case == "independent" {
+            peer.variables
+                .lock()
+                .unwrap()
+                .insert("another".into(), json!(155));
+        }
+        peer.now.store(200, Ordering::Relaxed);
+        let frame = ops.observe(&p).await;
+        if case == "re_enabled" {
+            peer.secondary_disabled.store(false, Ordering::Relaxed);
+        }
+        ops.evaluate_frame(&p, &mut state, frame).await.unwrap();
+        assert_eq!(
+            peer.updated.load(Ordering::Relaxed),
+            match case {
+                "disabled" => 1,
+                "independent" => 2,
+                _ => 0,
+            },
+            "{case}"
+        );
+        tick(&ops, &peer, &p, &mut state, 220).await;
+        assert_eq!(
+            peer.sent.load(Ordering::Relaxed),
+            u64::from(matches!(case, "disabled" | "independent"))
+        );
+    }
+}
+#[tokio::test]
+async fn confirmed_stop_survives_missing_competing_start() {
+    let (ops, peer, _, _) = mock(true);
+    let mut p = multi(&peer);
+    p.rules[2].trigger.as_mut().unwrap().graph = "secondary".parse().unwrap();
+    let mut state = Runtime::new(&p);
+    peer.variables
+        .lock()
+        .unwrap()
+        .insert("pulse".into(), Value::Null);
+    tick(&ops, &peer, &p, &mut state, 100).await;
+    peer.variables
+        .lock()
+        .unwrap()
+        .insert("stop".into(), json!(150));
+    peer.now.store(200, Ordering::Relaxed);
+    let f = ops.observe(&p).await;
+    let mut b = Ledger::default();
+    let jobs = state.plan(&p, &f, 200, &mut b, &Default::default());
+    let stop = jobs.iter().find(|j| j.idx == 2).unwrap();
+    assert!(stop.ready() && stop.stop);
+    assert!(
+        ops.validate_pulse(&p, &f, stop, p.rules[2].trigger.as_ref().unwrap())
+            .await
+    );
 }

@@ -940,6 +940,49 @@ impl Coordinator {
         }
     }
 
+    /// An explicitly granted Geek card can cause a device operation. Check
+    /// its logic and enabled state *after* queuing, under the same process
+    /// and state-directory locks used for edits and session transitions.
+    /// Never guess a graph ID or route an uncertain pulse to a second writer.
+    pub async fn request_bridge(
+        &self,
+        graph: &GraphId,
+        pin: &mijia_rules::ContentRevision,
+        request: &str,
+        stamp: u64,
+    ) -> Result<()> {
+        if !matches!(request, "readReq" | "onReq" | "offReq") || stamp == 0 {
+            return Err(Error::Invalid("bridge pulse"));
+        }
+        let _slot = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Error::Busy("mutation queue"))?;
+        let _turn = self.connections.writer().lock().await;
+        let _writer = self.journal.0.claim_writer().await?;
+        let id = VariableId::try_from(request.to_string())?;
+        self.check_pending(&[Resource::Rule(graph.clone())]).await?;
+        let current = query::graph(self.hub()?, graph).await?;
+        if !current.enabled() || current.revisions()?.hash != *pin {
+            return Err(Error::Conflict("bridge rule disabled or edited"));
+        }
+        if self
+            .clock
+            .millis()
+            .checked_sub(stamp)
+            .is_none_or(|age| age > 3000)
+        {
+            return Err(Error::NotSent("stale bridge pulse"));
+        }
+        let edit = VariableEdit::Set {
+            scope: graph.scope(),
+            id,
+            value: json!(stamp),
+        };
+        self.variable(&edit, false).await?;
+        Ok(())
+    }
+
     pub async fn execute(&self, intent: &Intent, ctx: &Context, preview: bool) -> Result<Value> {
         let _slot = if preview {
             None

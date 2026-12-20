@@ -118,6 +118,7 @@ fn points(reply: &Value, now: u64) -> Vec<ArchivedPoint> {
 }
 fn summarize(mut rows: Vec<ArchivedPoint>, limit: usize) -> Value {
     rows.sort_by_key(|r| r.read_at);
+    let stats = super::climate_stats::stats(&rows);
     let mut runtime = 0;
     let mut covered = 0;
     let mut prev = None;
@@ -151,7 +152,7 @@ fn summarize(mut rows: Vec<ArchivedPoint>, limit: usize) -> Value {
     for p in rows.iter().rev().take(limit) {
         data.push(json!({"at":p.read_at,"property":p.name,"value":p.value}));
     }
-    json!({"transport":"native_miio","count":rows.len(),"truncated":rows.len()>limit,"items":data,
+    json!({"transport":"native_miio","stats":stats,"count":rows.len(),"truncated":rows.len()>limit,"items":data,
        "estimatedOnMinutes":runtime/MINUTE,"observedPowerMinutes":covered/MINUTE,
        "roomMin":min.is_finite().then_some(min),"roomMax":max.is_finite().then_some(max),"faultSamples":faults})
 }
@@ -212,7 +213,7 @@ impl Operations {
             if let Some(r) = self.reader.as_deref()
                 && self.native_allowed(r).is_ok()
                 && !self.recent_roster(r)
-                && let Ok(_turn) = self.native.climate.try_lock()
+                && let Ok(_turn) = self.native.climate.try_read()
             {
                 match mijia_service::control::climate::native(r, &json!({})).await {
                     Ok(reply) => self.record_climate(r, &reply).await,
@@ -274,17 +275,35 @@ impl Operations {
                     && p["cached"] != true
                     && p["stale"] != true
             });
-            out.push(json!({"name":d["name"],"room":d["roomName"],"temperature":value,"fresh":value.is_some()}))
+            out.push(json!({"name":d["name"],"room":d["roomName"],"temperature":value,"fresh":value.is_some(),"did":d["did"],"siid":p["siid"],"piid":p["piid"]}))
         }
         Some(Value::Array(out))
     }
     async fn inspect_data(&self, args: &Value) -> Result<Value> {
         let section = args["section"].as_str().ok_or(Error::Invalid("section"))?;
+        if section == "bridge" {
+            return self.bridge_status(args).await;
+        }
         let reader = self
             .reader
             .as_deref()
             .ok_or(Error::Unavailable("native access disabled"))?;
         self.native_allowed(reader)?;
+        if section == "network" {
+            return reader.fetch(json!({"op":"network_audit"})).await;
+        }
+        if section == "certDoctor" {
+            return reader.fetch(json!({"op":"cert_doctor"})).await;
+        }
+        if section == "inspect" {
+            if args.get("op").is_none() {
+                return Err(Error::Invalid("missing automation inspection operation"));
+            }
+            return self.automation_inspect(args).await;
+        }
+        if section == "metrics" {
+            return self.metrics(args).await;
+        }
         if section == "automation" {
             return self.automation_status().await;
         }
@@ -400,6 +419,7 @@ impl Operations {
                 faults.push("subscriptions")
             }
         }
+        let bindings = self.automation_status().await.unwrap_or_default();
         if let Some(roster) = reader.native_vrf() {
             let latest = self
                 .observations
@@ -424,11 +444,23 @@ impl Operations {
                 }
                 // A room containing multiple thermometers is ambiguous. Never infer
                 // a binding for it. The automation file uses exact property addresses.
-                let mut candidates = sensors
+                let pinned = bindings["thermometers"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|s| s["room"] == unit.room);
+                    .find(|b| b["device"] == unit.name)
+                    .map(|b| &b["sensor"]);
+                let mut candidates =
+                    sensors
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| match pinned {
+                            Some(p) => ["did", "siid", "piid"]
+                                .into_iter()
+                                .all(|k| !p[k].is_null() && p[k] == s[k]),
+                            None => s["room"] == unit.room,
+                        });
                 let ext = candidates
                     .next()
                     .filter(|_| candidates.next().is_none())
@@ -437,7 +469,7 @@ impl Operations {
                     .zip(data["roomTemperature"].as_f64())
                     .filter(|_| !stale)
                     .map(|(a, b)| ((a - b) * 10.).round() / 10.);
-                units.push(json!({"name":unit.name,"ageMs":age,"stale":stale,"reading":data,"externalTemperature":ext,"differenceC":delta,"coolingWeak":weak}));
+                units.push(json!({"name":unit.name,"ageMs":age,"stale":stale,"reading":data,"externalTemperature":ext,"sensorPinned":pinned.is_some(),"differenceC":delta,"coolingWeak":weak}));
             }
         }
         if self
@@ -457,10 +489,24 @@ impl Operations {
         {
             faults.push("automation")
         }
+        let metrics = self
+            .metrics(&json!({"summaryOnly":true}))
+            .await
+            .unwrap_or_default();
+        if metrics["issues"].as_array().is_some_and(|a| {
+            a.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    Some("measurements_unavailable" | "device_read_failures")
+                )
+            })
+        }) {
+            faults.push("quality");
+        }
         faults.sort_unstable();
         faults.dedup();
         Ok(
-            json!({"at":now,"issues":faults,"newlyOffline":lost,"thermometers":sensors,"nativeHub":hub,"hubTransport":routes["hubTransport"],
+            json!({"at":now,"issues":faults,"metrics":metrics["summary"],"newlyOffline":lost,"thermometers":sensors,"nativeHub":hub,"hubTransport":routes["hubTransport"],
          "vrfTransport":routes["vrfTransport"],"vrf":units,"subscriptions":routes["subscriptions"],
          "geekConnected":self.connections.active().is_some(),"standbyRoster":self.native.has_roster(),
          "automation":automation,"history":self.state.archive().is_some()}),

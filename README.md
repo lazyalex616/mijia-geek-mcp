@@ -10,11 +10,13 @@
 
 </div>
 
+这是从 [allocnode/oh-my-sage](https://github.com/allocnode/oh-my-sage) 分出的独立 Rust 版本。保留原作者的 MIT 署名，版本和发布由此仓库单独维护。
+
 本分支使用 Rust 实现全部 47 个工具。一个程序提供 stdio、共享 HTTP 服务和规则文件命令行客户端。原生构建无需 Node.js。上游 npm 包独立维护，详见[部署与迁移](deploy/README.md)。
 
 ![冰箱门提醒太吵了，最高音量从 60 降到 50，其他别动](docs/images/mcp-patch.webp)
 
-mijia-geek（原名 Oh My Sage）直接连接局域网里的米家中枢网关。你说想要什么效果，它去读你家的设备和已有规则，给出方案，你确认后自动校验并写进网关，在米家 App 的极客版里立刻能看到。
+mijia-geek直接连接局域网里的米家中枢网关。你说想要什么效果，它去读你家的设备和已有规则，给出方案，你确认后自动校验并写进网关，在米家 App 的极客版里立刻能看到。
 
 可以在任何支持 MCP 的 **AI Agent** 里用（腾讯 WorkBuddy、TRAE、Qoder、通义灵码、Kimi Code、Claude Code、Cursor、OpenCode、Codex 等）。
 
@@ -49,7 +51,22 @@ cargo build --release --locked -p mijia-geek-mcp
 
 - [部署指南](deploy/README.md)涵盖 Docker、本机常驻、升级、回退及客户端示例。
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
-- [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
+- [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
+
+## 0.8.0 用自然语言维护极客版规则
+
+可以先让 Agent 尝试“找出所有控制客厅灯的规则，说明每条规则在什么情况下开灯，先不修改”。确认目标以后，再指定需要调整的条件和必须保留的行为。检查预览中的卡片、连线、条件和备注，写入完成后以网关回读为准。遇到超时，先看最新状态，不能自动重发。
+
+| 想做的事 | 入口 |
+|---|---|
+| 检查规则冲突、导出和对比 | `mijia automation conflicts`、`mijia backup NEW_FILE`、`mijia backup diff A B` |
+| 本地运行诊断和控制权限 | `mijia routes`、`mijia metrics`、`mijia diagnose`、[联网审计](docs/native-08.md) |
+| 通过已授权的极客版卡片读取和控制 | [备用通道](docs/geek-bridge.md)，仅显式调用，不会自动重放 |
+| 按房间调节多联机、恒温和模拟 | [自动化策略](docs/automation.md)，支持热加载、按设备暂停和持久化反馈 |
+| 跨设备场景和历史统计 | [0.8 CLI](docs/cli-08.md)，先预检再按顺序执行 |
+| 可选硬件 | [Yeelight LAN](docs/lan.md) 和 [BLE 接收器](deploy/ble/README.md)，需设备支持及独立授权 |
+
+精简只读接口仍为 8 个工具。控制和管理通过原有授权入口提供，不在精简接口增加写操作。默认不启用恒温控制，不会自动替你创建生活场景。
 
 ## 0.7.0 本地运行与多联机联动
 

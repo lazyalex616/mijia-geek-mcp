@@ -81,7 +81,8 @@ pub(super) struct Gate {
     since: Option<u64>,
     armed: bool,
     marker: Option<u64>,
-    cooldown_until: u64,
+    pub cooldown_until: u64,
+    pub fresh_pulse: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,6 +108,7 @@ impl Gate {
         hold: bool,
     ) -> Decision {
         use Decision::*;
+        self.fresh_pulse = None;
         if self
             .sampled
             .is_some_and(|last| now < last || now - last > max_gap)
@@ -123,12 +125,19 @@ impl Gate {
             };
             let high = self.marker.unwrap_or(now);
             self.marker = Some(t.max(high));
-            t > high && now - t <= age * 1000
+            if t > high && now - t <= age * 1000 {
+                self.fresh_pulse = Some(t);
+            }
+            self.fresh_pulse.is_some()
         } else {
             false
         };
         let Some(matched) = condition else {
-            self.reset();
+            // Lose the level evidence but preserve the consumed high-water mark.
+            // A new independently verified request can therefore work immediately
+            // after a single missing read, without replaying the old request.
+            self.armed = false;
+            self.since = None;
             return Wait("no_fresh_data");
         };
         if !matched {
@@ -188,15 +197,13 @@ pub(super) fn prepared(preset: &Preset, ac: &Value) -> Option<Vec<Value>> {
         .collect()
 }
 
-pub(super) fn changed(preset: &Preset, current: &Value, previous: &Value) -> bool {
-    preset.steps.iter().any(|s| {
-        let (Some(a), Some(b)) = (indoor(current, &s.device), indoor(previous, &s.device)) else {
-            return true;
-        };
-        ["power", "temperature", "mode", "fan", "deviceKey"]
-            .iter()
-            .any(|k| a[*k] != b[*k])
-    })
+pub(super) fn changed(name: &str, current: &Value, previous: &Value) -> bool {
+    let (Some(a), Some(b)) = (indoor(current, name), indoor(previous, name)) else {
+        return false;
+    };
+    ["power", "temperature", "mode", "fan", "deviceKey"]
+        .iter()
+        .any(|k| a[*k] != b[*k])
 }
 
 /// A cursor and its event IDs must agree. A new connection or a missing

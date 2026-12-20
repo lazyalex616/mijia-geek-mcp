@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub struct Fake {
     connected: AtomicBool,
     writer: tokio::sync::Mutex<()>,
-    storage: Mutex<[Option<Value>; 4]>,
+    storage: Mutex<[Option<Value>; 6]>,
     peer: Arc<Peer>,
 }
 

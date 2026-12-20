@@ -43,6 +43,7 @@ impl Miot {
             .https_only(true)
             .timeout(Duration::from_secs(10))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| Error::Unavailable("MIOT client"))?;
         Ok(Self {
@@ -79,6 +80,9 @@ impl Models for Miot {
                     return Ok(Arc::new(model));
                 }
             }
+            crate::network::Purpose::Model
+                .begin()
+                .map_err(Error::Unavailable)?;
             let mut response = self.client.get(url).send().await.map_err(|error| {
                 if error.is_timeout() {
                     Error::Timeout("MIOT provider")

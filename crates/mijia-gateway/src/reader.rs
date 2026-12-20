@@ -136,6 +136,12 @@ impl LocalReader {
     // A renewal-only adapter can send only the existing public request.
     // This method is not reachable via general property/tool dispatch.
     pub(crate) async fn renew_request(&self, csr: &str) -> Result<Value> {
+        self.issuer_exchange(csr, "renew").await
+    }
+    pub(crate) async fn renew_status(&self, csr: &str) -> Result<Value> {
+        self.issuer_exchange(csr, "renew_status").await
+    }
+    async fn issuer_exchange(&self, csr: &str, op: &'static str) -> Result<Value> {
         if self.control.is_some()
             || !self.controls.is_empty()
             || csr.len() > 2048
@@ -144,7 +150,7 @@ impl LocalReader {
             return Err(INVALID);
         }
         self.exchange(
-            serde_json::json!({"op":"renew","csr":csr}),
+            serde_json::json!({"op":op,"csr":csr}),
             &self.request,
             REQUEST,
         )
@@ -296,6 +302,89 @@ mod tests {
         assert!(load(&cfg).is_err());
         cfg["controls"] = serde_json::json!([]);
         assert!(load(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn inspection_cannot_dispatch_renewal_or_device_commands() {
+        use serde_json::json;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = json!({"host":"10.0.0.42","port":8123,"request_key":"11".repeat(32),"reply_key":"22".repeat(32),"hub_did":"12345"});
+        let mut reader = LocalReader::new(cfg.to_string().as_bytes(), "12345").unwrap();
+        reader.host = format!(
+            "http://{}/api/mijia_geek_reader/v1",
+            listener.local_addr().unwrap()
+        );
+        let peer = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert!((28..=32768).contains(&size));
+            let mut bytes = vec![0; size];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let (nonce, wire) = bytes.split_at(12);
+            let clear = cipher(&[0x11; 32])
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: wire,
+                        aad: REQUEST,
+                    },
+                )
+                .unwrap();
+            let mut command: Value = serde_json::from_slice(&clear).unwrap();
+            assert!(
+                command
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("time")
+                    .unwrap()
+                    .is_u64()
+            );
+            assert_eq!(
+                command,
+                json!({"op":"renew_status","csr":"-----BEGIN CERTIFICATE REQUEST-----fixture"})
+            );
+            let mut reply = vec![91; 12];
+            reply.extend(
+                cipher(&[0x22; 32])
+                    .encrypt(
+                        Nonce::from_slice(&[91; 12]),
+                        Payload {
+                            msg: br#"{"bound":true,"eligibleAt":1234,"due":false}"#,
+                            aad: nonce,
+                        },
+                    )
+                    .unwrap(),
+            );
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
+        });
+        assert!(reader.fetch(json!({"op":"renew_status"})).await.is_err());
+        assert!(reader.fetch(json!({"op":"renew"})).await.is_err());
+        let data = reader
+            .renew_status("-----BEGIN CERTIFICATE REQUEST-----fixture")
+            .await
+            .unwrap();
+        assert_eq!(data["bound"], true);
+        assert_eq!(data["due"], false);
+        peer.await.unwrap();
     }
 
     #[tokio::test]

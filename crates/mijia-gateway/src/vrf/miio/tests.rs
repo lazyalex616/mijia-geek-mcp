@@ -178,6 +178,80 @@ async fn mock(mode: &'static str) -> (Vrf, JoinHandle<usize>) {
 }
 
 #[tokio::test]
+async fn equivalent_live_reads_share_one_physical_query() {
+    let (vrf, server) = mock("read").await;
+    let (a, b) = tokio::join!(
+        vrf.fetch(json!({"op":"vrf_read"})),
+        vrf.fetch(json!({"op":"vrf_read"}))
+    );
+    let result = a.unwrap();
+    assert_eq!(result, b.unwrap());
+    assert_eq!(result["devices"][1]["online"], true);
+    assert_eq!(server.await.unwrap(), 0);
+    assert_eq!(vrf.audit()["readBatches"], 1);
+    assert_eq!(vrf.audit()["coalescedReads"], 1);
+}
+#[tokio::test]
+async fn lost_observation_gets_one_read_only_retry_on_new_socket() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut vrf = build(&config()).unwrap();
+    vrf.peer.loopback(socket.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        let s = peer();
+        let mut first = None;
+        for index in 0..2 {
+            let (hello, remote) = recv(&socket).await;
+            assert_eq!(&hello[..4], &[0x21, 0x31, 0, 32]);
+            if let Some(prior) = first {
+                assert_ne!(prior, remote)
+            }
+            first = Some(remote);
+            let mut answer = [0; 32];
+            answer[..4].copy_from_slice(&hello[..4]);
+            answer[8..12].copy_from_slice(&123u32.to_be_bytes());
+            answer[12..16].copy_from_slice(&STAMP.to_be_bytes());
+            socket.send_to(&answer, remote).await.unwrap();
+            let (mut raw, from) = recv(&socket).await;
+            assert_eq!(from, remote);
+            let q: Value = serde_json::from_slice(s.payload(STAMP, &mut raw).unwrap()).unwrap();
+            assert_eq!(q["method"], "get_properties");
+            if index == 0 {
+                continue;
+            }
+            let mut result = q["params"].as_array().unwrap().clone();
+            for (r, v) in result.iter_mut().zip([
+                json!(false),
+                json!(1),
+                json!(0),
+                json!(26),
+                json!(2),
+                json!(21),
+            ]) {
+                assert_eq!(r["did"], "proxy.123.1");
+                r["code"] = json!(0);
+                r["value"] = v;
+            }
+            socket
+                .send_to(
+                    &s.encode(STAMP, &json!({"id":q["id"],"result":result}))
+                        .unwrap(),
+                    from,
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let value = vrf.fetch(json!({"op":"vrf_read"})).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(value["devices"][0]["values"]["4/2"], 21);
+    assert!(value["devices"][0].get("error").is_none());
+    let stats = vrf.audit();
+    assert_eq!(stats["retries"], 1);
+    assert_eq!(stats["recovered"], 1);
+    assert_eq!(stats["incompleteBatches"], 0);
+}
+
+#[tokio::test]
 async fn direct_reads_preserve_unit_boundaries_and_partial_results() {
     let (v, s) = mock("read").await;
     let all = v.fetch(json!({"op":"vrf_read"})).await.unwrap();

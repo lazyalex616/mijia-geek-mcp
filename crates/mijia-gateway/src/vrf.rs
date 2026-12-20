@@ -2,6 +2,8 @@
 //! The token, private host, unit labels and exact grants belong to the NAS.
 //! No client-supplied network addresses, synthetic child IDs or cloud fallback.
 mod miio;
+mod reads;
+use reads::{Flight, ReadStats, Reads};
 
 use miio::Peer;
 use mijia_service::{
@@ -59,6 +61,8 @@ pub struct Vrf {
     grants: HashSet<Address>,
     // The physical parent is a single serial bus shared by all its children.
     serial: Mutex<()>,
+    reads: Reads,
+    stats: ReadStats,
 }
 
 fn numeric(s: &str) -> bool {
@@ -145,6 +149,8 @@ impl Vrf {
             grants,
             peer: Peer::new(cfg.host, parent, token),
             serial: Mutex::new(()),
+            reads: Reads::default(),
+            stats: ReadStats::default(),
         })
     }
 
@@ -178,29 +184,71 @@ impl Vrf {
                     .ok_or(Error::Invalid("unbound VRF child"))?,
             ),
         };
-        let end = Instant::now() + BUDGET;
+        let started = Instant::now();
+        let end = started + BUDGET;
+        let key = request.get("did").and_then(Value::as_str);
+        let leader = match self.reads.enter(key) {
+            Flight::Leader(owner) => owner,
+            Flight::Follower(mut response) => {
+                self.stats.join();
+                timeout_at(end, response.changed())
+                    .await
+                    .map_err(|_| Error::Timeout("shared VRF read"))?
+                    .map_err(|_| Error::Unavailable("shared VRF read cancelled"))?;
+                return response
+                    .borrow()
+                    .clone()
+                    .ok_or(Error::Unavailable("shared VRF read"));
+            }
+        };
         let _guard = timeout_at(end, self.serial.lock())
             .await
             .map_err(|_| Error::Busy("VRF bus"))?;
-        let session = timeout_at(end, self.peer.open()).await;
+        let result = self.scan(units, end).await;
+        self.stats.finished(&result, started.elapsed());
+        leader.publish(&result);
+        Ok(result)
+    }
+
+    pub(crate) fn audit(&self) -> Value {
+        self.stats.snapshot()
+    }
+
+    async fn scan(&self, units: &[Unit], end: Instant) -> Value {
+        let mut retry = true;
+        let mut session = timeout_at(end, self.peer.open()).await;
+        if matches!(session, Ok(Err(Error::Timeout(_) | Error::Unavailable(_))))
+            && Instant::now() < end
+        {
+            self.stats.retry();
+            retry = false;
+            session = timeout_at(end, self.peer.open()).await;
+            if matches!(session, Ok(Ok(_))) {
+                self.stats.recovered()
+            }
+        }
         let mut rows = Vec::with_capacity(units.len());
+        let mut retry_index = None;
         for unit in units {
             let did = &unit.did;
             let mut row = json!({"did":did,"name":unit.name,"roomName":unit.room,"model":MODEL,
                 "online":false,"values":{}});
             if Instant::now() >= end {
-                row["error"] = json!("budget_exhausted");
+                row["error"] = json!("budget_exhausted")
             } else if let Ok(Ok(bus)) = &session {
                 match timeout_at(end, bus.properties(did, &PORTS)).await {
-                    Ok(Ok(values)) => {
-                        row["online"] = json!(!values.is_empty());
-                        if values.len() != PORTS.len() {
-                            row["error"] = json!("incomplete_properties");
-                        }
-                        row["values"] = Value::Object(values);
-                    }
+                    Ok(Ok(values)) => read_values(&mut row, values),
                     Ok(Err(Error::Protocol(_))) => row["error"] = json!("invalid_reply"),
-                    Ok(Err(_)) => row["error"] = json!("local_read_failed"),
+                    Ok(Err(_)) => {
+                        row["error"] = json!("local_read_failed");
+                        // A delayed packet must never be decoded as another child's response.
+                        // Abandon this socket. Serve the other children before a single retry.
+                        session = timeout_at(end, self.peer.open()).await;
+                        if retry {
+                            retry_index = Some(rows.len());
+                            retry = false;
+                        }
+                    }
                     Err(_) => row["error"] = json!("budget_exhausted"),
                 }
             } else {
@@ -208,7 +256,20 @@ impl Vrf {
             }
             rows.push(row);
         }
-        Ok(json!({"route":"vrf_lan","transport":TRANSPORT,"parent":self.parent,"devices":rows}))
+        if let Some(index) = retry_index
+            && let Ok(Ok(bus)) = &session
+            && Instant::now() < end
+        {
+            self.stats.retry();
+            if let Ok(Ok(values)) = timeout_at(end, bus.properties(&units[index].did, &PORTS)).await
+            {
+                if values.len() == PORTS.len() {
+                    self.stats.recovered()
+                }
+                read_values(&mut rows[index], values)
+            }
+        }
+        json!({"route":"vrf_lan","transport":TRANSPORT,"parent":self.parent,"devices":rows})
     }
 
     async fn write(&self, address: &Address, value: &Value) -> Result<Value> {
@@ -231,6 +292,7 @@ impl Vrf {
         let _guard = timeout(Duration::from_secs(1), self.serial.lock())
             .await
             .map_err(|_| UNSENT)?;
+        self.reads.invalidate();
         let bus = self.peer.open().await.map_err(|_| UNSENT)?;
         // The initial clock handshake alone does not authenticate the peer.
         // Require a valid, correctly addressed property reply before sending
@@ -257,6 +319,15 @@ impl Vrf {
         };
         Ok(json!({"status":status,"transport":TRANSPORT}))
     }
+}
+
+fn read_values(row: &mut Value, values: serde_json::Map<String, Value>) {
+    row.as_object_mut().expect("VRF row").shift_remove("error");
+    row["online"] = json!(!values.is_empty());
+    if values.len() != PORTS.len() {
+        row["error"] = json!("incomplete_properties")
+    }
+    row["values"] = Value::Object(values)
 }
 
 impl Reader for Vrf {

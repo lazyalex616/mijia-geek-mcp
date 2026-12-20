@@ -116,6 +116,27 @@
             "minLength": 1,
             "maxLength": 128
           },
+          "op": {
+            "enum": [
+              "explain",
+              "lint",
+              "simulate",
+              "conflicts"
+            ]
+          },
+          "rule": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "snapshot": {
+            "type": "object"
+          },
+          "room": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
           "section": {
             "description": "可选的只读本地诊断。offline 可用 device 和 property 通过本地清单核对单项实测，acHistory 需指定 device。",
             "type": "string",
@@ -125,7 +146,12 @@
               "health",
               "automation",
               "events",
-              "acHistory"
+              "acHistory",
+              "inspect",
+              "bridge",
+              "network",
+              "metrics",
+              "certDoctor"
             ]
           },
           "device": {
@@ -5830,10 +5856,72 @@
     {
       "name": "mijia_control",
       "title": "预览或执行本地控制",
-      "description": "仅通过绑定中枢操作授权设备。items 每项给出 device 和 property/value 或 action/in。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
+      "description": "可选 items、bridge（极客图内刷新或授权灯控）或 automation（单条暂停、恢复和确认）。三者互斥。items 每项给出 device 和 property/value 或 action/in。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "bridge": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "op": {
+                "enum": [
+                  "set",
+                  "refresh"
+                ]
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "op"
+            ],
+            "additionalProperties": false
+          },
+          "automation": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "enum": [
+                  "pause",
+                  "resume",
+                  "acknowledge"
+                ]
+              },
+              "rule": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "device": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "rule"
+                ]
+              },
+              {
+                "required": [
+                  "device"
+                ]
+              }
+            ]
+          },
           "scene": {
             "type": "string",
             "minLength": 1,
@@ -5917,8 +6005,10 @@
           }
         },
         "additionalProperties": false,
-        "required": [
-          "items"
+        "oneOf": [
+          {"required":["items"]},
+          {"required":["bridge"],"not":{"required":["scene"]}},
+          {"required":["automation"],"not":{"required":["scene"]}}
         ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       },

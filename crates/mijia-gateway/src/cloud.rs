@@ -28,6 +28,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::network::Purpose;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand_core::{OsRng, RngCore};
 use rc4::{KeyInit, Rc4, StreamCipher, consts::U32};
@@ -88,6 +89,13 @@ pub(super) async fn authorize(
 }
 
 async fn authorized(account: &str, pass_token: &str) -> CloudResult<(Client, Auth)> {
+    authorized_for(account, pass_token, Purpose::Camera).await
+}
+async fn authorized_for(
+    account: &str,
+    pass_token: &str,
+    purpose: Purpose,
+) -> CloudResult<(Client, Auth)> {
     if !decimal_id(account) || !cookie_value(pass_token) {
         return Err(AUTH);
     }
@@ -96,11 +104,12 @@ async fn authorized(account: &str, pass_token: &str) -> CloudResult<(Client, Aut
         .user_agent(concat!("mijia-geek-mcp/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| NETWORK)?;
-    let auth = login(&client, account, pass_token).await?;
+    let auth = login(&client, account, pass_token, purpose).await?;
     Ok((client, auth))
 }
 
@@ -316,14 +325,16 @@ impl LoginCookies {
 }
 
 struct Auth {
+    purpose: Purpose,
     cookie: HeaderValue,
     security: Zeroizing<Vec<u8>>,
 }
 
-async fn login(client: &Client, account: &str, token: &str) -> CloudResult<Auth> {
+async fn login(client: &Client, account: &str, token: &str, purpose: Purpose) -> CloudResult<Auth> {
     let cookie = secret_header(Zeroizing::new(format!(
         "userId={account}; passToken={token}"
     )))?;
+    purpose.begin()?;
     let response = client
         .get(LOGIN)
         .header(COOKIE, cookie)
@@ -340,6 +351,7 @@ async fn login(client: &Client, account: &str, token: &str) -> CloudResult<Auth>
         cookies.security = security_bytes(encoded)?;
     }
     for _ in 0..5 {
+        purpose.begin()?;
         let response = client.get(url.clone()).send().await.map_err(|_| NETWORK)?;
         let status = response.status();
         if !status.is_success() && !status.is_redirection() {
@@ -353,6 +365,7 @@ async fn login(client: &Client, account: &str, token: &str) -> CloudResult<Auth>
                 cookies.service.as_str()
             )))?;
             return Ok(Auth {
+                purpose,
                 cookie,
                 security: cookies.security,
             });
@@ -472,6 +485,7 @@ impl Auth {
         let nonce = nonce()?;
         let key = signed_nonce(&self.security, &nonce);
         let form = make_form(&key, &nonce, path, params)?;
+        self.purpose.begin()?;
         let response = client
             .post(format!("{API}{path}"))
             .header(COOKIE, self.cookie.clone())
@@ -700,7 +714,7 @@ pub async fn gateway_code(raw: &[u8], did: &str, ip: Ipv4Addr) -> mijia_service:
     }
     let account: Account<'_> = serde_json::from_slice(raw)
         .map_err(|_| Error::Invalid("private Xiaomi Home account file"))?;
-    let (client, auth) = authorized(account.account, account.pass_token)
+    let (client, auth) = authorized_for(account.account, account.pass_token, Purpose::Login)
         .await
         .map_err(cloud_failure)?;
     let devices: Devices = auth

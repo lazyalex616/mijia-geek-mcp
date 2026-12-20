@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod enroll;
 mod files;
+mod lan;
 mod local_check;
 mod prewarm;
 mod profile;
@@ -73,6 +74,12 @@ fn main() -> ExitCode {
         && verb == "enroll"
     {
         return enroll::run(rest);
+    }
+    if let [verb, rest @ ..] = args.as_slice()
+        && verb == "lan"
+        && !rest.iter().any(|v| matches!(v.as_str(), "-h" | "--help"))
+    {
+        return lan::run(rest);
     }
     if args == ["native-check"] {
         return local_check::run();

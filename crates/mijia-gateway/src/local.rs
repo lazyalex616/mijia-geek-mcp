@@ -96,6 +96,21 @@ impl Reader for Local {
                 .as_str()
                 .ok_or(Error::Invalid("reader op"))?
                 .to_owned();
+            if op == "network_audit" {
+                let mut report = crate::network::audit();
+                if let Some(bus) = &self.vrf {
+                    report["vrf"] = bus.audit();
+                }
+                return Ok(report);
+            }
+            if op == "cert_doctor" {
+                return self
+                    .central
+                    .as_ref()
+                    .ok_or(Error::Unavailable("native MIPS disabled"))?
+                    .doctor()
+                    .await;
+            }
             let vrf = op == "vrf_read";
             let route = self.destination(vrf);
             if op == "routes" {
@@ -216,6 +231,11 @@ mod tests {
         );
         assert_eq!(legacy.0.load(Ordering::Relaxed), 0);
         assert!(local.fetch(json!({"op":"signals"})).await.is_err());
+        assert_eq!(legacy.0.load(Ordering::Relaxed), 0);
+        let audit = local.fetch(json!({"op":"network_audit"})).await.unwrap();
+        assert_eq!(audit["vrf"]["readBatches"], 0);
+        assert!(audit["requests"]["pairedIssuance"]["blocked"].is_number());
+        assert!(local.fetch(json!({"op":"cert_doctor"})).await.is_err());
         assert_eq!(legacy.0.load(Ordering::Relaxed), 0);
         let route = local.fetch(json!({"op":"routes"})).await.unwrap();
         assert_eq!(route["hubTransport"], "ha_adapter");

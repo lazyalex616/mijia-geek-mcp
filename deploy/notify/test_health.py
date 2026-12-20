@@ -33,6 +33,12 @@ class Notifications(unittest.TestCase):
     def step(self, now, *codes, left=300000):
         return health.tick(self.state, sample(now, codes, left), now, Path("/synthetic"))
 
+    def test_renewal_milestones_are_explicit(self):
+        for level, expected in (("upcoming", {"cert_week"}), ("due", {"cert_week", "cert_due"}), (None, set())):
+            data = json.loads(sample(DAY))
+            data["nativeHub"]["certificateWarning"] = level
+            self.assertEqual(health.issues(json.dumps(data).encode(), DAY), (expected, False))
+
     def test_aggregate_debounce_and_recovery(self):
         bad = ("hub_offline", "device_offline", "automation")
         self.assertEqual(self.step(DAY, *bad), "quiet")

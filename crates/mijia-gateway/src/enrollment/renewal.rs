@@ -28,7 +28,7 @@ pub struct Check {
     pub renewed: Result<bool>,
 }
 
-enum Issuer {
+pub(super) enum Issuer {
     Paired(Box<LocalReader>),
     Direct {
         dir: PathBuf,
@@ -38,7 +38,11 @@ enum Issuer {
 }
 
 impl Issuer {
-    fn load(dir: &Path, trusted: &str, provider: &mut &'static str) -> Result<(Self, [u8; 32])> {
+    pub(super) fn load(
+        dir: &Path,
+        trusted: &str,
+        provider: &mut &'static str,
+    ) -> Result<(Self, [u8; 32])> {
         let issuer = dir.join("issuer.json");
         match issuer.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -88,7 +92,12 @@ impl Issuer {
 
     async fn issue(self, csr: String) -> Result<Value> {
         match self {
-            Self::Paired(reader) => reader.renew_request(&csr).await,
+            Self::Paired(reader) => {
+                crate::network::Purpose::PairedIssue
+                    .begin()
+                    .map_err(Error::Unavailable)?;
+                reader.renew_request(&csr).await
+            }
             Self::Direct {
                 dir,
                 trusted,

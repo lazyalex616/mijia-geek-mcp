@@ -7,6 +7,7 @@ pub mod enrollment;
 pub mod local;
 pub mod miot;
 pub mod mips;
+pub mod network;
 pub mod protocol;
 pub mod reader;
 mod rpc;

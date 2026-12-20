@@ -102,7 +102,12 @@ fn checked_grant(p: &Provider, raw: &[u8]) -> Result<Grant> {
     if g.refresh_pending {
         return Err(AUTH);
     }
-    if g.client_id != p.client_id || !valid(&g.refresh_token) || !valid(&g.client_secret) {
+    if g.client_id != p.client_id
+        || !valid(&g.refresh_token)
+        || !valid(&g.client_secret)
+        || !valid(&g.access_token)
+        || g.expires_at == 0
+    {
         return Err(CONFIG);
     }
     Ok(g)
@@ -180,6 +185,13 @@ fn certificate(response: Value) -> Result<Value> {
     }
     Ok(json!({"cert_pem":pem}))
 }
+pub(super) fn inspect(dir: &Path, trusted: &str, config: &[u8], now: u64) -> Result<Value> {
+    let p = parse(config, trusted)?;
+    let grant = checked_grant(&p, &read_private(&dir.join("oauth.json"))?)?;
+    Ok(
+        json!({"localGrantValid":true,"refreshNeeded":grant.expires_at<=now.saturating_add(300),"authorityVerified":false}),
+    )
+}
 pub(super) fn validate(dir: &Path, trusted: &str, config: &[u8]) -> Result<()> {
     let p = parse(config, trusted)?;
     checked_grant(&p, &read_private(&dir.join("oauth.json"))?)?;
@@ -190,6 +202,12 @@ pub(super) async fn issue(dir: &Path, trusted: &str, config: &[u8], csr: &str) -
     let path = dir.join("oauth.json");
     let raw = read_private(&path)?;
     let mut g = checked_grant(&p, &raw)?;
+    // Enforce policy before reserving a single-use authorization token.
+    if !crate::network::Purpose::Certificate.allowed() {
+        crate::network::Purpose::Certificate
+            .begin()
+            .map_err(Error::Unavailable)?;
+    }
     let client = Client::builder()
         .https_only(true)
         .no_proxy()
@@ -208,6 +226,9 @@ pub(super) async fn issue(dir: &Path, trusted: &str, config: &[u8], csr: &str) -
             return Err(CONFIG);
         }
         let pending = reserve(&path, &mut g, &raw)?;
+        crate::network::Purpose::Token
+            .begin()
+            .map_err(Error::Unavailable)?;
         let r = client.execute(request).await.map_err(|_| AUTH)?;
         rotate(&mut g, bounded(r, AUTH).await?, now)?;
         if *read_private(&path)? != *pending
@@ -220,6 +241,9 @@ pub(super) async fn issue(dir: &Path, trusted: &str, config: &[u8], csr: &str) -
     if !valid(&g.access_token) {
         return Err(AUTH);
     }
+    crate::network::Purpose::Certificate
+        .begin()
+        .map_err(Error::Unavailable)?;
     let reply = client
         .post(&p.certificate_url)
         .header("X-Client-AppId", p.client_id)

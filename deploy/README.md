@@ -8,7 +8,7 @@
 | 本机常驻 | 计划任务、launchd 或 systemd 用户服务启动，仅监听回环地址 | 多个本机客户端共用登录 |
 | 私有服务器 | Docker 或受管进程提供共享的 Streamable HTTP 端点 | 多台机器共用 NAS 上的登录与草稿 |
 
-## Native development build (unreleased)
+## Native packages and local builds
 
 准备 Rust 1.99.1 或更高版本、CMake 和平台 C/C++ 工具链。运行 `cargo build --locked --release -p mijia-geek-mcp`，使用 `target/release/` 下的程序。已有验收包时先核对压缩包的 `.sha256`，再核对内部 `SHA256SUMS`。包内含程序和 MIT 许可证，运行时无需脚本语言、数据库或模型 API 密钥。
 
@@ -180,7 +180,7 @@ The native `rules` client connects to the MCP HTTP endpoint named by `OH_MY_SAGE
 
 ### Release tags
 
-The fork's `main` branch retains the previous tag-triggered publication workflow. The migration branch's committed `release.yml` only builds and tests. On this fork, a dedicated commit with the prefix `[native-check] ` on `refactor/remove-web` requests the five-platform rehearsal while the workflow is absent from the default branch's dispatch list. Ordinary pushes do not start its runners. Do not push or mirror `v*` tags.
+The Rust revision of `release.yml` only builds and tests. On this fork a dedicated `[native-check] ` commit on `refactor/remove-web` requests the five native platforms and both container checks. Publish only the verified commit with the owner's authorization. Never mirror upstream tags or publish to npm.
 
 ## 设备检索与偏好
 

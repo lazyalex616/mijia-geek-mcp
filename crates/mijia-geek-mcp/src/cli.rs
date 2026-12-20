@@ -1,8 +1,11 @@
 //! A short-lived client of the existing server. Never start a gateway session here.
+mod analyze;
 mod climate;
 mod control;
 pub(crate) mod discover;
 mod display;
+mod home;
+mod scenario;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +25,12 @@ enum Task {
     Climate,
     Local,
     Watch(usize),
+    Home,
+    Manage,
+    Sim,
+    Lint,
+    Mixed,
+    Ble,
     Scenes,
     Version,
     Doctor,
@@ -36,6 +45,26 @@ pub struct Command {
     fields: Option<Vec<String>>,
 }
 
+fn args_untrusted_bridge(args: &Value, data: &Value) -> bool {
+    if args.get("bridge").is_none() {
+        return false;
+    }
+    let item = &data["items"][0];
+    if data["transport"] != "geek_bridge" {
+        return true;
+    }
+    if data["complete"] != true {
+        return false;
+    }
+    if args["execute"] != true {
+        return item["status"] != "preview";
+    }
+    if args["bridge"]["op"] == "refresh" {
+        return item["status"] != "sampled" || item["actual"].is_null();
+    }
+    !matches!(item["status"].as_str(), Some("verified" | "unchanged"))
+        || item["actual"] != args["bridge"]["value"]
+}
 fn number(value: &str, max: u64) -> Parsed<u64> {
     value
         .parse()
@@ -55,7 +84,10 @@ impl Command {
             (s, _) if s.starts_with('-') => return Ok(None),
             (s, r) => (s, r),
         };
-        let ac_history = verb == "ac" && rest.first().is_some_and(|v| v == "history");
+        let ac_history = verb == "ac"
+            && rest
+                .first()
+                .is_some_and(|v| matches!(v.as_str(), "history" | "stats"));
         let mut args = json!({});
         let mut names = vec![];
         let mut lights = None;
@@ -85,8 +117,10 @@ impl Command {
                     continue;
                 }
                 "--dry-run" | "--execute"
-                    if matches!(verb, "set" | "action" | "batch" | "scene" | "ac")
-                        && execute.is_none() =>
+                    if matches!(
+                        verb,
+                        "set" | "action" | "batch" | "scene" | "ac" | "automation" | "bridge"
+                    ) && execute.is_none() =>
                 {
                     execute = Some(arg == "--execute");
                     continue;
@@ -124,18 +158,25 @@ impl Command {
                 }
                 "--allow-ha" if matches!(verb, "get" | "snapshot") => ("allowHa", json!(true)),
                 "--cursor" if matches!(verb, "watch" | "events") => ("cursor", json!(next()?)),
-                "--minutes" if ac_history || matches!(verb, "history" | "trace" | "doctor") => (
-                    "minutes",
-                    json!(number(
-                        next()?,
-                        if ac_history || verb == "history" {
-                            525600
-                        } else {
-                            10080
-                        }
-                    )?),
-                ),
-                "--days" if ac_history || verb == "history" => {
+                "--minutes"
+                    if ac_history
+                        || matches!(verb, "history" | "trace" | "doctor" | "stats")
+                        || (verb == "automation"
+                            && rest.first().is_some_and(|v| v == "replay")) =>
+                {
+                    (
+                        "minutes",
+                        json!(number(
+                            next()?,
+                            if ac_history || matches!(verb, "history" | "stats") {
+                                525600
+                            } else {
+                                10080
+                            }
+                        )?),
+                    )
+                }
+                "--days" if ac_history || matches!(verb, "history" | "stats") => {
                     ("minutes", json!(number(next()?, 365)? * 1440))
                 }
                 "--limit" if ac_history || matches!(verb, "history" | "trace" | "watch") => {
@@ -158,13 +199,17 @@ impl Command {
             args[key] = value;
         }
         let task = match (verb, names.as_slice()) {
+            ("ble", [file]) => {
+                args = json!({"file":file});
+                Task::Ble
+            }
             ("status", []) => {
                 args["verify"] = json!(true);
                 Task::Tool("mijia_status")
             }
             ("version" | "tools", []) => Task::Version,
             ("doctor", []) => Task::Doctor,
-            ("devices", []) => {
+            ("devices", []) if execute.is_none() => {
                 args["response_format"] = json!("json");
                 Task::Tool("mijia_get_devices")
             }
@@ -197,7 +242,7 @@ impl Command {
                 Task::History(props.first().map(|v| v.to_string()))
             }
             ("trace", [rule]) => Task::Trace(rule.to_string()),
-            ("ac", ["history", device]) if ac_history && execute.is_none() => {
+            ("ac", ["history" | "stats", device]) if ac_history && execute.is_none() => {
                 args["device"] = json!(device);
                 args["section"] = json!("acHistory");
                 Task::Local
@@ -207,9 +252,91 @@ impl Command {
                 args = json!({"section":"offline","device":device,"property":property});
                 Task::Local
             }
-            ("cert", ["status" | "doctor"])
+            ("cert", ["doctor"]) | ("network", ["audit"]) => {
+                args["section"] = json!(if verb == "network" {
+                    "network"
+                } else {
+                    "certDoctor"
+                });
+                Task::Local
+            }
+            ("metrics", [] | [_]) => {
+                args["section"] = json!("metrics");
+                if let Some(n) = names.first() {
+                    args["device"] = json!(n)
+                }
+                Task::Local
+            }
+            ("bridge", ["status"] | ["status", _]) if execute.is_none() => {
+                args["section"] = json!("bridge");
+                if let Some(n) = names.get(1) {
+                    args["device"] = json!(n)
+                }
+                Task::Local
+            }
+            ("bridge", ["refresh", n] | ["set", n, _]) => {
+                let mut cmd = json!({"op":names[0],"name":n});
+                if let Some(v) = names.get(2) {
+                    cmd["value"] = match *v {
+                        "开" | "on" | "true" => json!(true),
+                        "关" | "off" | "false" => json!(false),
+                        _ => return Err("expected on/off"),
+                    };
+                }
+                args = json!({"bridge":cmd,"execute":execute.unwrap_or(false)});
+                Task::Manage
+            }
+            (
+                "automation",
+                [
+                    op @ ("pause" | "resume" | "acknowledge"),
+                    kind @ ("device" | "rule"),
+                    target,
+                ],
+            ) => {
+                args = json!({"automation":{"op":op,(*kind):target},"execute":execute.unwrap_or(false)});
+                Task::Manage
+            }
+            ("automation", ["lint", path]) if execute.is_none() => {
+                args = json!({"file":path});
+                Task::Lint
+            }
+            ("automation", ["simulate", path]) if execute.is_none() => {
+                args = json!({"file":path});
+                Task::Sim
+            }
+            ("automation", ["explain"] | ["explain", _] | ["lint"]) if execute.is_none() => {
+                args = json!({"section":"inspect","op":names[0]});
+                if let Some(rule) = names.get(1) {
+                    args["rule"] = json!(rule);
+                }
+                Task::Local
+            }
+            ("scene", ["run", file]) => {
+                args = json!({"file":file,"execute":execute.unwrap_or(false)});
+                Task::Mixed
+            }
+            ("ac", ["comfort"] | ["comfort", _])
+            | ("room", ["status"] | ["status", _])
+            | ("automation", ["conflicts"] | ["replay", _])
+            | ("routes", [] | [_])
+            | ("diagnose", [])
+            | ("backup", [_])
+            | ("stats", [_] | [_, _])
+            | ("benchmark", [] | [_])
+            | ("alias", ["list"])
+            | ("backup", ["diff", _, _])
+                if execute.is_none() =>
+            {
+                args["verb"] = json!(verb);
+                args["words"] = json!(names);
+                Task::Home
+            }
+            ("cert", ["status"])
             | ("health" | "offline" | "events", [])
-            | ("automation", [] | ["status"]) => {
+            | ("automation", [] | ["status"])
+                if execute.is_none() =>
+            {
                 args["section"] = json!(verb);
                 Task::Local
             }
@@ -246,6 +373,23 @@ impl Command {
         }
         if matches!(self.task, Task::Climate) && self.args["_list"] == true {
             return self.print(&climate::list()?);
+        }
+        if matches!(self.task, Task::Ble) {
+            return self.print(&home::ble(home::file_value(&self.args["file"])?)?);
+        }
+        if matches!(self.task, Task::Lint) {
+            let raw = control::load(
+                std::path::Path::new(self.args["file"].as_str().unwrap_or_default()),
+                false,
+            )
+            .map_err(Error::Invalid)?;
+            return self.print(&mijia_mcp::tools::lint_automation(raw.as_bytes())?);
+        }
+        if matches!(self.task, Task::Home)
+            && self.args["words"][0] == "diff"
+            && self.args["verb"] == "backup"
+        {
+            return self.print(&analyze::diff(&self.args["words"])?);
         }
         let client = crate::profile::connect().await?;
         let data = match self.task {
@@ -344,10 +488,32 @@ impl Command {
             }
             Task::Control { .. } => "mijia_control",
             Task::Climate => return climate::call(client, args).await,
+            Task::Home => return home::run(client, &args).await,
+            Task::Sim => {
+                let snapshot = home::file_value(&args["file"])?;
+                return home::status(
+                    client,
+                    json!({"section":"inspect","op":"simulate","snapshot":snapshot}),
+                )
+                .await;
+            }
+            Task::Mixed => return scenario::run(client, &args).await,
+            Task::Manage => "mijia_control",
             Task::Local => "mijia_status",
             _ => unreachable!("local or metadata command"),
         };
         let mut data = client.call(tool, args).await?;
+        if matches!(self.task, Task::Manage)
+            && (data["execute"] != self.args["execute"]
+                || data["localOnly"] != true
+                || !data["items"].is_array()
+                || !data["complete"].is_boolean()
+                || (args_untrusted_bridge(&self.args, &data)))
+        {
+            return Err(Error::Protocol(
+                "unverified local receipt; inspect state and do not resend",
+            ));
+        }
         if matches!(self.task, Task::Local) {
             return data
                 .get_mut("local")
@@ -390,6 +556,9 @@ impl Command {
             {
                 Err(Error::Unavailable("offline probe incomplete"))
             }
+            Task::Manage | Task::Mixed if data["complete"] != true => Err(Error::Conflict(
+                "incomplete plan; check receipts without resending",
+            )),
             Task::Climate if data["complete"] != true => Err(Error::Conflict(
                 "incomplete local AC result, inspect the device before making changes",
             )),

@@ -2,7 +2,10 @@
 //!
 //! Keep the signing key in a private, host-local directory. Only the CSR goes
 //! to the authorized issuer. No access tokens or HA files are read here.
+mod diagnostic;
 mod direct;
+pub use diagnostic::direct_guide;
+pub(crate) use diagnostic::{preflight, renewal_history, write_outcome};
 mod renewal;
 pub use renewal::renew_if_due;
 use std::{

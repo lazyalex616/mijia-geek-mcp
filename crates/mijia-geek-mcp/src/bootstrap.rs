@@ -49,6 +49,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         Command::Help | Command::Version => unreachable!("handled before server initialization"),
     };
     // 先完成监听或 stdio 初始化，避免启动失败时消耗一次性登录码。
+    gateway.network.install().map_err(std::io::Error::other)?;
     let sessions = Arc::new(Sessions::new(connector(gateway.connector)));
     let private = state_directory().map_err(std::io::Error::other)?;
     let state = FileState::new(private.clone());
@@ -87,6 +88,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         gateway.address,
     )
     .with_reader(gateway.reader)
+    .with_bridge(gateway.bridge, gateway.automation.1.clone())
     .with_automation(gateway.automation.0, gateway.automation.1)
     .with_camera(
         camera

@@ -1,8 +1,12 @@
 //! Tool implementations shared by stdio and HTTP with injected adapters.
 pub mod alignment;
 mod automation;
+pub use automation::lint_automation;
+mod bridge;
+mod climate_stats;
 mod display;
 mod local;
+mod metrics;
 mod observe;
 mod read;
 mod return_signal;
@@ -47,7 +51,9 @@ pub struct Operations {
     state: Arc<dyn State>,
     drafts: Drafts,
     automation: automation::Automation,
+    bridge: bridge::Bridge,
     native: local::Native,
+    metrics: metrics::Metrics,
     observations: observe::Observations,
     address: Option<String>,
     reader: Option<Arc<dyn Reader>>,
@@ -126,7 +132,9 @@ impl Operations {
             camera_window: AtomicU64::new(0),
             drafts,
             automation: automation::Automation::default(),
+            bridge: bridge::Bridge::default(),
             native: local::Native::default(),
+            metrics: metrics::Metrics::default(),
             observations: observe::Observations::default(),
             cache: Mutex::new(None),
         }
@@ -281,6 +289,18 @@ impl Operations {
             .unwrap_or(result::DISPLAY_LIMIT as u64) as usize;
         let markdown = args["response_format"] == "markdown";
         let mutating = contract.mutating(&args);
+        let measure = matches!(
+            name,
+            "mijia_get_devices"
+                | "mijia_get_properties"
+                | "mijia_get_data_sources"
+                | "mijia_snapshot"
+                | "mijia_climate"
+                | "mijia_control"
+                | "mijia_control_capabilities"
+        )
+        .then(|| args.clone());
+        let started = Instant::now();
         let outcome = match name {
             "mijia_auth" => self.auth(&mut args).await,
             "mijia_status" if args.get("section").is_some() => self.inspect_local(&args).await,
@@ -296,6 +316,24 @@ impl Operations {
                 .disconnect()
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
+            "mijia_set_variable" | "mijia_create_variable" | "mijia_delete_variable"
+                if self.bridge_reserved(&args).await =>
+            {
+                Err(Error::Conflict("reserved bridge variable"))
+            }
+            "mijia_control" if args.get("bridge").is_some() => self.bridge_command(&args).await,
+            "mijia_control" if args.get("automation").is_some() => {
+                let exec = args["execute"] == true;
+                let mut item = args["automation"].clone();
+                if exec {
+                    self.automation_manage(&item).await.map(
+                        |v| json!({"execute":true,"complete":true,"items":[v],"localOnly":true}),
+                    )
+                } else {
+                    item["status"] = json!("preview");
+                    Ok(json!({"execute":false,"complete":true,"items":[item],"localOnly":true}))
+                }
+            }
             "mijia_climate" | "mijia_control_capabilities" | "mijia_control" => {
                 if name == "mijia_climate" && args["execute"] == true {
                     self.manual_climate(&args);
@@ -314,6 +352,17 @@ impl Operations {
             _ if contract.write => self.write(name, args).await,
             _ => self.read(name, &args).await,
         };
+        if let Some(parameters) = measure {
+            let elapsed = started.elapsed().as_millis() as u64;
+            match &outcome {
+                Ok(v) => self.record_metrics(name, &parameters, v, elapsed).await,
+                Err(Error::Timeout(_)) => {
+                    self.record_metrics(name, &parameters, &json!({"timeout":true}), elapsed)
+                        .await
+                }
+                Err(_) => {}
+            }
+        }
         let mut value = match outcome {
             Ok(value) => value,
             Err(error) => return self.failure(name, error),
@@ -351,7 +400,14 @@ impl Operations {
         if name == "mijia_climate"
             && let Some(r) = reader.filter(|r| r.native_vrf().is_some())
         {
-            let _guard = self.native.climate.lock().await;
+            if args["execute"] == true {
+                let _guard = self.native.climate.write().await;
+                self.native_allowed(r)?;
+                let reply = control::climate::native(r, args).await?;
+                self.record_climate(r, &reply).await;
+                return Ok(reply);
+            }
+            let _guard = self.native.climate.read().await;
             self.native_allowed(r)?;
             let reply = control::climate::native(r, args).await?;
             self.record_climate(r, &reply).await;

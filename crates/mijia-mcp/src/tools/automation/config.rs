@@ -10,6 +10,12 @@ use std::{collections::HashSet, io::Read, path::Path};
 pub(super) struct Policy {
     pub hub_did: String,
     #[serde(default)]
+    pub comfort: Vec<Comfort>,
+    #[serde(default)]
+    pub thermometers: Vec<Thermometer>,
+    #[serde(skip)]
+    pub digest: [u8; 32],
+    #[serde(default)]
     pub mode: Mode,
     pub presets: Vec<Preset>,
     pub rules: Vec<Rule>,
@@ -46,7 +52,7 @@ pub(super) struct Preset {
     pub steps: Vec<Step>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Step {
     pub device: String,
@@ -60,6 +66,8 @@ pub(super) struct Step {
 #[serde(deny_unknown_fields)]
 pub(super) struct Rule {
     pub id: String,
+    #[serde(skip)]
+    pub thermostat: Option<usize>,
     pub preset: String,
     pub trigger: Option<Trigger>,
     pub signal: Option<Signal>,
@@ -77,8 +85,73 @@ pub(super) struct Trigger {
     pub graph: GraphId,
     pub variable: VariableId,
     pub feedback: Option<VariableId>,
+    pub feedback_request: Option<VariableId>,
+    pub parameters: Option<Parameters>,
     #[serde(default = "expiry")]
     pub max_age_seconds: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Parameters {
+    power: Option<VariableId>,
+    temperature: Option<VariableId>,
+    mode: Option<VariableId>,
+    fan: Option<VariableId>,
+}
+impl Parameters {
+    pub fn variables(&self) -> impl Iterator<Item = (&'static str, &VariableId)> {
+        [
+            ("power", &self.power),
+            ("temperature", &self.temperature),
+            ("mode", &self.mode),
+            ("fan", &self.fan),
+        ]
+        .into_iter()
+        .filter_map(|(field, v)| v.as_ref().map(|id| (field, id)))
+    }
+}
+fn minimum() -> u64 {
+    600
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Comfort {
+    pub device: String,
+    #[serde(rename = "deviceKey", skip_serializing)]
+    pub key: String,
+    pub sensor: Address,
+    pub mode: u8,
+    pub target: u8,
+    pub hysteresis: f64,
+    #[serde(default = "minimum")]
+    pub min_on_seconds: u64,
+    #[serde(default = "minimum")]
+    pub min_off_seconds: u64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Thermometer {
+    pub device: String,
+    pub sensor: Address,
+}
+fn valid_sensor(addr: &Address) -> bool {
+    addr.valid() && matches!(addr,Address::Property{did,..} if !did.starts_with("proxy."))
+}
+impl Comfort {
+    fn valid(&self) -> bool {
+        text(&self.device)
+            && self.key.len() == 32
+            && self.key.bytes().all(|c| c.is_ascii_hexdigit())
+            && valid_sensor(&self.sensor)
+            && self.mode <= 1
+            && (16..=32).contains(&self.target)
+            && (0.5..=5.0).contains(&self.hysteresis)
+            && (300..=86400).contains(&self.min_on_seconds)
+            && (300..=86400).contains(&self.min_off_seconds)
+    }
 }
 
 #[derive(Deserialize)]
@@ -175,15 +248,34 @@ impl Policy {
         let mut presets = HashSet::new();
         let mut rules = HashSet::new();
         let mut vars = HashSet::new();
-        let mut total = 0;
+        let mut mapped = HashSet::new();
+        let mut zones = HashSet::new();
+        let mut total = self.comfort.len();
         self.hub_did == trusted
             && !trusted.is_empty()
             && trusted.bytes().all(|c| c.is_ascii_digit())
             && (3..=60).contains(&self.poll_seconds)
             && (60..=86400).contains(&self.manual_seconds)
-            && (1..=24).contains(&self.presets.len())
+            && self.thermometers.len() <= 16
+            && self
+                .thermometers
+                .iter()
+                .all(|t| text(&t.device) && valid_sensor(&t.sensor) && mapped.insert(&t.device))
+            && self.comfort.len() <= 16
+            && self.comfort.iter().all(|c| {
+                c.valid()
+                    && zones.insert(&c.device)
+                    && self
+                        .thermometers
+                        .iter()
+                        .all(|t| t.device != c.device || t.sensor == c.sensor)
+            })
+            && self.presets.len() <= 24
+            && (!self.presets.is_empty() || !self.comfort.is_empty())
             && self.rules.len() <= 24
-            && (self.mode == Mode::Preview || !self.rules.is_empty())
+            && (self.mode == Mode::Preview
+                || !self.rules.is_empty()
+                || self.comfort.iter().any(|c| c.enabled))
             && self.presets.iter().all(|p| {
                 let mut pairs = HashSet::new();
                 text(&p.id)
@@ -196,6 +288,7 @@ impl Policy {
             && self.rules.iter().all(|r| {
                 total += r.conditions.len();
                 text(&r.id)
+                    && !r.id.starts_with("comfort/")
                     && rules.insert(&r.id)
                     && presets.contains(r.preset.as_str())
                     && (r.pulse_age().is_some() || !r.conditions.is_empty())
@@ -220,8 +313,61 @@ impl Policy {
                             && t.feedback
                                 .as_ref()
                                 .is_none_or(|f| text(f.as_str()) && vars.insert((&t.graph, f)))
+                            && t.feedback_request
+                                .as_ref()
+                                .is_none_or(|f| t.feedback.is_some() && vars.insert((&t.graph, f)))
+                            && t.parameters.as_ref().is_none_or(|parameters| {
+                                let Some(preset) = self.presets.iter().find(|p| p.id == r.preset)
+                                else {
+                                    return false;
+                                };
+                                parameters.variables().count() > 0
+                                    && preset.steps.iter().all(|s| {
+                                        s.device == preset.steps[0].device
+                                            && s.device_key == preset.steps[0].device_key
+                                    })
+                                    && parameters.variables().all(|(key, id)| {
+                                        vars.insert((&t.graph, id))
+                                            && preset.steps.iter().any(|s| s.property == key)
+                                    })
+                            })
                     })
             })
+    }
+    /// Only the trusted loader can add these synthetic rules. A client cannot
+    /// attach arbitrary steps to the thermostat's independent timing policy.
+    pub fn expand_comfort(&mut self) -> Option<()> {
+        for (index, c) in self.comfort.iter().enumerate().filter(|(_, c)| c.enabled) {
+            let id = format!("comfort/{}", c.device);
+            if self.presets.iter().any(|p| p.id == id) {
+                return None;
+            }
+            let step = |key: &str, value: Value| Step {
+                device: c.device.clone(),
+                device_key: Some(c.key.clone()),
+                property: key.into(),
+                value,
+            };
+            self.presets.push(Preset {
+                id: id.clone(),
+                steps: vec![
+                    step("mode", c.mode.into()),
+                    step("temperature", c.target.into()),
+                    step("power", true.into()),
+                ],
+            });
+            self.rules.push(Rule {
+                id: id.clone(),
+                preset: id,
+                thermostat: Some(index),
+                trigger: None,
+                signal: None,
+                conditions: vec![],
+                duration_seconds: 0,
+                cooldown_seconds: c.min_on_seconds.min(c.min_off_seconds),
+            });
+        }
+        Some(())
     }
     pub fn load(path: &Path, trusted: &str) -> Option<Self> {
         const LIMIT: u64 = 65536;
@@ -234,7 +380,11 @@ impl Policy {
         {
             use std::os::unix::fs::MetadataExt;
             let opened = f.metadata().ok()?;
-            if opened.mode() & 0o077 != 0 || opened.ino() != m.ino() || opened.dev() != m.dev() {
+            if opened.nlink() != 1
+                || opened.mode() & 0o077 != 0
+                || opened.ino() != m.ino()
+                || opened.dev() != m.dev()
+            {
                 return None;
             }
         }
@@ -243,7 +393,13 @@ impl Policy {
         if bytes.len() as u64 > LIMIT {
             return None;
         }
-        let policy: Self = serde_json::from_slice(&bytes).ok()?;
-        policy.valid(trusted).then_some(policy)
+        use sha2::Digest;
+        let mut policy: Self = serde_json::from_slice(&bytes).ok()?;
+        policy.digest = sha2::Sha256::digest(&bytes).into();
+        if !policy.valid(trusted) {
+            return None;
+        }
+        policy.expand_comfort()?;
+        Some(policy)
     }
 }
