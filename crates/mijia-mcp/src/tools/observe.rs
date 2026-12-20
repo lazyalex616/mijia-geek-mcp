@@ -48,17 +48,47 @@ impl Observations {
         now.saturating_sub(e.0) >= 60 * MINUTE
     }
 }
+// A completed native plan contains per-unit readbacks. Never archive a desired
+// value, an unreconciled preflight snapshot or an unrelated unit as a readback.
+fn confirmed(reply: &Value, unit: &Value) -> bool {
+    if reply["execute"] != true {
+        return true;
+    }
+    if reply["complete"] != true {
+        return false;
+    }
+    let mut seen = false;
+    for item in reply
+        .get("change")
+        .into_iter()
+        .chain(reply["changes"].as_array().into_iter().flatten())
+        .filter(|c| c["deviceKey"] == unit["deviceKey"])
+    {
+        let Some(p) = item["property"].as_str() else {
+            return false;
+        };
+        if !matches!(item["status"].as_str(), Some("verified" | "unchanged"))
+            || item["readbackTransport"] != "native_miio"
+            || item["actual"].is_null()
+            || item["actual"] != unit[p]
+            || item["actual"] != item["value"]
+        {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
 fn points(reply: &Value, now: u64) -> Vec<ArchivedPoint> {
     let mut rows = vec![];
-    if reply["transport"] != "native_miio" || reply["localOnly"] != true || reply["execute"] == true
-    {
+    if reply["transport"] != "native_miio" || reply["localOnly"] != true {
         return rows;
     }
     for d in reply["devices"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|d| d["online"] == true && d["transport"] == "native_miio")
+        .filter(|d| d["online"] == true && d["transport"] == "native_miio" && confirmed(reply, d))
     {
         let Some(id) = d["deviceKey"]
             .as_str()
@@ -128,19 +158,16 @@ fn summarize(mut rows: Vec<ArchivedPoint>, limit: usize) -> Value {
 impl Operations {
     pub(super) async fn record_climate(&self, r: &dyn Reader, reply: &Value) {
         let now = self.clock.millis();
-        if reply["execute"] == true {
-            // The report may include a preflight snapshot. Wait for a fresh observation.
-            if let Ok(mut latest) = self.observations.latest.lock() {
-                latest.clear()
-            }
-            return;
-        }
-        if reply["transport"] != "native_miio" {
+        if reply["transport"] != "native_miio" || reply["localOnly"] != true {
             return;
         }
         if let Ok(mut latest) = self.observations.latest.lock() {
             for d in reply["devices"].as_array().into_iter().flatten() {
                 if let Some(key) = d["deviceKey"].as_str() {
+                    if !confirmed(reply, d) {
+                        latest.remove(key);
+                        continue;
+                    }
                     let weak = self.observations.weak(key, d, now);
                     latest.insert(
                         key.to_owned(),
@@ -449,6 +476,20 @@ impl Operations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_verified_readbacks_survive_writes() {
+        let d = json!({"deviceKey":"abcdef0123456789abcdef0123456789","online":true,"transport":"native_miio","power":false});
+        let mut input = json!({"transport":"native_miio","localOnly":true,"execute":true,"complete":true,"devices":[d],
+           "changes":[{"deviceKey":d["deviceKey"],"status":"unchanged","property":"power","value":false,"actual":false,"readbackTransport":"native_miio"}]});
+        assert_eq!(points(&input, 1).len(), 1);
+        input["changes"][0]["status"] = json!("verified");
+        assert_eq!(points(&input, 2).len(), 1);
+        input["changes"][0]["actual"] = json!(true);
+        assert!(points(&input, 3).is_empty());
+        input["changes"][0]["actual"] = json!(false);
+        input["complete"] = json!(false);
+        assert!(points(&input, 4).is_empty());
+    }
     #[test]
     fn weak_cooling_requires_an_unbroken_hour() {
         let s = Observations::default();

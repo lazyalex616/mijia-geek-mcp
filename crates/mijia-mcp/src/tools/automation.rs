@@ -117,6 +117,18 @@ fn same_session(a: &Option<Arc<Connected>>, b: &Option<Arc<Connected>>) -> bool 
         _ => false,
     }
 }
+// An explicit preflight refusal is not a lost acknowledgement. A partial
+// or ambiguous write still suspends the worker for review.
+fn refused_before_dispatch(v: &Value) -> bool {
+    v["transport"] == "native_miio"
+        && v["complete"] == false
+        && v["changes"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| r["status"] == "denied")
+                && rows
+                    .iter()
+                    .all(|r| matches!(r["status"].as_str(), Some("denied" | "skipped")))
+        })
+}
 fn within(now: u64, start: u64, budget: u64) -> bool {
     now >= start && now - start <= budget
 }
@@ -465,7 +477,7 @@ impl Operations {
         let Some(reader) = self.reader.as_deref() else {
             return "no_reader";
         };
-        let ok = {
+        let (ok, denied) = {
             // Queueing behind manual commands could turn an expired marker
             // into a delayed write. Drop this edge if the local bus is busy.
             let Ok(_bus) = self.native.climate.try_lock() else {
@@ -485,7 +497,11 @@ impl Operations {
             if let Ok(v) = &reply {
                 self.record_climate(reader, v).await;
             }
-            reply.is_ok_and(|v| v["complete"] == true && v["transport"] == "native_miio")
+            let denied = reply.as_ref().is_ok_and(refused_before_dispatch);
+            (
+                reply.is_ok_and(|v| v["complete"] == true && v["transport"] == "native_miio"),
+                denied,
+            )
         };
         if !execute {
             return if ok { "preview" } else { "preview_denied" };
@@ -514,6 +530,12 @@ impl Operations {
                 return "feedback_unconfirmed";
             }
         }
-        if ok { "confirmed" } else { "unknown" }
+        if ok {
+            "confirmed"
+        } else if denied {
+            "denied"
+        } else {
+            "unknown"
+        }
     }
 }

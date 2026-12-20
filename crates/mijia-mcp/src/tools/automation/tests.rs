@@ -379,6 +379,12 @@ async fn tick(ops: &Operations, peer: &Peer, p: &Policy, s: &mut Runtime, t: u64
 }
 #[tokio::test(start_paused = true)]
 async fn graph_preview_confirm_lost_and_no_replays() {
+    let mut refusal = json!({"transport":"native_miio","complete":false,"changes":[{"status":"skipped"},{"status":"denied"}]});
+    assert!(refused_before_dispatch(&refusal));
+    for s in ["verified", "uncertain", "mismatch", "rejected"] {
+        refusal["changes"][0]["status"] = json!(s);
+        assert!(!refused_before_dispatch(&refusal));
+    }
     for (execute, lost, status) in [
         (false, false, "preview"),
         (true, false, "confirmed"),

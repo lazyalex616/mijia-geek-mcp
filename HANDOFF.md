@@ -2,7 +2,8 @@
 
 The working branch is `refactor/remove-web` on `lazyalex616/mijia-geek-mcp`. The owner approved retirement of the TypeScript runtime and replacement of the designated NAS service. Normal fixes, isolated tests, builds, pushes to this branch and read-only five-platform CI are preapproved under [AGENTS.md](AGENTS.md). No upstream changes, releases, tags or default-branch changes are implied. Real automations and device state require a separate request.
 
-- Current build **0.7.1** supports an optional [viewer-aware TV preview](deploy/camera.md) for the bound zoom camera. Check simultaneous live frames on two clients and the return signal after the last exit. Keep the raw stream and the remote relay unchanged.
+- Current build **0.7.2** keeps unrelated VRF readings across writes, archives only confirmed readbacks, and distinguishes a fully refused preflight from an ambiguous partial write.
+- **0.7.1** supports an optional [viewer-aware TV preview](deploy/camera.md) for the bound zoom camera. Check simultaneous live frames on two clients and the return signal after the last exit. Keep the raw stream and the remote relay unchanged.
 - **0.7.0** adds the [native offline roster and renewal diagnostics](docs/native-07.md), local events, grouped VRF with pinned presets and optional [automations](docs/automation.md). Preserve private bindings on replacement. A direct issuer needs its own approved credentials. An installed paired HA issuer remains active until explicitly replaced. Never treat event subscriptions as evidence of a particular button action.
 - **0.6.5** accounts for the time a viewer occupied the motor connection. Test Wi-Fi and mobile streams in both exit orders. A missing motor sample never authorizes a return.
 - **0.6.4** overlaps confirmed quiet traffic with camera idle time. Activity reads no longer reserve the global writer. Only deferred checks can retry. Never replay an unconfirmed rearm or movement.
