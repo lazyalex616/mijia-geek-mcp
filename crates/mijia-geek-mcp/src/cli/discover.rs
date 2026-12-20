@@ -1001,9 +1001,10 @@ fn listing(args: &[&str]) -> Parsed<Value> {
 fn detail(words: &[&str]) -> Parsed<Value> {
     match words {
         [] => return Ok(page(ENTRIES, 0, ENTRIES.len())),
-        ["rules"] => {
-            return Ok(json!({"name":"rules","commands":ENTRIES.iter()
-            .filter(|e| e.name.starts_with("rules ")).map(Entry::summary).collect::<Vec<_>>()}));
+        [root @ ("rules" | "agent" | "skill")] => {
+            let prefix = format!("{root} ");
+            return Ok(json!({"name":root,"commands":ENTRIES.iter()
+            .filter(|e| e.name.starts_with(&prefix)).map(Entry::summary).collect::<Vec<_>>()}));
         }
         _ => {}
     }
@@ -1122,5 +1123,13 @@ pub(crate) fn render(input: &[String]) -> Parsed<String> {
             })
         }
         _ => Err("expected schema TOOL"),
+    }
+}
+#[test]
+fn setup_subcommands_have_offline_parent_help() {
+    for root in ["agent", "skill"] {
+        let group = detail(&[root]).unwrap();
+        assert!(group["commands"].as_array().unwrap().len() >= 2);
+        assert!(help(group, false).contains(&format!("mijia {root} install")));
     }
 }

@@ -607,3 +607,23 @@ fn fixed_numeric_presets_cannot_be_extended_by_clients() {
         assert!(b.command(&attempt).is_err());
     }
 }
+#[test]
+fn wall_channel_grant_never_matches_a_plug_with_switch_service() {
+    let mut spec = definition();
+    spec["services"][0]["type"] = json!("urn:miot-spec-v2:service:switch:100");
+    let mut device = Value::Object(mijia_service::inventory::normalize(&spec).unwrap());
+    device["did"] = json!("fixture1");
+    for (kind, allowed) in [
+        ("switch", true),
+        ("wall-switch", true),
+        ("outlet", false),
+        ("plug", false),
+        ("gateway", false),
+    ] {
+        device["urn"] = json!(format!("urn:miot-spec-v2:device:{kind}:0000A001:example:2"));
+        assert_eq!(
+            bridge_template(&device, "switch", 2, 1, true, None).is_ok(),
+            allowed
+        );
+    }
+}

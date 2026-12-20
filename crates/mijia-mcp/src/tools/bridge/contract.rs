@@ -127,7 +127,15 @@ offDone vset $R.offAck = "{{{{$R.offReq}}}}""#
         let prop = p["name"].as_str().unwrap_or("");
         let permitted = match self.kind {
             Kind::Light => service == "light" && prop == "on",
-            Kind::Switch => matches!(service, "switch" | "wall-switch") && prop == "on",
+            // Outlets can also advertise a switch/on service. Never infer a wall
+            // channel from that service name alone.
+            Kind::Switch => {
+                matches!(service, "switch" | "wall-switch")
+                    && prop == "on"
+                    && d["urn"].as_str().is_some_and(|urn| {
+                        matches!(urn.split(':').nth(3), Some("switch" | "wall-switch"))
+                    })
+            }
             Kind::Mute | Kind::Volume => {
                 service == "speaker"
                     && prop
