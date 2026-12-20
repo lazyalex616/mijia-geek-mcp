@@ -51,6 +51,10 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.6.1–0.6.3 兼容性
+
+0.6.1 和 0.6.2 保护手机观看时的摄像机位置，减少流量抖动造成的误判。0.6.3 兼容[中枢代理重写内部 RPC 编号](https://github.com/XiaoMi/ha_xiaomi_home/issues/916#issuecomment-2745255842)。只有当前会话的消息编号、唯一回执行和完整属性地址都一致时，才会接受不同的内部编号，并标记 `rpcIdRewritten`。回执缺失时不自动重发。
+
 ## 0.6.0 中枢与多联机直连
 
 服务可以在 NAS 上独立连接中枢和 VRF 二级网关。中枢使用固定身份的双向 TLS、MQTT 和本地订阅。空调通过局域网 miIO 单独核对父网关和每台内机。两条路径独立配置，失败时不转发到其他写入通道。

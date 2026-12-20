@@ -163,12 +163,9 @@ pub(super) fn command(mut request: Value, id: u32) -> Value {
 }
 
 pub(super) fn receipt(reply: &Value, address: &Address, id: u32) -> Value {
-    fn parse(reply: &Value, address: &Address, id: u32) -> Option<i64> {
+    fn parse(reply: &Value, address: &Address, id: u32) -> Option<(i64, bool)> {
         let expected = serde_json::to_value(address).ok()?;
-        if reply.get("error").is_some()
-            || reply.get("id").is_some_and(|got| *got != id)
-            || !matches(reply, &expected)
-        {
+        if reply.get("error").is_some() || !matches(reply, &expected) {
             return None;
         }
         let row = match address {
@@ -186,11 +183,28 @@ pub(super) fn receipt(reply: &Value, address: &Address, id: u32) -> Value {
         if !matches(row, &expected) || row.get("error").is_some() {
             return None;
         }
-        row["code"].as_i64()
+        // Session::notify already matched the exact envelope MID on this
+        // connection. A proxy may replace the inner RPC id with a device id.
+        // See XiaoMi/ha_xiaomi_home#916. A changed numeric id requires a
+        // unique, fully addressed result. A readback cannot replace an ack.
+        let rewritten = reply.get("id").is_some_and(|got| *got != id);
+        if rewritten {
+            let n = reply["id"].as_i64()?;
+            if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&n)
+                || !expected
+                    .as_object()?
+                    .iter()
+                    .all(|(key, v)| row.get(key) == Some(v))
+            {
+                return None;
+            }
+        }
+        Some((row["code"].as_i64()?, rewritten))
     }
     match parse(reply, address, id) {
-        Some(code) => {
-            json!({"status":if matches!(code,0|1){"accepted"}else{"rejected"},"code":code})
+        Some((code, rewritten)) => {
+            json!({"status":if matches!(code,0|1){"accepted"}else{"rejected"},"code":code,
+                "rpcIdRewritten":rewritten})
         }
         None => json!({"status":"uncertain"}),
     }

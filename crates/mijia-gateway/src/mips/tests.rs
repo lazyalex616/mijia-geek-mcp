@@ -55,8 +55,13 @@ fn strict_reply_correlation_and_device_routing() {
     let address = property();
     let response = json!({"id":7,"result":[{"did":"lamp","siid":2,"piid":1,"code":1}]});
     assert_eq!(wire::receipt(&response, &address, 7)["status"], "accepted");
-    assert_eq!(wire::receipt(&response, &address, 8)["status"], "uncertain");
+    let rewritten = wire::receipt(&response, &address, 8);
+    assert_eq!(rewritten["status"], "accepted");
+    assert_eq!(rewritten["rpcIdRewritten"], true);
     for bad in [
+        json!({"id":8,"result":[{"did":"lamp","code":0}]}),
+        json!({"id":8,"result":[{"did":"lamp","siid":2,"piid":3,"code":0}]}),
+        json!({"id":"invalid","result":[{"did":"lamp","siid":2,"piid":1,"code":0}]}),
         json!({"result":[{"did":"wrong","code":0}]}),
         json!({"result":[{"did":"lamp","siid":4,"code":0}]}),
         json!({"result":[{"did":"lamp","code":0},{"did":"lamp","code":0}]}),
@@ -332,10 +337,18 @@ async fn mutual_tls_roster_push_control_readback_and_no_replay() {
         assert_eq!(write["rpc"]["method"], "set_properties");
         assert_eq!(write["rpc"]["params"][0]["value"], true);
         let receipt = json!({"did":"lamp","siid":2,"piid":1,"code":0});
+        // A response with another envelope MID must have no effect,
+        // even when the payload matches the original JSON-RPC id.
+        b.publish(
+            "123/reply",
+            id.wrapping_add(15),
+            json!({"id":write["rpc"]["id"],"error":{"code":-1}}),
+        )
+        .await;
         b.publish(
             "123/reply",
             id,
-            json!({"id":write["rpc"]["id"],"result":[receipt]}),
+            json!({"id":id.wrapping_add(13),"result":[receipt],"exe_time":5}),
         )
         .await;
         let (id, _) = b.rpc(wire::READ).await;

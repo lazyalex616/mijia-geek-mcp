@@ -56,6 +56,9 @@ async fn attempt(
                 }
                 row["transport"] = json!(via);
             }
+            if reply["rpcIdRewritten"] == true && reply["transport"] == "native_mips" {
+                row["rpcIdRewritten"] = json!(true);
+            }
             if let Some(code) = reply["code"].as_i64() {
                 row["code"] = json!(code);
             }
