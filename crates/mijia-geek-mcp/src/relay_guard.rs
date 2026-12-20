@@ -18,6 +18,7 @@ pub(crate) struct RelayGuard {
     seen: Option<Instant>,
     pub(crate) rates: Option<(u64, u64)>,
     last: State,
+    pub(crate) tentative: bool,
 }
 
 fn delta(old: (u64, u64), new: (u64, u64)) -> Option<u64> {
@@ -30,7 +31,13 @@ fn delta(old: (u64, u64), new: (u64, u64)) -> Option<u64> {
 }
 
 impl RelayGuard {
-    pub(crate) fn update(&mut self, pair: Option<Pair>, raw: State, now: Instant) -> State {
+    pub(crate) fn update(
+        &mut self,
+        pair: Option<Pair>,
+        raw: State,
+        now: Instant,
+        zoom_relay: bool,
+    ) -> State {
         let Some(point) = pair else {
             *self = Self::default();
             // A missing relay cannot discount any of the WAN bytes.
@@ -73,6 +80,7 @@ impl RelayGuard {
         let old = self.samples.front().expect("current pair");
         let rates = delta(old[0], point[0]).zip(delta(old[1], point[1]));
         self.rates = rates;
+        let previous = std::mem::take(&mut self.tentative);
         self.last = match rates {
             None => State::Unknown,
             // If the machine is not pulling video, retain all protection from
@@ -81,11 +89,23 @@ impl RelayGuard {
             Some((wan, relay)) => {
                 // Local HTTP bytes omit packet/relay overhead. Bound the
                 // allowance so a large relay never masks an extra full stream.
-                let overhead = (relay / 14).min(14 * 1024);
+                // The low-rate zoom relay consistently carries a higher
+                // transport share. Bind its allowance to its own model.
+                let overhead = if zoom_relay {
+                    (relay / 7).min(16 * 1024)
+                } else {
+                    (relay / 14).min(14 * 1024)
+                };
                 let residual = wan.saturating_sub(relay.saturating_add(overhead));
-                if residual >= 7 * 1024 {
+                // A single small residual during a bitrate change can be
+                // counter skew. Veto dispatch now, but require two distinct
+                // readings to restart the timer. Large streams hold at once.
+                if residual < 7 * 1024 {
+                    State::Quiet
+                } else if residual >= 32 * 1024 || previous || self.last != State::Quiet {
                     State::Viewing
                 } else {
+                    self.tentative = true;
                     State::Quiet
                 }
             }
@@ -102,6 +122,7 @@ mod tests {
             Some([(5000 + i * 3000, wan), (5500 + i * 3000, relay)]),
             State::Viewing,
             at + Duration::from_secs(i * 3),
+            false,
         )
     }
     #[test]
@@ -132,10 +153,46 @@ mod tests {
         assert_eq!(g.last, State::Quiet);
         assert_eq!(feed(&mut g, t, 10, 600000, 200), State::Unknown);
         assert_eq!(
-            g.update(None, State::Viewing, t + Duration::from_secs(31)),
+            g.update(None, State::Viewing, t + Duration::from_secs(31), false),
             State::Viewing
         );
         assert!(g.rates.is_none());
+    }
+    #[test]
+    fn zoom_transport_margin_is_bounded_and_specific_to_the_zoom_relay() {
+        let start = Instant::now();
+        for (zoom, rate, expected) in [
+            (true, 72000, State::Quiet),
+            (false, 72000, State::Viewing),
+            (true, 85000, State::Viewing),
+        ] {
+            let mut g = RelayGuard::default();
+            for i in 1..=15 {
+                let pair = [(3000 * i, 3 * i * rate), (3000 * i, 3 * i * 60000)];
+                g.update(
+                    Some(pair),
+                    State::Viewing,
+                    start + Duration::from_secs(3 * i),
+                    zoom,
+                );
+            }
+            assert_eq!(g.last, expected);
+        }
+    }
+    #[test]
+    fn a_small_single_burst_suspends_dispatch_without_restarting_the_timer() {
+        let mut guard = RelayGuard::default();
+        let t = Instant::now();
+        for i in 0..10 {
+            feed(&mut guard, t, i, 330000 * i, 318000 * i);
+        }
+        assert_eq!(guard.last, State::Quiet);
+        assert_eq!(feed(&mut guard, t, 10, 3700000, 3180000), State::Quiet);
+        assert!(guard.tentative);
+        assert_eq!(feed(&mut guard, t, 10, 3700000, 3180000), State::Quiet);
+        assert!(guard.tentative);
+        assert_eq!(feed(&mut guard, t, 11, 4030000, 3498000), State::Viewing);
+        assert!(!guard.tentative);
     }
     #[test]
     fn no_relay_bytes_does_not_disable_base_detection() {
@@ -145,6 +202,6 @@ mod tests {
             feed(&mut g, t, i, i * 1000, 0);
         }
         assert_eq!(g.last, State::Viewing);
-        assert_eq!(g.update(None, State::Unknown, t), State::Unknown);
+        assert_eq!(g.update(None, State::Unknown, t, false), State::Unknown);
     }
 }

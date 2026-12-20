@@ -90,9 +90,11 @@ struct MeterReading {
     local_rate: Option<u64>,
     frozen: bool,
     last_block: Option<Instant>,
+    tentative: bool,
 }
 #[derive(Default)]
 struct Meter {
+    zoom_relay: bool,
     traffic: Guard,
     relay: crate::relay_guard::RelayGuard,
     local: crate::wifi_guard::WifiGuard,
@@ -107,7 +109,8 @@ impl Meter {
     ) -> MeterReading {
         let raw = self.traffic.update(snapshot, did, now);
         let wan = if snapshot.relay_enabled() {
-            self.relay.update(snapshot.pair(did), raw, now)
+            self.relay
+                .update(snapshot.pair(did), raw, now, self.zoom_relay)
         } else {
             raw
         };
@@ -124,6 +127,7 @@ impl Meter {
             wan,
             wifi,
             rates: self.relay.rates,
+            tentative: self.relay.tentative,
             local_rate: self.local.rate,
             frozen: self.local.frozen,
             last_block: if blocked {
@@ -146,7 +150,22 @@ impl<'a> Meters<'a> {
             std::iter::once(watch.primary.as_str()).chain(watch.peers.iter().map(|p| p.0.as_str()));
         Self {
             feed: &watch.viewers,
-            all: Mutex::new(ids.map(|id| (id, Meter::default())).collect()),
+            all: Mutex::new(
+                ids.map(|id| {
+                    let zoom_relay = watch
+                        .peers
+                        .iter()
+                        .any(|(did, model)| did == id && model == "xiaomi.camera.083ac1");
+                    (
+                        id,
+                        Meter {
+                            zoom_relay,
+                            ..Meter::default()
+                        },
+                    )
+                })
+                .collect(),
+            ),
         }
     }
     async fn poll(&self) {
@@ -236,11 +255,15 @@ impl Track {
         self.apply_meter(reading, Instant::now())
     }
     fn apply_meter(&mut self, reading: MeterReading, now: Instant) -> bool {
-        self.meter = reading;
-        if let Some(at) = reading.last_block {
+        // Consume each hold edge once. Reapplying an old edge would
+        // advance last_event past the time of every new motor sample.
+        if let Some(at) = reading.last_block
+            && self.meter.last_block.is_none_or(|old| at > old)
+        {
             self.quiet.visit(now, now.saturating_duration_since(at));
         }
-        self.traffic_hold(reading.wan, reading.wifi, now)
+        self.meter = reading;
+        self.traffic_hold(reading.wan, reading.wifi, now) || reading.tentative
     }
     fn reconnect_delay(&self) -> Duration {
         // A video viewer can take a motor slot while MIoT still responds.
@@ -427,6 +450,8 @@ impl Watch {
                 let held = track.check_traffic(meters, did).await;
                 self.report
                     .save(did, track, report(track, pos, target, index, s));
+                // Use a clock reading after the asynchronous traffic check.
+                let now = Instant::now();
                 if held
                     || !refresh
                     || !track.quiet.due(now)
@@ -533,7 +558,8 @@ fn traffic_report(track: &Track) -> Value {
         "wifiState":name(track.wifi),
         "wifiBytesPerSecond":track.meter.local_rate,
         "wifiCounterFrozen":track.meter.frozen,
-        "returnHeld":track.blocked(),
+        "returnHeld":track.blocked()||track.meter.tentative,
+        "wanPending":track.meter.tentative,
         "viewerState":if viewing{"likelyViewing"}else{"unknown"},
         "quietSeconds":90,
         "remainingSeconds":track.quiet.remaining(Instant::now())
@@ -547,7 +573,7 @@ fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: 
         "position":{"angle":pos.0,"elevation":pos.1},
         "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
         "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
-        "atTarget":track.quiet.home(),"idle":!track.blocked()&&track.quiet.idle(Instant::now())
+        "atTarget":track.quiet.home(),"idle":!track.blocked()&&!track.meter.tentative&&track.quiet.idle(Instant::now())
     });
     if let (Value::Object(v), Value::Object(p)) = (&mut value, pose) {
         v.extend(p);
@@ -608,6 +634,37 @@ mod tests {
                 assert_eq!(t.quiet.remaining(now), 2)
             }
         }
+    }
+    #[test]
+    fn repeated_meter_edge_after_fresh_motor_read_does_not_starve_dispatch() {
+        let mut track = Track::default();
+        let t = Instant::now();
+        let edge = t + Duration::from_millis(1);
+        let reading = MeterReading {
+            wan: State::Quiet,
+            wifi: State::Quiet,
+            last_block: Some(edge),
+            ..MeterReading::default()
+        };
+        for n in 0..=91 {
+            let sampled = t + Duration::from_secs(n);
+            track
+                .quiet
+                .observe(sampled, (11, 12), Some(10), (42, 50, 10), 1);
+            let checked = sampled + Duration::from_millis(1);
+            assert!(!track.apply_meter(reading, checked));
+            assert_eq!(track.quiet.due(checked), n >= 90);
+            assert_eq!(track.quiet.due(sampled), n >= 91);
+        }
+        assert!(track.apply_meter(
+            MeterReading {
+                tentative: true,
+                ..reading
+            },
+            t + Duration::from_secs(92)
+        ));
+        assert!(!track.apply_meter(reading, t + Duration::from_secs(93)));
+        assert!(track.quiet.due(t + Duration::from_secs(93)));
     }
     #[test]
     fn complete_visit_during_motor_wait_restarts_eligibility() {
