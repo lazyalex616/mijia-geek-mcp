@@ -28,10 +28,28 @@ const REFRESH: Duration = Duration::from_secs(30);
 const FULL_VIEW: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone)]
-pub struct Report(
-    Arc<Mutex<HashMap<String, (Instant, Value)>>>,
-    Arc<Mutex<Links>>,
-);
+pub struct Report(Arc<Mutex<HashMap<String, CachedReport>>>, Arc<Mutex<Links>>);
+
+struct CachedReport {
+    saved_at: Instant,
+    pose_at: Option<Instant>,
+    reading: Value,
+}
+
+impl CachedReport {
+    fn at(&self, now: Instant) -> Option<Value> {
+        if now.checked_duration_since(self.saved_at)? > VALID {
+            return None;
+        }
+        // A fresh traffic report may reuse an older motor sample. Neither
+        // refreshing the report nor reading it again renews that sample.
+        let mut value = self.reading.clone();
+        if let Some(at) = self.pose_at {
+            value["positionAgeSeconds"] = json!(now.checked_duration_since(at)?.as_secs());
+        }
+        Some(value)
+    }
+}
 
 type Channel = tokio::sync::Mutex<Connected>;
 #[derive(Default)]
@@ -54,15 +72,21 @@ impl Report {
             links.sessions.insert(did.to_owned(), Arc::downgrade(conn));
         }
         if let Ok(mut map) = self.0.lock() {
-            map.insert(did.to_owned(), (Instant::now(), reading));
+            map.insert(
+                did.to_owned(),
+                CachedReport {
+                    saved_at: Instant::now(),
+                    pose_at: track.last_pose.map(|p| p.time),
+                    reading,
+                },
+            );
         }
     }
     pub fn status(&self, did: &str) -> Value {
         if let Ok(map) = self.0.lock()
-            && let Some((at, v)) = map.get(did)
-            && at.elapsed() <= VALID
+            && let Some(value) = map.get(did).and_then(|entry| entry.at(Instant::now()))
         {
-            return v.clone();
+            return value;
         }
         json!({"status":"unknown","message":"没有新鲜样本，暂停归位。"})
     }
@@ -825,7 +849,7 @@ fn traffic_report(track: &Track) -> Value {
 fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: &Sample) -> Value {
     let mut value = traffic_report(track);
     let pose = json!({
-        "status":"ok","positionAgeSeconds":track.last_pose.map(|l|l.time.elapsed().as_secs()),
+        "status":"ok",
         "position":{"angle":pos.0,"elevation":pos.1},
         "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
         "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
@@ -1316,6 +1340,41 @@ mod tests {
         assert!(!needs_refresh(&t, None, Duration::ZERO));
     }
     #[test]
+    fn cached_pose_ages_between_reads_and_across_traffic_refreshes() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut entry = CachedReport {
+            saved_at: start,
+            pose_at: Some(start),
+            reading: json!({"status":"ok"}),
+        };
+        for age in [0, 5, 6, 8] {
+            assert_eq!(entry.at(at(age)).unwrap()["positionAgeSeconds"], age);
+        }
+        assert!(entry.at(start + VALID + Duration::from_nanos(1)).is_none());
+        entry.saved_at = at(9);
+        assert_eq!(entry.at(at(10)).unwrap()["positionAgeSeconds"], 10);
+        entry.pose_at = Some(at(9));
+        assert_eq!(entry.at(at(10)).unwrap()["positionAgeSeconds"], 1);
+    }
+
+    #[test]
+    fn missing_motor_report_does_not_inherit_an_old_pose() {
+        let r = Report::default();
+        let mut track = Track {
+            last_pose: Some(pose(Instant::now(), 40)),
+            ..Track::default()
+        };
+        r.save("101", &track, json!({"status":"ok"}));
+        assert!(r.status("101")["positionAgeSeconds"].is_u64());
+        track.missing_pose();
+        r.save("101", &track, json!({"status":"unknown","returnHeld":true}));
+        let missing = r.status("101");
+        assert_eq!(missing["returnHeld"], true);
+        assert!(missing.get("positionAgeSeconds").is_none());
+    }
+
+    #[test]
     fn scheduled_sweep_needs_fresh_closed_idle_sample() {
         let r = Report::default();
         assert!(!r.ready("101"));
@@ -1328,10 +1387,11 @@ mod tests {
         ] {
             r.0.lock().unwrap().insert(
                 "101".into(),
-                (
-                    Instant::now() - Duration::from_secs(age),
-                    json!({"idle":idle,"atTarget":home,"targetIndex":index}),
-                ),
+                CachedReport {
+                    saved_at: Instant::now() - Duration::from_secs(age),
+                    pose_at: None,
+                    reading: json!({"idle":idle,"atTarget":home,"targetIndex":index}),
+                },
             );
             assert_eq!(r.ready("101"), expected);
             assert!(!r.ready("102"));

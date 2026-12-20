@@ -1,6 +1,7 @@
 """Validate the native workspace using cargo metadata --locked --no-deps."""
 import json
 import sys
+from pathlib import Path
 
 allowed = {
     "mijia-rules": set(),
@@ -20,4 +21,11 @@ for name, pkg in packages.items():
         sys.exit("check publication and dependency boundaries of " + name)
     if name == "mijia-rules" and deps != {"serde", "serde_json", "ryu-js", "sha2", "thiserror"}:
         sys.exit("review domain dependencies")
-print(packages["mijia-geek-mcp"]["version"])
+version = packages["mijia-geek-mcp"]["version"]
+if any(pkg["version"] != version for pkg in packages.values()):
+    sys.exit("workspace package versions differ")
+skill = Path(data["workspace_root"]) / ".agents/skills/mijia-automation/SKILL.md"
+header = skill.read_text(encoding="utf-8").split("---", 2)
+if len(header) != 3 or f'version: "{version}"' not in map(str.strip, header[1].splitlines()):
+    sys.exit("update the bundled mijia-automation skill version")
+print(version)

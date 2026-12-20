@@ -1,7 +1,7 @@
 name: Native release rehearsal
 
-# The fork's default branch does not expose this dispatch yet. Only a dedicated
-# [native-check] commit on the migration branch opts in to the five platforms.
+# Only the migration branch can run this rehearsal, via a [native-check]
+# push or a manual dispatch. The workflow never publishes release assets.
 on:
   push:
     branches: [refactor/remove-web]

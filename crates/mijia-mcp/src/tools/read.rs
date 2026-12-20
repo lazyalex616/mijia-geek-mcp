@@ -190,15 +190,20 @@ impl Operations {
                 Ok(result)
             }
             "mijia_find_device_usage" => {
+                let grouped = args.get("group").is_some();
+                let has_query = args["query"].as_str().is_some_and(|q| !q.trim().is_empty());
+                let mut tokens = query::strings(&args["dids"])?;
+                tokens.retain(|s| !s.trim().is_empty());
+                if !grouped && !has_query && tokens.is_empty() {
+                    return Err(Error::Invalid("必须提供 dids 或 query，也可指定 group"));
+                }
                 let prefs = active.preferences().await?;
-                let mut ids =
-                    directory::resolve_many(inventory, &prefs, &query::strings(&args["dids"])?)
-                        .await?;
+                let mut ids = directory::resolve_many(inventory, &prefs, &tokens).await?;
                 let mut selected = None;
-                if args.get("group").is_some() || args.get("query").is_some() {
+                if grouped || has_query {
                     let listing = directory::list(inventory, &prefs, args).await?;
                     let matches = listing["devices"].as_array().expect("device list");
-                    if args.get("group").is_some() && !ids.is_empty() {
+                    if grouped && !ids.is_empty() {
                         ids.retain(|id| matches.iter().any(|d| d["did"] == *id));
                     } else {
                         ids.extend(
@@ -209,7 +214,12 @@ impl Operations {
                     }
                     selected = Some(listing);
                 }
-                let mut report = if ids.is_empty() && selected.is_some() {
+                let mut report = if ids.is_empty() {
+                    if !grouped {
+                        return Err(Error::Invalid(
+                            "没有匹配的设备，请用 mijia_get_devices 确认名称",
+                        ));
+                    }
                     json!({"devices":[],"orphans":[],"scannedGraphs":0,"unreadableGraphs":[]})
                 } else {
                     query::usage(inventory, &ids, "").await?

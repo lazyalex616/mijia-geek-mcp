@@ -758,7 +758,7 @@
     {
       "name": "mijia_find_device_usage",
       "title": "查询设备被哪些自动化规则引用",
-      "description": "一次扫描全部自动化规则，找出引用了指定设备的规则和节点。\n\n替代逐条 mijia_get_graph 翻查。更换、拆除、排查设备前先用本工具确认影响范围。\n\nArgs:\n  - dids (string[], optional): 设备ID数组。已从网关删除的设备ID同样可查，用于排查残留引用\n  - query (string, optional): 名称/型号/房间/设备ID的模糊匹配，不区分大小写。型号同时匹配 model 串(如 linp-es5b)与中文型号名\n  - response_format (string, optional): 输出格式，默认 \"markdown\"；json 为紧凑 JSON\n  - dids 与 query 至少提供一个；两者同时提供时取并集\n\nReturns:\n  - devices: 每个设备命中的规则列表，含节点ID、节点类型、角色(trigger 触发 / read 读取 / write 控制)、siid/piid/eiid/aiid\n  - orphans: 规则引用了但网关设备表中已不存在的设备ID及其规则名，为空表示没有残留引用\n  - scannedGraphs: 本次扫描的规则总数\n  - unreadableGraphs: 读取失败的规则ID，非空说明这些规则的引用情况未确认\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth\n  - \"必须提供 dids 或 query 之一\"\n  - query 无匹配时返回错误，请先用 mijia_get_devices 确认名称\n\nNote: 需要逐条拉取规则，规则较多时耗时数秒。 可单独传 group 查看组内设备的引用与卡片作用。",
+      "description": "一次扫描全部自动化规则，找出引用了指定设备的规则和节点。\n\n替代逐条 mijia_get_graph 翻查。更换、拆除、排查设备前先用本工具确认影响范围。\n\nArgs:\n  - dids (string[], optional): 设备ID数组。已从网关删除的设备ID同样可查，用于排查残留引用\n  - query (string, optional): 名称/型号/房间/设备ID的模糊匹配，不区分大小写。型号同时匹配 model 串(如 linp-es5b)与中文型号名\n  - response_format (string, optional): 输出格式，默认 \"markdown\"；json 为紧凑 JSON\n  - dids、非空 query 或 group 至少提供一个。未指定 group 时，dids 和 query 取并集\n\nReturns:\n  - devices: 每个设备命中的规则列表，含节点ID、节点类型、角色(trigger 触发 / read 读取 / write 控制)、siid/piid/eiid/aiid\n  - orphans: 规则引用了但网关设备表中已不存在的设备ID及其规则名，为空表示没有残留引用\n  - scannedGraphs: 本次扫描的规则总数\n  - unreadableGraphs: 读取失败的规则ID，非空说明这些规则的引用情况未确认\n\nError Handling:\n  - \"网关未连接\" - 请先调用 mijia_auth\n  - \"必须提供 dids 或 query，也可指定 group\"\n  - 仅按 query 检索且无匹配时返回错误，请先用 mijia_get_devices 确认名称\n\nNote: 需要逐条拉取规则，规则较多时耗时数秒。 可单独传 group 查看组内设备的引用与卡片作用。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5856,7 +5856,7 @@
     {
       "name": "mijia_control",
       "title": "预览或执行本地控制",
-      "description": "可选 items、bridge（极客图内刷新或授权灯控）或 automation（单条暂停、恢复和确认）。三者互斥。items 每项给出 device 和 property/value 或 action/in。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
+      "description": "可选 items、bridge（极客图内刷新或授权灯控）或 automation（单条暂停、恢复和确认）。三者互斥。items 每项给出 device 和 property/value 或 action/in。未指定场景的单项 4 变焦版控制可能在预览中列出 zoomSync，表示先同步已确认的归位倍率。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
       "inputSchema": {
         "type": "object",
         "properties": {

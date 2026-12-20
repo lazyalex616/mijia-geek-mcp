@@ -6,6 +6,9 @@
 - `mijia sources` 检查路由。`mijia capabilities 设备 --refresh` 核对授权、范围和动作。路由、规格、授权与实际结果分开判断。
 - 用 `mijia snapshot --room 房间` 取关键状态，`mijia compare 快照前 快照后` 看变化。快照随服务会话失效。
 
+- 反查已删除设备时向 `mijia_find_device_usage` 传原 DID。仅按名称搜索时，未找到设备与找到但无引用是两个结果。前者请用 `mijia_get_devices` 核对名称。查看启用状态、残留引用和未能读取的规则。
+- `withReadings` 的 Markdown 只展示数值和布尔值等摘要。文本读数、完整属性和未显示的细节请读结构化结果，不要把已过期的数据当成当前状态。
+
 ## 0.3.0 设备定位与只读巡检
 
 - 只找设备时先用 `mijia_get_rooms` 或 `mijia_get_devices`，按 `room`、`category`、`query`、`online`、`capability`、`group` 组合过滤。使用 `write:亮度` 等前缀区分属性用途。仅需名称时不拉取全部设备详情。设备清单和规格不能证明当前属性值。

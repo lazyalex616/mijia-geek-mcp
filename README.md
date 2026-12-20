@@ -53,6 +53,12 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
 
+## 0.8.4 设备引用查询与摄像机状态
+
+- 反查自动化时，空白搜索词不会展开成全屋设备。找不到设备时会提示先查设备清单。已找到但没有被任何规则使用的设备仍返回零引用。已删除的设备可继续按原 ID 查残留引用。
+- 只显示 Markdown 的客户端也能看到引用设备的规则是否启用。开启 `withReadings` 后，可查看数值、来源、缓存和过期标记，文本型读数请查结构化结果。
+- 0.8.3 增加了 4 变焦版自动归位后的倍率同步。0.8.4 按摄像机实际采样时间计算位置数据的新鲜度。反复读取缓存或刷新网络流量都不会让旧位置重新有效。详见[摄像机控制](deploy/camera.md)。
+
 ## 0.8.2 首次 Rust 发布
 
 包含 0.8.0 的全部功能、摄像机变焦的连续两次回读和极客版备用通道的重复触发修复。变量卡片依赖条件从假变为真。每次发新请求前复核复位状态，控制回执不明时停止，不重发。仅对核实过的挂起读请求使用 `mijia bridge reset NAME --execute`。

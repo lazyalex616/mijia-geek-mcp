@@ -10,6 +10,51 @@ async fn invoke(ops: &Operations, tool: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn usage_distinguishes_invalid_searches_from_devices_with_no_references() {
+    let (ops, peer) = support::isolated(true);
+    let ops = ops.as_ref();
+    invoke(ops, "mijia_auth", json!({"passcode":"0".repeat(6)})).await;
+    let tool = "mijia_find_device_usage";
+    for (args, hint) in [
+        (json!({}), "必须提供"),
+        (json!({"query":"  "}), "必须提供"),
+        (
+            json!({"dids":["", "  "], "query":"不存在"}),
+            "mijia_get_devices",
+        ),
+        (json!({"query":"不存在"}), "mijia_get_devices"),
+    ] {
+        let result = ops.invoke(tool, args).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert!(result.content[0].as_text().unwrap().text.contains(hint));
+    }
+
+    // A blank or unmatched query must not widen or discard an explicit DID.
+    for query in ["  ", "不存在"] {
+        let report = invoke(ops, tool, json!({"dids":["missing"],"query":query})).await;
+        assert_eq!(report["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(report["devices"][0]["did"], "missing");
+        assert_eq!(report["devices"][0]["found"], false);
+    }
+    let union = invoke(ops, tool, json!({"dids":["missing"],"query":" LIGHT "})).await;
+    let devices = union["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().any(|d| d["did"] == "missing"));
+    assert!(
+        devices
+            .iter()
+            .any(|d| d["did"] == "lamp" && d["nodeCount"] == 0)
+    );
+    assert_eq!(union["scannedGraphs"], 1);
+
+    let empty = invoke(ops, tool, json!({"group":"favorites"})).await;
+    assert_eq!(empty["devices"], json!([]));
+    assert_eq!(empty["scannedGraphs"], 0);
+    assert!(peer.writes().is_empty());
+}
+
+#[tokio::test]
 async fn groups_and_aliases_participate_in_queries_and_text_edits() {
     let (ops, peer) = support::isolated(true);
     let ops = ops.as_ref();
