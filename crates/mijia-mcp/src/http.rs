@@ -56,6 +56,7 @@ pub trait CameraTraffic: Send + Sync {
 pub struct Options {
     traffic: Option<Arc<dyn CameraTraffic>>,
     relay: Option<Arc<dyn CameraTraffic>>,
+    wifi: Option<Arc<dyn CameraTraffic>>,
     host: String,
     port: u16,
     hosts: Vec<String>,
@@ -180,6 +181,7 @@ impl Options {
         Ok(Self {
             traffic: None,
             relay: None,
+            wifi: None,
             host,
             port,
             hosts,
@@ -195,6 +197,10 @@ impl Options {
 
     pub fn with_camera_relay(mut self, relay: Option<Arc<dyn CameraTraffic>>) -> Self {
         self.relay = relay;
+        self
+    }
+    pub fn with_camera_wifi(mut self, wifi: Option<Arc<dyn CameraTraffic>>) -> Self {
+        self.wifi = wifi;
         self
     }
 
@@ -347,6 +353,7 @@ async fn traffic_sample(State(shared): State<Arc<Shared>>, req: Request) -> Stat
     let feed = match req.uri().path() {
         "/internal/camera-traffic" => &shared.options.traffic,
         "/internal/camera-relay" => &shared.options.relay,
+        "/internal/camera-wifi" => &shared.options.wifi,
         _ => return StatusCode::NOT_FOUND,
     };
     let Some(traffic) = feed else {
@@ -403,6 +410,9 @@ pub fn router(handler: Handler, options: Options, stop: CancellationToken) -> Ro
             "/internal/camera-relay",
             axum::routing::post(traffic_sample),
         );
+    }
+    if options.traffic.is_some() && options.wifi.is_some() {
+        routes = routes.route("/internal/camera-wifi", axum::routing::post(traffic_sample));
     }
     for (path, profile) in crate::profiles::Profile::PATHS {
         transports.insert(path, transport(handler.scoped(profile)));

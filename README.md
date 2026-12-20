@@ -410,4 +410,4 @@ deploy/       常驻服务脚本与 Docker，见 deploy/README.md
 
 ### 摄像机预览与外网观看保护
 
-可选的电视预览预热和独立的外网、远端分析流量计量见[部署说明](deploy/camera.md)。0.5.3 可在归位前扣除已登记远端分析流。流量只提供推测性保护，不能据此统计观看人数或判断 Wi-Fi 直连已经结束。
+可选的电视预览预热和独立的外网、远端分析流量计量见[部署说明](deploy/camera.md)。可选的 [Wi-Fi 采集器](deploy/camera_traffic/README.md#local-wi-fi-viewing) 会扣除 NAS 和外网流量。两路都恢复安静后重新等待 90 秒。该功能只能估计是否有人观看，不能统计人数。

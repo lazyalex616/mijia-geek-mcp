@@ -179,3 +179,7 @@ A second optional [signed meter](camera_traffic/README.md#remote-relay-accountin
 
 When this extra relay is configured, the 3 Pro releases the control connection after each query to leave space for a phone. While parked it samples at intervals up to 30 seconds. After it notices movement it samples about every eight seconds, increasing frequency for the final check. A change of target forces a new read. Activity responses expose `positionAgeSeconds`. An explicit position query still requests a live read. Missing control samples suspend return until the camera is accessible again. Scheduled calibration still compares a new live motor position before dispatch.
 When independent relay accounting is enabled, a failed control connection to a camera with valid device readings is checked again after 15 seconds (0.5.4). An unavailable sample never authorizes movement. This is a read retry only.
+
+## Optional Wi-Fi hold
+
+The [NAS meter](camera_traffic/README.md#local-wi-fi-viewing) adds per-camera `wifiState`, `wifiBytesPerSecond` (estimated extra upload) and `wifiCounterFrozen` to activity. A disabled input has no effect. A configured input that is missing, inconsistent, frozen or stale blocks the idle return. WAN and Wi-Fi holds are combined per camera. Once both clear, the full 90 seconds start again. The final dispatch still requires fresh motor data, the current target and cloud visit check. Door events are separate. The signal estimates activity without identifying or counting people.

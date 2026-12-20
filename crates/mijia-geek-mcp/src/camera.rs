@@ -144,6 +144,13 @@ pub fn configured(
     }
     let key_path = env("MIJIA_CAMERA_TRAFFIC_KEY").filter(|s| !s.is_empty());
     let relay_key = env("MIJIA_CAMERA_RELAY_KEY").filter(|s| !s.is_empty());
+    let wifi_key = env("MIJIA_CAMERA_WIFI_KEY").filter(|s| !s.is_empty());
+    let wifi_ids = env("MIJIA_CAMERA_WIFI_DIDS").filter(|s| !s.is_empty());
+    if wifi_key.is_some() != wifi_ids.is_some() || (wifi_key.is_some() && key_path.is_none()) {
+        return Err(
+            "camera Wi-Fi metering needs a WAN meter, separate key and explicit camera list",
+        );
+    }
     if relay_key.is_some() && key_path.is_none() {
         return Err("camera relay requires a WAN meter");
     }
@@ -181,11 +188,15 @@ pub fn configured(
             let mut allowed = vec![did.clone()];
             allowed.extend(peers.iter().map(|(d, _)| d.clone()));
             let feed = crate::viewers::Viewers::configured(Path::new(&key), &allowed)?;
+            let mut feed = feed;
             if let Some(path) = relay_key {
-                feed.with_relay(Path::new(&path), &allowed)?
-            } else {
-                feed
+                feed = feed.with_relay(Path::new(&path), &allowed)?;
             }
+            if let (Some(path), Some(ids)) = (wifi_key, wifi_ids) {
+                let ids: Vec<_> = ids.split(',').map(|id| id.trim().to_owned()).collect();
+                feed = feed.with_wifi(Path::new(&path), &ids)?;
+            }
+            feed
         } else {
             crate::viewers::Viewers::default()
         };
@@ -521,6 +532,8 @@ mod tests {
                         | "MIJIA_CAMERA_ZOOM_DID"
                         | "MIJIA_CAMERA_MAX_DID"
                         | "MIJIA_CAMERA_RELAY_KEY"
+                        | "MIJIA_CAMERA_WIFI_KEY"
+                        | "MIJIA_CAMERA_WIFI_DIDS"
                         | "MIJIA_CAMERA_TRAFFIC_KEY"
                         | "MIJIA_CAMERA_PREWARM"
                         | "MIJIA_CAMERA_RETURN_GRAPH"

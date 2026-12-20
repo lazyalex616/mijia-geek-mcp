@@ -13,6 +13,7 @@ mod relay_guard;
 mod returns;
 mod viewers;
 mod vision;
+mod wifi_guard;
 
 use config::Command;
 use std::process::ExitCode;

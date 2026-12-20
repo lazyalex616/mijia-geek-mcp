@@ -1,0 +1,31 @@
+[Unit]
+Description=Signed camera Wi-Fi and NAS byte counters
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=meter.json:/etc/mijia-wifi-meter.json
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mijia-wifi-meter/wifi.py %d/meter.json
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2
+TimeoutStopSec=12
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

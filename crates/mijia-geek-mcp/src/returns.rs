@@ -85,6 +85,8 @@ struct Track {
     traffic: Guard,
     relay: crate::relay_guard::RelayGuard,
     wan: State,
+    local: crate::wifi_guard::WifiGuard,
+    wifi: State,
     session: Option<Arc<Channel>>,
     last_pose: Option<PoseRead>,
     zoom_event: Option<u64>,
@@ -116,13 +118,21 @@ impl Track {
             && now.checked_duration_since(last.time)? < interval)
             .then_some(last)
     }
-    fn traffic_hold(&mut self, state: State, now: Instant) -> bool {
-        let held = matches!(state, State::Viewing | State::Unknown);
-        // Count ninety seconds from the first clear reading after the hold.
-        if held || (state == State::Quiet && matches!(self.wan, State::Viewing | State::Unknown)) {
+    fn blocked(&self) -> bool {
+        [self.wan, self.wifi]
+            .iter()
+            .any(|s| matches!(s, State::Viewing | State::Unknown))
+    }
+    fn traffic_hold(&mut self, wan: State, wifi: State, now: Instant) -> bool {
+        let previously_held = self.blocked();
+        self.wan = wan;
+        self.wifi = wifi;
+        let held = self.blocked();
+        // The first clear reading starts a new full interval, even when
+        // one viewer left much earlier than the other.
+        if held || previously_held {
             self.quiet.visit(now, Duration::ZERO);
         }
-        self.wan = state;
         held
     }
     async fn check_traffic(&mut self, feed: &Viewers, did: &str) -> bool {
@@ -134,7 +144,12 @@ impl Track {
         } else {
             raw
         };
-        self.traffic_hold(state, now)
+        let wifi = if snapshot.wifi_enabled(did) {
+            self.local.update(snapshot.wifi_sample(did), now)
+        } else {
+            State::Disabled
+        };
+        self.traffic_hold(state, wifi, now)
     }
     fn reconnect_delay(&self) -> Duration {
         // A video viewer can take a motor slot while MIoT still responds.
@@ -279,6 +294,12 @@ impl Watch {
                 let Some(pos) = track.position(io, did).await else {
                     track.last_pose = None;
                     track.check_traffic(&self.viewers, did).await;
+                    track.quiet.visit(Instant::now(), Duration::ZERO);
+                    let mut missing = traffic_report(track);
+                    missing["status"] = json!("unknown");
+                    missing["returnHeld"] = json!(true);
+                    missing["message"] = json!("暂时无法读取云台位置，暂停归位。");
+                    self.report.save(did, track, missing);
                     continue;
                 };
                 if shared {
@@ -392,19 +413,41 @@ fn needs_refresh(track: &Track, hint: Option<u64>, age: Duration) -> bool {
         && (about_to_return || age >= Duration::from_secs(10))
 }
 
-fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: &Sample) -> Value {
-    let now = Instant::now();
-    let wan = match track.wan {
+fn traffic_report(track: &Track) -> Value {
+    let name = |s| match s {
         State::Disabled => "disabled",
         State::Quiet => "quiet",
         State::Unknown => "unknown",
         State::Viewing => "likelyViewing",
     };
-    json!({"status":"ok","positionAgeSeconds":track.last_pose.map(|l|l.time.elapsed().as_secs()),"wanState":wan,"wanBytesPerSecond":track.relay.rates.map(|v|v.0),"relayBytesPerSecond":track.relay.rates.map(|v|v.1),"returnHeld":matches!(track.wan,State::Viewing|State::Unknown),"position":{"angle":pos.0,"elevation":pos.1},
-      "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
-      "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
-      "atTarget":track.quiet.home(),"idle":track.quiet.idle(now),"quietSeconds":90,
-      "remainingSeconds":track.quiet.remaining(now),"viewerState":if track.wan==State::Viewing{"likelyViewing"}else{"unknown"}})
+    let viewing = track.wan == State::Viewing || track.wifi == State::Viewing;
+    json!({
+        "wanState":name(track.wan),
+        "wanBytesPerSecond":track.relay.rates.map(|v|v.0),
+        "relayBytesPerSecond":track.relay.rates.map(|v|v.1),
+        "wifiState":name(track.wifi),
+        "wifiBytesPerSecond":track.local.rate,
+        "wifiCounterFrozen":track.local.frozen,
+        "returnHeld":track.blocked(),
+        "viewerState":if viewing{"likelyViewing"}else{"unknown"},
+        "quietSeconds":90,
+        "remainingSeconds":track.quiet.remaining(Instant::now())
+    })
+}
+
+fn report(track: &Track, pos: (i32, i32), target: (i32, i32, u8), index: u8, s: &Sample) -> Value {
+    let mut value = traffic_report(track);
+    let pose = json!({
+        "status":"ok","positionAgeSeconds":track.last_pose.map(|l|l.time.elapsed().as_secs()),
+        "position":{"angle":pos.0,"elevation":pos.1},
+        "targetIndex":index,"activeIndex":s.active,"target":{"angle":target.0,"elevation":target.1},
+        "zoomTenths":s.zoom,"targetZoomTenths":s.zoom.map(|_|target.2),
+        "atTarget":track.quiet.home(),"idle":!track.blocked()&&track.quiet.idle(Instant::now())
+    });
+    if let (Value::Object(v), Value::Object(p)) = (&mut value, pose) {
+        v.extend(p);
+    }
+    value
 }
 
 #[cfg(test)]
@@ -422,10 +465,42 @@ mod tests {
                 225 => State::Unknown,
                 _ => State::Quiet,
             };
-            assert_eq!(t.traffic_hold(state, now), state != State::Quiet);
+            assert_eq!(
+                t.traffic_hold(state, State::Disabled, now),
+                state != State::Quiet
+            );
             assert_eq!(t.quiet.due(now), i == 316);
             if i == 316 {
                 t.quiet.sent();
+            }
+        }
+    }
+    #[test]
+    fn overlapping_viewers_and_a_last_second_rejoin_restart_the_full_delay() {
+        use State::{Quiet, Unknown, Viewing};
+        let mut t = Track::default();
+        let start = Instant::now();
+        for i in 0..=420 {
+            let now = start + Duration::from_secs(i);
+            t.quiet.observe(now, (11, 12), Some(10), (42, 50, 10), 1);
+            let wan = if (42..=150).contains(&i) {
+                Viewing
+            } else {
+                Quiet
+            };
+            let wifi = match i {
+                0..=60 | 110..=210 | 300..=317 => Viewing,
+                318..=329 => Unknown,
+                _ => Quiet,
+            };
+            let held = t.traffic_hold(wan, wifi, now);
+            assert_eq!(held, i <= 210 || (300..=329).contains(&i));
+            assert_eq!(t.quiet.due(now), i == 420);
+            if i == 211 || i == 330 {
+                assert_eq!(t.quiet.remaining(now), 90)
+            }
+            if i == 299 {
+                assert_eq!(t.quiet.remaining(now), 2)
             }
         }
     }

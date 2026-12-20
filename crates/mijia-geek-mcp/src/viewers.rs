@@ -28,12 +28,22 @@ const BURST: u64 = 12 * 1024;
 pub struct Viewers {
     wan: Option<Arc<Feed>>,
     relay: Option<Arc<Feed>>,
+    wifi: Option<Arc<Feed>>,
+}
+
+// The route determines the meaning of the two counters. It is never
+// selected by a sender-controlled field in the signed body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Wan,
+    Relay,
+    Wifi,
 }
 
 struct Feed {
     key: hmac::Key,
-    is_relay: bool,
-    allowed: HashSet<String>,
+    source: Source,
+    allowed: Arc<HashSet<String>>,
     // Keep the last timestamp even after the sample expires. A delayed
     // message must not replace a newer reading or extend its lifetime.
     latest: Mutex<Option<(Instant, Arc<Sample>)>>,
@@ -45,9 +55,35 @@ pub struct Snapshot {
     sample: Option<Arc<Sample>>,
     relay: Option<Arc<Sample>>,
     relay_enabled: bool,
+    wifi: Option<Arc<Sample>>,
+    // Keep configured coverage separate from the presence of a fresh feed.
+    wifi_allowed: Option<Arc<HashSet<String>>>,
 }
 
 impl Snapshot {
+    pub(crate) fn wifi_enabled(&self, did: &str) -> bool {
+        self.wifi_allowed
+            .as_ref()
+            .is_some_and(|ids| ids.contains(did))
+    }
+
+    /// AP and NAS share a timestamp. WAN is the unadjusted router total,
+    /// including any remote relay egress. Subtracting that relay twice would
+    /// overestimate the traffic left for local viewers.
+    pub(crate) fn wifi_sample(&self, did: &str) -> Option<[(u64, u64); 3]> {
+        if !self.wifi_enabled(did) {
+            return None;
+        }
+        let wifi = self.wifi.as_deref()?;
+        let wan = self.sample.as_deref()?;
+        let row = wifi.cameras.get(did)?;
+        Some([
+            (wifi.sample_ms, row.total_up),
+            (wifi.sample_ms, row.upload),
+            (wan.sample_ms, wan.cameras.get(did)?.total_up),
+        ])
+    }
+
     pub(crate) fn relay_enabled(&self) -> bool {
         self.relay_enabled
     }
@@ -124,31 +160,57 @@ impl Viewers {
 
     pub fn configured(path: &Path, allowed: &[String]) -> Result<Self, &'static str> {
         Ok(Self {
-            wan: Some(Arc::new(Feed::configured(path, allowed, false)?)),
-            relay: None,
+            wan: Some(Arc::new(Feed::configured(path, allowed, Source::Wan)?)),
+            ..Self::default()
         })
     }
 
-    pub fn with_relay(mut self, path: &Path, allowed: &[String]) -> Result<Self, &'static str> {
+    fn auxiliary(
+        &self,
+        path: &Path,
+        allowed: &[String],
+        source: Source,
+    ) -> Result<Arc<Feed>, &'static str> {
         let wan = self
             .wan
             .as_ref()
-            .ok_or("relay traffic requires camera WAN traffic")?;
+            .ok_or("additional traffic inputs require camera WAN traffic")?;
+        let feed = Feed::configured(path, allowed, source)?;
+        if !feed.allowed.is_subset(&wan.allowed) {
+            return Err("unbound camera traffic source");
+        }
+        // Compare against every existing source in either configuration order.
+        let context = b"mijia-geek/camera-traffic/distinct-inputs";
+        let tag = hmac::sign(&feed.key, context);
+        for existing in [Some(wan), self.relay.as_ref(), self.wifi.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if hmac::verify(&existing.key, context, tag.as_ref()).is_ok() {
+                return Err("camera traffic inputs must use distinct keys");
+            }
+        }
+        Ok(Arc::new(feed))
+    }
+
+    pub fn with_relay(mut self, path: &Path, allowed: &[String]) -> Result<Self, &'static str> {
         if self.relay.is_some() {
             return Err("duplicate camera relay traffic input");
         }
-        let relay = Feed::configured(path, allowed, true)?;
-        if !relay.allowed.is_subset(&wan.allowed) {
-            return Err("unbound relay camera");
-        }
-        // Check key separation at startup without retaining any raw key bytes.
-        let context = b"mijia-geek/camera-traffic/distinct-inputs";
-        let tag = hmac::sign(&wan.key, context);
-        if hmac::verify(&relay.key, context, tag.as_ref()).is_ok() {
-            return Err("camera traffic inputs must use distinct keys");
-        }
-        self.relay = Some(Arc::new(relay));
+        self.relay = Some(self.auxiliary(path, allowed, Source::Relay)?);
         Ok(self)
+    }
+
+    pub fn with_wifi(mut self, path: &Path, allowed: &[String]) -> Result<Self, &'static str> {
+        if self.wifi.is_some() {
+            return Err("duplicate camera Wi-Fi traffic input");
+        }
+        self.wifi = Some(self.auxiliary(path, allowed, Source::Wifi)?);
+        Ok(self)
+    }
+
+    pub fn wifi(&self) -> Option<Arc<dyn CameraTraffic>> {
+        self.wifi.clone().map(|feed| feed as Arc<dyn CameraTraffic>)
     }
 
     pub fn relay(&self) -> Option<Arc<dyn CameraTraffic>> {
@@ -168,12 +230,14 @@ impl Viewers {
             sample: self.wan.as_ref().and_then(|feed| feed.read(wall)),
             relay: self.relay.as_ref().and_then(|feed| feed.read(wall)),
             relay_enabled: self.relay_enabled(),
+            wifi: self.wifi.as_ref().and_then(|feed| feed.read(wall)),
+            wifi_allowed: self.wifi.as_ref().map(|feed| Arc::clone(&feed.allowed)),
         }
     }
 }
 
 impl Feed {
-    fn configured(path: &Path, allowed: &[String], is_relay: bool) -> Result<Self, &'static str> {
+    fn configured(path: &Path, allowed: &[String], source: Source) -> Result<Self, &'static str> {
         const BAD_KEY: &str = "invalid private camera traffic key";
         if !path.is_absolute() {
             return Err(BAD_KEY);
@@ -198,8 +262,8 @@ impl Feed {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &secret[..]);
         Ok(Self {
             key,
-            is_relay,
-            allowed: ids,
+            source,
+            allowed: Arc::new(ids),
             latest: Mutex::default(),
         })
     }
@@ -212,8 +276,8 @@ impl Feed {
     }
 }
 
-// The main route can only update the WAN feed. Its relay handle is a
-// separate verifier with an independent replay window and sample store.
+// The main route can only update the WAN feed. Each auxiliary route has
+// an independent verifier, replay window and sample store.
 impl CameraTraffic for Viewers {
     fn ingest(&self, signature: &str, body: &[u8]) -> bool {
         self.wan
@@ -242,11 +306,9 @@ impl CameraTraffic for Feed {
         let Some(sample) = parse(body, WallClock.millis()) else {
             return false;
         };
-        if sample
-            .cameras
-            .iter()
-            .any(|(id, row)| !self.allowed.contains(id) || (self.is_relay && row.upload != 0))
-        {
+        if sample.cameras.iter().any(|(id, row)| {
+            !self.allowed.contains(id) || (self.source == Source::Relay && row.upload != 0)
+        }) {
             return false;
         }
         let Ok(mut latest) = self.latest.lock() else {
@@ -515,16 +577,7 @@ mod tests {
             stamp + 1
         );
         // A stale counter stream must never be taken as a quiet WAN.
-        viewer
-            .wan
-            .as_ref()
-            .unwrap()
-            .latest
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .0 = Instant::now() - Duration::from_secs(11);
+        expire(viewer.wan.as_ref().unwrap());
         assert!(viewer.read().await.sample.is_none());
         assert!(!viewer.ingest(&sign(&next), &next));
     }
@@ -599,20 +652,123 @@ mod tests {
             input.read().await.pair("101"),
             Some([(stamp, 41), (stamp + 2, 1012)])
         );
-        input
-            .relay
-            .as_ref()
-            .unwrap()
-            .latest
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .0 = Instant::now() - Duration::from_secs(11);
+        expire(input.relay.as_ref().unwrap());
         let expired = input.read().await;
         assert!(expired.relay_enabled());
         assert_eq!(expired.pair("101"), None);
         assert!(expired.sample.is_some());
+    }
+
+    fn wifi_secret() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), hex::encode([97; 32])).unwrap();
+        file
+    }
+
+    fn sign_wifi(raw: &[u8]) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[97; 32]);
+        hex::encode(hmac::sign(&key, raw).as_ref())
+    }
+
+    #[test]
+    fn wifi_requires_bound_devices_and_exclusive_key_in_either_order() {
+        let ids = ["101".to_owned()];
+        let wan = secret();
+        let relay = relay_secret();
+        let wifi = wifi_secret();
+        assert!(Viewers::default().with_wifi(wifi.path(), &ids).is_err());
+        let base = Viewers::configured(wan.path(), &ids).unwrap();
+        assert!(base.wifi().is_none());
+        assert!(base.clone().with_wifi(wan.path(), &ids).is_err());
+        assert!(base.clone().with_wifi(wifi.path(), &[]).is_err());
+        assert!(
+            base.clone()
+                .with_wifi(wifi.path(), &["102".into()])
+                .is_err()
+        );
+        let first = base.clone().with_relay(relay.path(), &ids).unwrap();
+        assert!(first.with_wifi(relay.path(), &ids).is_err());
+        let second = base.with_wifi(wifi.path(), &ids).unwrap();
+        assert!(second.clone().with_relay(wifi.path(), &ids).is_err());
+        assert!(second.with_wifi(relay.path(), &ids).is_err());
+    }
+
+    #[tokio::test]
+    async fn three_routes_never_accept_each_others_signatures() {
+        let ids = ["101".to_owned()];
+        let input = Viewers::configured(secret().path(), &ids)
+            .unwrap()
+            .with_wifi(wifi_secret().path(), &ids)
+            .unwrap()
+            .with_relay(relay_secret().path(), &ids)
+            .unwrap();
+        let relay = input.relay().unwrap();
+        let wifi = input.wifi().unwrap();
+        let stamp = WallClock.millis();
+        let packet = relay_packet(stamp, "101");
+        let signatures = [sign(&packet), sign_relay(&packet), sign_wifi(&packet)];
+        let routes: [&dyn CameraTraffic; 3] = [&input, relay.as_ref(), wifi.as_ref()];
+        for (i, route) in routes.iter().enumerate() {
+            for (j, sig) in signatures.iter().enumerate() {
+                if i != j {
+                    assert!(!route.ingest(sig, &packet));
+                }
+            }
+            assert!(route.ingest(&signatures[i], &packet));
+            assert!(!route.ingest(&signatures[i], &packet));
+        }
+    }
+
+    fn expire(feed: &Feed) {
+        feed.latest.lock().unwrap().as_mut().unwrap().0 = Instant::now() - Duration::from_secs(11);
+    }
+
+    #[tokio::test]
+    async fn wifi_and_nas_are_cumulative_and_use_the_full_wan_counter() {
+        let ids = ["101".to_owned(), "102".to_owned(), "103".to_owned()];
+        let base = Viewers::configured(secret().path(), &ids).unwrap();
+        assert!(!base.read().await.wifi_enabled("101"));
+        let input = base
+            .with_relay(relay_secret().path(), &ids)
+            .unwrap()
+            .with_wifi(wifi_secret().path(), &ids[..2])
+            .unwrap();
+        let wifi = input.wifi().unwrap();
+        let relay = input.relay().unwrap();
+        let start = WallClock.millis() - 100;
+        let ap = serde_json::to_vec(
+            &json!({"sampleMs":start,"cameras":{"101":{"totalUp":90000,"upload":32000}}}),
+        )
+        .unwrap();
+        let empty = input.read().await;
+        assert!(empty.wifi_enabled("101"));
+        assert!(!empty.wifi_enabled("103"));
+        assert_eq!(empty.wifi_sample("101"), None);
+        let unsupported = packet(start, "103");
+        assert!(!wifi.ingest(&sign_wifi(&unsupported), &unsupported));
+        assert!(wifi.ingest(&sign_wifi(&ap), &ap));
+        assert_eq!(input.read().await.wifi_sample("101"), None);
+        let wan = packet(start + 4, "101");
+        assert!(input.ingest(&sign(&wan), &wan));
+        let expected = Some([(start, 90000), (start, 32000), (start + 4, 41)]);
+        assert_eq!(input.read().await.wifi_sample("101"), expected);
+        let other = relay_packet(start + 1, "101");
+        assert!(relay.ingest(&sign_relay(&other), &other));
+        let all = input.read().await;
+        assert_eq!(all.pair("101"), Some([(start + 4, 41), (start + 1, 1012)]));
+        assert_eq!(all.wifi_sample("101"), expected);
+        assert!(all.wifi_enabled("102"));
+        assert_eq!(all.wifi_sample("102"), None);
+        assert_eq!(all.wifi_sample("103"), None);
+        expire(input.wifi.as_ref().unwrap());
+        let expired = input.read().await;
+        assert!(expired.wifi_enabled("101"));
+        assert!(expired.wifi_sample("101").is_none());
+        assert!(expired.pair("101").is_some());
+        let next = packet(start + 2, "101");
+        assert!(wifi.ingest(&sign_wifi(&next), &next));
+        expire(input.wan.as_ref().unwrap());
+        assert!(input.read().await.wifi_sample("101").is_none());
     }
 
     #[tokio::test]

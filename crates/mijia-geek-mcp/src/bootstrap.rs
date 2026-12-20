@@ -64,7 +64,8 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         (Some(options), Some(w)) => Some(
             options
                 .with_traffic(Arc::new(w.viewers.clone()))
-                .with_camera_relay(w.viewers.relay()),
+                .with_camera_relay(w.viewers.relay())
+                .with_camera_wifi(w.viewers.wifi()),
         ),
         (None, Some(_)) => return Err(std::io::Error::other("camera traffic requires HTTP")),
         (options, None) => options,
