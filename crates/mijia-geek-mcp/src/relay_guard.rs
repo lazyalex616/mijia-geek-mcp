@@ -81,7 +81,7 @@ impl RelayGuard {
             Some((wan, relay)) => {
                 // Local HTTP bytes omit packet/relay overhead. Bound the
                 // allowance so a large relay never masks an extra full stream.
-                let overhead = (relay / 25).min(12 * 1024);
+                let overhead = (relay / 14).min(14 * 1024);
                 let residual = wan.saturating_sub(relay.saturating_add(overhead));
                 if residual >= 7 * 1024 {
                     State::Viewing

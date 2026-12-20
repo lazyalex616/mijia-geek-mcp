@@ -79,13 +79,109 @@ pub struct Watch {
     pub report: Report,
 }
 
+// Motor discovery can block for seconds. Sample the three signed feeds
+// independently, including while a different camera is reconnecting.
+// Keep the most recent hold edge even if a whole visit fell between reads.
+#[derive(Default, Clone, Copy)]
+struct MeterReading {
+    wan: State,
+    wifi: State,
+    rates: Option<(u64, u64)>,
+    local_rate: Option<u64>,
+    frozen: bool,
+    last_block: Option<Instant>,
+}
+#[derive(Default)]
+struct Meter {
+    traffic: Guard,
+    relay: crate::relay_guard::RelayGuard,
+    local: crate::wifi_guard::WifiGuard,
+    reading: MeterReading,
+}
+impl Meter {
+    fn update(
+        &mut self,
+        snapshot: &crate::viewers::Snapshot,
+        did: &str,
+        now: Instant,
+    ) -> MeterReading {
+        let raw = self.traffic.update(snapshot, did, now);
+        let wan = if snapshot.relay_enabled() {
+            self.relay.update(snapshot.pair(did), raw, now)
+        } else {
+            raw
+        };
+        let wifi = if snapshot.wifi_enabled(did) {
+            self.local.update(snapshot.wifi_sample(did), now)
+        } else {
+            State::Disabled
+        };
+        let previous = self.reading;
+        let blocked = [previous.wan, previous.wifi, wan, wifi]
+            .iter()
+            .any(|x| matches!(x, State::Unknown | State::Viewing));
+        self.reading = MeterReading {
+            wan,
+            wifi,
+            rates: self.relay.rates,
+            local_rate: self.local.rate,
+            frozen: self.local.frozen,
+            last_block: if blocked {
+                Some(now)
+            } else {
+                previous.last_block
+            },
+        };
+        self.reading
+    }
+}
+
+struct Meters<'a> {
+    feed: &'a Viewers,
+    all: Mutex<HashMap<&'a str, Meter>>,
+}
+impl<'a> Meters<'a> {
+    fn new(watch: &'a Watch) -> Self {
+        let ids =
+            std::iter::once(watch.primary.as_str()).chain(watch.peers.iter().map(|p| p.0.as_str()));
+        Self {
+            feed: &watch.viewers,
+            all: Mutex::new(ids.map(|id| (id, Meter::default())).collect()),
+        }
+    }
+    async fn poll(&self) {
+        let mut tick = interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let snapshot = self.feed.read().await;
+            if let Ok(mut all) = self.all.lock() {
+                let now = Instant::now();
+                for (&id, meter) in all.iter_mut() {
+                    meter.update(&snapshot, id, now);
+                }
+            }
+        }
+    }
+    async fn read(&self, id: &str) -> MeterReading {
+        // Include a sample received since the last timer tick at dispatch.
+        let snapshot = self.feed.read().await;
+        self.all
+            .lock()
+            .ok()
+            .and_then(|mut all| {
+                all.get_mut(id)
+                    .map(|meter| meter.update(&snapshot, id, Instant::now()))
+            })
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 struct Track {
     quiet: Quiet,
-    traffic: Guard,
-    relay: crate::relay_guard::RelayGuard,
+    meter: MeterReading,
     wan: State,
-    local: crate::wifi_guard::WifiGuard,
     wifi: State,
     session: Option<Arc<Channel>>,
     last_pose: Option<PoseRead>,
@@ -135,21 +231,16 @@ impl Track {
         }
         held
     }
-    async fn check_traffic(&mut self, feed: &Viewers, did: &str) -> bool {
-        let snapshot = feed.read().await;
-        let now = Instant::now();
-        let raw = self.traffic.update(&snapshot, did, now);
-        let state = if snapshot.relay_enabled() {
-            self.relay.update(snapshot.pair(did), raw, now)
-        } else {
-            raw
-        };
-        let wifi = if snapshot.wifi_enabled(did) {
-            self.local.update(snapshot.wifi_sample(did), now)
-        } else {
-            State::Disabled
-        };
-        self.traffic_hold(state, wifi, now)
+    async fn check_traffic(&mut self, meters: &Meters<'_>, did: &str) -> bool {
+        let reading = meters.read(did).await;
+        self.apply_meter(reading, Instant::now())
+    }
+    fn apply_meter(&mut self, reading: MeterReading, now: Instant) -> bool {
+        self.meter = reading;
+        if let Some(at) = reading.last_block {
+            self.quiet.visit(now, now.saturating_duration_since(at));
+        }
+        self.traffic_hold(reading.wan, reading.wifi, now)
     }
     fn reconnect_delay(&self) -> Duration {
         // A video viewer can take a motor slot while MIoT still responds.
@@ -202,7 +293,11 @@ impl Watch {
                     if let Ok(mut links) = self.report.1.lock() {
                         links.reader = Arc::downgrade(&io);
                     }
-                    self.observe(&ops, generation, &io).await;
+                    let meters = Meters::new(&self);
+                    tokio::select! {
+                        _ = self.observe(&ops, generation, &io, &meters) => {},
+                        _ = meters.poll() => {},
+                    }
                 } else {
                     eprintln!("camera return: authorization unavailable");
                 }
@@ -212,7 +307,7 @@ impl Watch {
         }
     }
 
-    async fn observe(&self, ops: &Operations, generation: u64, io: &Reader) {
+    async fn observe(&self, ops: &Operations, generation: u64, io: &Reader, meters: &Meters<'_>) {
         let mut ids = vec![self.primary.as_str()];
         ids.extend(self.peers.iter().map(|p| p.0.as_str()));
         let mut tracks = vec![];
@@ -282,7 +377,7 @@ impl Watch {
                 if shared {
                     track.quiet.share_slot();
                     if let Some(last) = track.recent(Instant::now(), target, index) {
-                        track.check_traffic(&self.viewers, did).await;
+                        track.check_traffic(meters, did).await;
                         self.report.save(
                             did,
                             track,
@@ -291,9 +386,20 @@ impl Watch {
                         continue;
                     }
                 }
-                let Some(pos) = track.position(io, did).await else {
+                // Do not compete with a viewer for a new connection. A
+                // working channel can continue reporting motor coordinates.
+                let wait_for_slot = track.session.is_none() && {
+                    track.check_traffic(meters, did).await;
+                    track.wifi == State::Viewing || track.wan == State::Viewing
+                };
+                let pos = if wait_for_slot {
+                    None
+                } else {
+                    track.position(io, did).await
+                };
+                let Some(pos) = pos else {
                     track.last_pose = None;
-                    track.check_traffic(&self.viewers, did).await;
+                    track.check_traffic(meters, did).await;
                     track.quiet.visit(Instant::now(), Duration::ZERO);
                     let mut missing = traffic_report(track);
                     missing["status"] = json!("unknown");
@@ -318,7 +424,7 @@ impl Watch {
                     track.quiet.visit(now, Duration::ZERO);
                     track.zoom_event = event;
                 }
-                let held = track.check_traffic(&self.viewers, did).await;
+                let held = track.check_traffic(meters, did).await;
                 self.report
                     .save(did, track, report(track, pos, target, index, s));
                 if held
@@ -368,8 +474,7 @@ impl Watch {
                 }
                 track.defer_until = Some(now + REFRESH);
                 // A visit can start while the cloud request is in flight.
-                if track.check_traffic(&self.viewers, did).await || !track.quiet.due(Instant::now())
-                {
+                if track.check_traffic(meters, did).await || !track.quiet.due(Instant::now()) {
                     self.report
                         .save(did, track, report(track, pos, target, index, s));
                     continue;
@@ -423,11 +528,11 @@ fn traffic_report(track: &Track) -> Value {
     let viewing = track.wan == State::Viewing || track.wifi == State::Viewing;
     json!({
         "wanState":name(track.wan),
-        "wanBytesPerSecond":track.relay.rates.map(|v|v.0),
-        "relayBytesPerSecond":track.relay.rates.map(|v|v.1),
+        "wanBytesPerSecond":track.meter.rates.map(|v|v.0),
+        "relayBytesPerSecond":track.meter.rates.map(|v|v.1),
         "wifiState":name(track.wifi),
-        "wifiBytesPerSecond":track.local.rate,
-        "wifiCounterFrozen":track.local.frozen,
+        "wifiBytesPerSecond":track.meter.local_rate,
+        "wifiCounterFrozen":track.meter.frozen,
         "returnHeld":track.blocked(),
         "viewerState":if viewing{"likelyViewing"}else{"unknown"},
         "quietSeconds":90,
@@ -502,6 +607,28 @@ mod tests {
             if i == 299 {
                 assert_eq!(t.quiet.remaining(now), 2)
             }
+        }
+    }
+    #[test]
+    fn complete_visit_during_motor_wait_restarts_eligibility() {
+        let start = Instant::now();
+        let mut track = Track::default();
+        for i in (0..=180).step_by(10) {
+            let now = start + Duration::from_secs(i);
+            track
+                .quiet
+                .observe(now, (11, 12), Some(10), (42, 50, 10), 1);
+            let edge = (i >= 90).then_some(start + Duration::from_secs(88));
+            track.apply_meter(
+                MeterReading {
+                    wan: State::Quiet,
+                    wifi: State::Quiet,
+                    last_block: edge,
+                    ..MeterReading::default()
+                },
+                now,
+            );
+            assert_eq!(track.quiet.due(now), i >= 178);
         }
     }
     #[test]
