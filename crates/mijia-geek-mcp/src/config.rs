@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 pub struct Gateway {
+    pub automation: (Option<String>, Option<String>),
     pub address: Option<String>,
     pub connector: Option<WebSocketConnector>,
     pub camera: Option<Camera>,
@@ -153,6 +154,7 @@ fn server(http: bool, env: impl Fn(&str) -> Option<String>) -> Result<Command, &
         reader
     };
     let gateway = Gateway {
+        automation: (env("MIJIA_AUTOMATION_FILE"), env("MIJIA_TRUSTED_HUB_DID")),
         reader,
         automatic: crate::account::configured(&env, address.as_deref(), connector.is_some())?,
         address,
@@ -184,6 +186,7 @@ fn service_settings(input: &str) -> Result<HashMap<&str, &str>, &'static str> {
                 | "MCP_AUTH_TOKEN"
                 | "MIJIA_AUTO_LOGIN"
                 | "MIJIA_ACCOUNT_FILE"
+                | "MIJIA_AUTOMATION_FILE"
                 | "MIJIA_VRF_FILE"
                 | "MIJIA_MIPS_IDENTITY_DIR"
                 | "MIJIA_MIPS_AUTO_RENEW"
@@ -228,7 +231,8 @@ mod tests {
                 connector: None,
                 camera: None,
                 reader: None,
-                automatic: None
+                automatic: None,
+                ..
             }))
         ));
         assert!(matches!(
@@ -240,7 +244,8 @@ mod tests {
                     connector: None,
                     camera: None,
                     reader: None,
-                    automatic: None
+                    automatic: None,
+                    ..
                 }
             ))
         ));
@@ -253,7 +258,8 @@ mod tests {
                     connector: None,
                     camera: None,
                     reader: None,
-                    automatic: None
+                    automatic: None,
+                    ..
                 }
             ))
         ));
@@ -268,10 +274,10 @@ mod tests {
         assert!(parse(&[], |key| (key == "GATEWAY_URL").then(|| "invalid".into())).is_err());
         let bare = |key: &str| (key == "GATEWAY_URL").then(|| "127.0.0.1:4321/".into());
         assert!(
-            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&[],bare),Ok(Command::Stdio(Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None,..})) if s=="http://127.0.0.1:4321")
         );
         assert!(
-            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None})) if s=="http://127.0.0.1:4321")
+            matches!(parse(&["--http".into()],bare),Ok(Command::Http(_,Gateway {address:Some(s), connector:None, camera:None, reader:None,automatic:None,..})) if s=="http://127.0.0.1:4321")
         );
         for bad in [
             "http:///missing",
@@ -303,6 +309,7 @@ mod tests {
                 | "MIJIA_CAMERA_CREDENTIALS"
                 | "MIJIA_CAMERA_DID"
                 | "MIJIA_CAMERA_CALIBRATION"
+                | "MIJIA_AUTOMATION_FILE"
                 | "MIJIA_VRF_FILE"
                 | "MIJIA_MIPS_IDENTITY_DIR"
                 | "MIJIA_MIPS_AUTO_RENEW"

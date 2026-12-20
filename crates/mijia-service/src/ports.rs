@@ -61,6 +61,9 @@ pub trait Hub: HubReader {
 pub struct HubIdentity(pub [u8; 32]);
 
 pub trait Models: Send + Sync {
+    fn cached(&self, _urn: String) -> Operation<'_, Arc<Value>> {
+        Box::pin(async { Err(Error::Unavailable("model not cached")) })
+    }
     fn definition(&self, urn: String) -> Operation<'_, Arc<Value>>;
 }
 
@@ -145,6 +148,7 @@ pub enum Document {
     Drafts,
     Pending,
     Preferences,
+    LocalRoster,
 }
 
 pub type Update = Box<dyn FnOnce(&mut Value) -> Result<Value> + Send>;

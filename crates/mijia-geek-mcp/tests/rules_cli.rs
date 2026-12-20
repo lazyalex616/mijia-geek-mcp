@@ -272,8 +272,10 @@ fn ac_uses_one_explicit_local_request_and_machine_errors_hide_remote_details() {
         }
         let status = if execute { "verified" } else { "preview" };
         let data = json!({"route":"vrf_lan","localOnly":true,"execute":execute,"complete":true,
-            "count":1,"devices":[{"name":"Studio","online":true,"roomTemperature":19}],
-            "change":{"property":"mode","value":0,"status":status}});
+            "transport":"native_miio","count":1,"devices":[{"name":"Studio","online":true,"roomTemperature":19,
+             "transport":"native_miio","deviceKey":"a".repeat(32)}],
+            "change":{"device":"Studio","property":"mode","value":0,"status":status,
+            "actual":0,"deviceKey":"a".repeat(32),"transport":"native_miio","readbackTransport":"native_miio"}});
         let result = f.run(
             &args,
             Some((
@@ -300,6 +302,64 @@ fn ac_uses_one_explicit_local_request_and_machine_errors_hide_remote_details() {
         serde_json::from_str::<Value>(&err).unwrap()["error"]["code"],
         "rejected"
     );
+}
+
+#[test]
+fn local_ac_preset_pins_named_units_and_does_not_store_execute() {
+    let f = Fixture::new();
+    let key = "a".repeat(32);
+    let args = json!({"steps":[{"device":"West","property":"mode","value":0},{"device":"West","property":"temperature","value":24}],"execute":false});
+    let reply = json!({"route":"vrf_lan","localOnly":true,"execute":false,"complete":true,"count":1,"transport":"native_miio",
+    "devices":[{"name":"West空调","online":true,"transport":"native_miio","deviceKey":key}],
+    "changes":[
+        {"device":"West空调","property":"mode","value":0,"status":"preview","transport":"native_miio","deviceKey":key},
+        {"device":"West空调","property":"temperature","value":24,"status":"preview","transport":"native_miio","deviceKey":key}
+    ]});
+    let out = f.run(
+        &[
+            "ac", "preset", "save", "Quiet", "West", "制冷", "24", "--json",
+        ],
+        Some(("mijia_climate", args, structured(reply.clone()))),
+        true,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["saved"],
+        "Quiet"
+    );
+    let list = f.run(&["ac", "preset", "list", "--json"], None, true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&list).unwrap()["presets"],
+        json!(["Quiet"])
+    );
+    let pinned = json!([
+        {"device":"West空调","deviceKey":key,"property":"mode","value":0},
+        {"device":"West空调","deviceKey":key,"property":"temperature","value":24}
+    ]);
+    let path = f.root.path().join("state/scenes/vrf-Quiet.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        pinned
+    );
+    f.run(
+        &["ac", "preset", "Quiet", "--json"],
+        Some((
+            "mijia_climate",
+            json!({"steps":pinned,"execute":false}),
+            structured(reply),
+        )),
+        true,
+    );
+    for invalid in [
+        json!([{"device":"West空调","property":"temperature","value":24}]),
+        json!([{"device":"West空调","deviceKey":key,"property":"temperature","value":24,"execute":true}]),
+    ] {
+        fs::write(&path, invalid.to_string()).unwrap();
+        f.run(
+            &["ac", "preset", "Quiet", "--execute", "--json"],
+            None,
+            false,
+        );
+    }
 }
 
 #[test]

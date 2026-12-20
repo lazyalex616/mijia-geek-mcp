@@ -201,7 +201,12 @@ impl Archive for Database {
                             |row| Ok((from_sql(row.get(0)?)?, row.get::<_, bool>(1)?)),
                         )
                         .optional()?;
-                    if prior.is_some_and(|(t, same)| same && stamp - t < CHECKPOINT_MS) {
+                    let heartbeat = if p.did.starts_with("vrf:") {
+                        6 * CHECKPOINT_MS
+                    } else {
+                        CHECKPOINT_MS
+                    };
+                    if prior.is_some_and(|(t, same)| same && stamp - t < heartbeat) {
                         continue;
                     }
                     insert.execute(params![

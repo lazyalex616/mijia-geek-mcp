@@ -42,6 +42,43 @@ fn framed_utf8_and_truncated_or_duplicate_tlvs() {
 }
 
 #[test]
+fn roster_preserves_unknown_state_without_granting_capabilities() {
+    let roster=wire::roster(&json!({"devList":{
+        "unconfirmed":{"model":"fixture","urn":"fixture","specV2Access":true,"pushAvailable":true},
+        "off":{"model":"fixture","urn":"fixture","online":0,"specV2Access":true,"pushAvailable":true},
+        "missing":{"urn":"fixture","online":true,"specV2Access":true,"pushAvailable":true},
+        "ok":{"model":"fixture","urn":"fixture","online":1,"specV2Access":true,"pushAvailable":true},
+    }})).unwrap();
+    assert_eq!(roster["unconfirmed"].online, None);
+    assert_eq!(roster["off"].online, Some(false));
+    assert_eq!(roster["missing"].model, None);
+    assert_eq!(roster["ok"].online, Some(true));
+    for did in ["unconfirmed", "off", "missing"] {
+        assert!(!roster[did].read);
+        assert!(!roster[did].push);
+    }
+}
+
+#[test]
+fn transient_event_is_strictly_addressed_and_never_carries_its_arguments() {
+    let topic = "appMsg/notify/iot/button/event/5.2";
+    let payload = json!({"did":"button","siid":5,"eiid":2,"arguments":[{"piid":1,"value":"private"}],"extra":"discard"});
+    assert_eq!(
+        wire::signal(topic, &payload),
+        Some(json!({"did":"button","siid":5,"eiid":2,"source":"hub_signal"}))
+    );
+    for invalid in [
+        json!({"did":"other","siid":5,"eiid":2}),
+        json!({"did":"button","siid":5,"eiid":3}),
+        json!({"did":"button","siid":0,"eiid":2}),
+        json!({"did":"button","siid":5,"piid":2}),
+        json!({"did":"button","siid":5,"eiid":2,"code":-1}),
+    ] {
+        assert!(wire::signal(topic, &invalid).is_none());
+    }
+}
+
+#[test]
 fn strict_reply_correlation_and_device_routing() {
     let payload = json!({"did":"lamp","siid":2,"piid":1,"value":false});
     assert_eq!(
@@ -199,13 +236,17 @@ impl Broker {
         self.socket.flush().await.unwrap();
     }
     async fn subscribe(&mut self, topic: &str) {
+        self.subscribe_ack(topic, SubscribeReasonCode::Success(QoS::ExactlyOnce))
+            .await;
+    }
+    async fn subscribe_ack(&mut self, topic: &str, grant: SubscribeReasonCode) {
         let Packet::Subscribe(s) = self.next().await else {
             panic!("expected subscribe")
         };
         assert_eq!(s.filters[0].path, topic);
         self.send(Packet::SubAck(SubAck {
             pkid: s.pkid,
-            return_codes: vec![SubscribeReasonCode::Success(QoS::ExactlyOnce)],
+            return_codes: vec![grant],
             properties: None,
         }))
         .await;
@@ -236,6 +277,18 @@ impl Broker {
         .await;
     }
     async fn start(listener: &TcpListener, acceptor: &TlsAcceptor) -> Self {
+        Self::start_with_event_grant(
+            listener,
+            acceptor,
+            SubscribeReasonCode::Success(QoS::ExactlyOnce),
+        )
+        .await
+    }
+    async fn start_with_event_grant(
+        listener: &TcpListener,
+        acceptor: &TlsAcceptor,
+        event_grant: SubscribeReasonCode,
+    ) -> Self {
         let (tcp, _) = listener.accept().await.unwrap();
         tcp.set_nodelay(true).unwrap();
         let socket = acceptor.accept(tcp).await.unwrap();
@@ -262,8 +315,57 @@ impl Broker {
         b.publish("123/reply",id,json!({"devList":{"lamp":{"model":"pmfbj.light.xsx340","urn":"fixture","online":true,"specV2Access":true,"pushAvailable":true}}})).await;
         b.subscribe("master/appMsg/notify/iot/lamp/property/#")
             .await;
+        b.subscribe_ack("master/appMsg/notify/iot/lamp/event/#", event_grant)
+            .await;
         b
     }
+}
+
+#[tokio::test]
+async fn partial_event_registration_is_visible_and_cannot_accept_ungranted_signal() {
+    let (cfg, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut reader = Mips::new(cfg).unwrap();
+    let mut local = MqttOptions::new("123", "127.0.0.1", listener.local_addr().unwrap().port());
+    local.set_transport(reader.options.transport());
+    reader.options = local;
+    // No property poll and no Geek connection is needed to start the service.
+    reader.start();
+    let mut broker = timeout(
+        Duration::from_secs(5),
+        Broker::start_with_event_grant(&listener, &acceptor, SubscribeReasonCode::NotAuthorized),
+    )
+    .await
+    .unwrap();
+    let snapshot = reader.fetch(json!({"op":"routes"})).await.unwrap();
+    assert_eq!(snapshot["subscriptionsVerified"], false);
+    assert_eq!(snapshot["subscriptions"], 1);
+    assert_eq!(snapshot["signalSubscriptions"], 0);
+    let server = async {
+        broker
+            .publish(
+                "123/appMsg/notify/iot/lamp/event/2.7",
+                1,
+                json!({"did":"lamp","siid":2,"eiid":7}),
+            )
+            .await;
+        let (id, _) = broker.rpc(wire::READ).await;
+        broker.publish("123/reply", id, json!({"value":true})).await;
+    };
+    let consumer = async {
+        let read = reader
+            .fetch(json!({"op":"read","items":[property()]}))
+            .await
+            .unwrap();
+        assert_eq!(read["items"][0]["value"], true);
+        let signals = reader.fetch(json!({"op":"signals"})).await.unwrap();
+        assert_eq!(signals["items"], json!([]));
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(server, consumer);
+    })
+    .await
+    .unwrap();
 }
 
 struct InventoryPeer(HubIdentity);
@@ -327,6 +429,12 @@ async fn mutual_tls_roster_push_control_readback_and_no_replay() {
         b.publish("123/reply", id.wrapping_add(1), json!({"value":"foreign"}))
             .await;
         b.publish(
+            "123/appMsg/notify/iot/lamp/event/2.7",
+            4,
+            json!({"did":"lamp","siid":2,"eiid":7,"arguments":[{"piid":3,"value":"secret"}]}),
+        )
+        .await;
+        b.publish(
             "123/appMsg/notify/iot/lamp/property/2.1",
             5,
             json!({"did":"lamp","siid":2,"piid":1,"value":false}),
@@ -373,7 +481,12 @@ async fn mutual_tls_roster_push_control_readback_and_no_replay() {
         let routes = reader.fetch(json!({"op":"routes"})).await.unwrap();
         assert_eq!(reader.status(), "ready");
         assert_eq!(routes["devices"][0]["hubRead"], true);
+        assert_eq!(routes["devices"][0]["online"], true);
+        assert_eq!(routes["devices"][0]["model"], "pmfbj.light.xsx340");
         assert_eq!(routes["subscriptions"], 1);
+        assert_eq!(routes["signalSubscriptions"], 1);
+        assert_eq!(routes["expectedSubscriptions"], 1);
+        assert_eq!(routes["subscriptionsVerified"], true);
         let read = reader
             .fetch(json!({"op":"read","items":[property()]}))
             .await
@@ -382,6 +495,15 @@ async fn mutual_tls_roster_push_control_readback_and_no_replay() {
         let events = reader.fetch(json!({"op":"events"})).await.unwrap();
         assert_eq!(events["items"][0]["source"], "hub_event");
         assert_eq!(events["items"][0]["value"], false);
+        assert_eq!(events["items"].as_array().unwrap().len(), 1);
+        let signals = reader.fetch(json!({"op":"signals"})).await.unwrap();
+        assert_eq!(signals["items"].as_array().unwrap().len(), 1);
+        assert_eq!(signals["items"][0]["source"], "hub_signal");
+        assert_eq!(signals["items"][0]["eiid"], 7);
+        assert!(signals["items"][0]["observedAt"].as_u64().unwrap() > 0);
+        assert_eq!(signals["items"][0]["eventId"], signals["cursor"]);
+        assert!(signals["items"][0].get("arguments").is_none());
+        assert_ne!(signals["cursor"], events["cursor"]);
         let prompt =
             json!({"items":[{"device":"lamp","property":"light/on","value":true}],"execute":true});
         for expected in ["verified", "uncertain"] {

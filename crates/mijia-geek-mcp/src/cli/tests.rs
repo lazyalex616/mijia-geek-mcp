@@ -1,6 +1,8 @@
 use super::*;
 use mijia_service::ports::Operation;
 
+mod native;
+
 fn parse(args: &[&str]) -> Parsed<Command> {
     let owned = args.iter().map(|v| v.to_string()).collect::<Vec<_>>();
     Command::parse(&owned)?.ok_or("unexpected passthrough")
@@ -141,7 +143,10 @@ fn ac_never_confirms_a_wrong_route_or_numeric_write() {
         .unwrap()
         .args;
     let response = json!({"route":"vrf_lan","localOnly":true,"complete":true,"execute":true,
-        "count":1,"devices":[{}],"change":{"status":"verified","property":"temperature","value":25.0,"actual":25}});
+        "transport":"native_miio","count":1,
+        "devices":[{"name":"Studio空调","deviceKey":"1".repeat(32),"online":true,"transport":"native_miio"}],
+        "change":{"status":"verified","property":"temperature","value":25.0,"actual":25,"device":"Studio空调",
+            "deviceKey":"1".repeat(32),"transport":"native_miio","readbackTransport":"native_miio"}});
     assert!(climate::verify(&request, &response).is_ok());
     for (pointer, value) in [
         ("/localOnly", json!(false)),
@@ -151,6 +156,11 @@ fn ac_never_confirms_a_wrong_route_or_numeric_write() {
         ("/change/property", json!("fan")),
         ("/change/value", json!(24)),
         ("/change/actual", json!(24)),
+        ("/change/actual", json!(null)),
+        ("/change/device", json!("Another")),
+        ("/change/deviceKey", json!("2".repeat(32))),
+        ("/devices/0/transport", json!("ha_adapter")),
+        ("/change/readbackTransport", json!("ha_adapter")),
     ] {
         let mut invalid = response.clone();
         *invalid.pointer_mut(pointer).unwrap() = value;
@@ -159,6 +169,184 @@ fn ac_never_confirms_a_wrong_route_or_numeric_write() {
             Err(Error::Unknown(_))
         ));
     }
+}
+
+#[test]
+fn legacy_ac_single_receipt_requires_full_consistency_without_keys() {
+    let request = parse(&["ac", "Studio", "温度", "25", "--execute"])
+        .unwrap()
+        .args;
+    let mut response = json!({"route":"vrf_lan","localOnly":true,"complete":true,"execute":true,
+        "transport":"native_miio","count":1,
+        "devices":[{"name":"Studio空调","online":true,"transport":"native_miio"}],
+        "change":{"status":"verified","property":"temperature","value":25.0,"actual":25,"device":"Studio空调",
+            "transport":"native_miio","readbackTransport":"native_miio"}});
+    assert!(climate::verify(&request, &response).is_ok());
+    for (pointer, value) in [
+        ("/change/device", json!("Elsewhere")),
+        ("/change/property", json!("fan")),
+        ("/change/readbackTransport", json!("ha_adapter")),
+        ("/change/actual", json!(27)),
+        ("/change/value", json!(24)),
+    ] {
+        let mut bad = response.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(climate::verify(&request, &bad).is_err());
+    }
+    for key in [json!("a".repeat(32)), Value::Null] {
+        let mut bad = response.clone();
+        bad["devices"][0]["deviceKey"] = key.clone();
+        assert!(climate::verify(&request, &bad).is_err());
+        let mut bad = response.clone();
+        bad["change"]["deviceKey"] = key;
+        assert!(climate::verify(&request, &bad).is_err());
+    }
+    let batch = parse(&[
+        "ac",
+        "batch",
+        r#"[{"device":"Studio","property":"temperature","value":25}]"#,
+        "--execute",
+    ])
+    .unwrap();
+    response["changes"] = json!([response["change"]]);
+    response.as_object_mut().unwrap().shift_remove("change");
+    assert!(climate::verify(&batch.args, &response).is_err());
+}
+
+#[test]
+fn ac_bulk_parser_rejects_ambiguity_and_makes_no_implicit_power_change() {
+    let req = |args: &[&str]| parse(args).unwrap().args;
+    assert_eq!(
+        req(&["ac", "West", "制冷", "26", "低风"]),
+        json!({"steps":[
+        {"device":"West","property":"mode","value":0},
+        {"device":"West","property":"temperature","value":26},
+        {"device":"West","property":"fan","value":1}],"execute":false})
+    );
+    assert_eq!(
+        req(&["ac", "West,East", "关机", "--execute"]),
+        json!({"steps":[
+        {"device":"West","property":"power","value":false},
+        {"device":"East","property":"power","value":false}],"execute":true})
+    );
+    assert_eq!(
+        req(&[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":true,"before":false}]"#
+        ]),
+        json!({"steps":[{"device":"West","property":"power","value":true,"before":false}],"execute":false})
+    );
+    assert_eq!(req(&["ac", "all"]), json!({}));
+    for bad in [
+        &["ac", "all", "--execute"][..],
+        &["ac", "all,West", "开机"],
+        &["ac", "West,West", "关机"],
+        &["ac", "West", "开", "关"],
+        &["ac", "West", "制冷", "模式", "制热"],
+        &["ac", "West", "制冷", "33"],
+        &["ac", "West", "模式", "自动"],
+        &["ac", "preset", "save", "A", "West", "关机", "--execute"],
+        &["ac", "preset", "list", "--execute"],
+        &["ac", "preset", "../A"],
+        &[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":true,"execute":true}]"#,
+        ],
+        &[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":1}]"#,
+        ],
+        &[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":true,"before":null}]"#,
+        ],
+        &[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":true,"deviceKey":null}]"#,
+        ],
+        &[
+            "ac",
+            "batch",
+            r#"[{"device":"West","property":"power","value":true,"value":false}]"#,
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn ac_multi_receipt_is_bound_to_the_correct_device_and_readback() {
+    let request = parse(&["ac", "One,Two", "关机", "--execute"]).unwrap().args;
+    let mut reply = json!({"transport":"native_miio","localOnly":true,"route":"vrf_lan","count":2,
+        "complete":true,"execute":true,"devices":[],"changes":[]});
+    for (name, k) in [("One", "1"), ("Two", "2")] {
+        reply["devices"].as_array_mut().unwrap().push(json!({"name":name,"power":false,"online":true,"transport":"native_miio","deviceKey":k.repeat(32)}));
+        reply["changes"].as_array_mut().unwrap().push(json!({"device":name,"property":"power","value":false,"status":"verified","actual":false,
+            "transport":"native_miio","readbackTransport":"native_miio","deviceKey":k.repeat(32)}));
+    }
+    assert!(climate::verify(&request, &reply).is_ok());
+    for (ptr, bad) in [
+        ("/changes/0/actual", json!(true)),
+        ("/changes/1/device", json!("One")),
+        ("/changes/1/deviceKey", json!("1".repeat(32))),
+        ("/changes/0/readbackTransport", json!("ha_adapter")),
+        ("/changes/1/status", json!("preview")),
+        ("/changes/1", Value::Null),
+    ] {
+        let mut broken = reply.clone();
+        *broken.pointer_mut(ptr).unwrap() = bad;
+        assert!(matches!(
+            climate::verify(&request, &broken),
+            Err(Error::Unknown(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn ac_all_previews_only_real_bound_names_after_verified_roster() {
+    struct Fake;
+    impl Tools for Fake {
+        fn call<'a>(&'a self, name: &'a str, args: Value) -> Operation<'a, Value> {
+            assert_eq!(name, "mijia_climate");
+            Box::pin(async move {
+                let mut output = json!({"route":"vrf_lan","count":2,"complete":true,"localOnly":true,"execute":false,"transport":"native_miio",
+                    "devices":[{"name":"West","deviceKey":"a".repeat(32),"online":true,"transport":"native_miio"},
+                        {"name":"East","deviceKey":"b".repeat(32),"online":true,"transport":"native_miio"}]});
+                if args != json!({}) {
+                    assert_eq!(
+                        args,
+                        json!({"steps":[
+                        {"device":"West","deviceKey":"a".repeat(32),"property":"power","value":false},
+                        {"device":"East","deviceKey":"b".repeat(32),"property":"power","value":false}
+                    ],"execute":false})
+                    );
+                    output["changes"] = args["steps"].clone();
+                    for change in output["changes"].as_array_mut().unwrap() {
+                        change["status"] = json!("preview");
+                        change["transport"] = json!("native_miio");
+                    }
+                }
+                Ok(output)
+            })
+        }
+    }
+    let report = parse(&["ac", "all", "关机"])
+        .unwrap()
+        .call(&Fake)
+        .await
+        .unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 2);
+    let report = parse(&["ac", "East,West"])
+        .unwrap()
+        .call(&Fake)
+        .await
+        .unwrap();
+    assert_eq!(report["devices"][0]["name"], "East");
 }
 
 #[test]

@@ -32,7 +32,22 @@ impl Operations {
                 }
             }
         }
-        let active = self.connected()?;
+        let local = matches!(
+            name,
+            "mijia_get_devices"
+                | "mijia_get_device"
+                | "mijia_get_rooms"
+                | "mijia_get_properties"
+                | "mijia_snapshot"
+                | "mijia_get_data_sources"
+                | "mijia_get_history"
+                | "mijia_compare_snapshot"
+        );
+        let active = if local {
+            self.device_session()?
+        } else {
+            self.connected()?
+        };
         let inventory = &active.inventory;
         let hub = inventory.lease().hub.as_ref();
         if matches!(
@@ -73,7 +88,7 @@ impl Operations {
                         .await?
                 }
             };
-            if !Arc::ptr_eq(&active, &self.connected()?) {
+            if !Arc::ptr_eq(&active, &self.device_session()?) {
                 return Err(Error::Replaced);
             }
             return Ok(result);

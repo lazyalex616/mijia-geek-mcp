@@ -53,6 +53,20 @@ impl Miot {
 }
 
 impl Models for Miot {
+    fn cached(&self, urn: String) -> Operation<'_, Arc<Value>> {
+        Box::pin(async move {
+            definition_url(&urn)?;
+            let root = self
+                .cache
+                .clone()
+                .ok_or(Error::Unavailable("model cache"))?;
+            tokio::task::spawn_blocking(move || cache::load(&root, &urn))
+                .await
+                .map_err(|_| Error::Storage("offline model unavailable"))?
+                .map(Arc::new)
+                .ok_or(Error::Unavailable("model not cached"))
+        })
+    }
     fn definition(&self, urn: String) -> Operation<'_, Arc<Value>> {
         Box::pin(async move {
             let url = definition_url(&urn)?;

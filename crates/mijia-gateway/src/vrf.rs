@@ -6,7 +6,10 @@ mod miio;
 use miio::Peer;
 use mijia_service::{
     Error, Result,
-    control::{Address, Command},
+    control::{
+        Address, Command,
+        climate::{VrfRoster, VrfUnit},
+    },
     ports::{HubIdentity, Operation},
     telemetry::Reader,
 };
@@ -209,6 +212,15 @@ impl Vrf {
     }
 
     async fn write(&self, address: &Address, value: &Value) -> Result<Value> {
+        self.write_if(address, value, None).await
+    }
+
+    async fn write_if(
+        &self,
+        address: &Address,
+        value: &Value,
+        expected: Option<&Value>,
+    ) -> Result<Value> {
         let Address::Property { did, siid, piid } = address else {
             return Err(UNSENT);
         };
@@ -224,8 +236,19 @@ impl Vrf {
         // Require a valid, correctly addressed property reply before sending
         // a control, including when a previous call used a different socket.
         let before = bus.properties(did, &[port]).await.map_err(|_| UNSENT)?;
-        if !before.contains_key(&format!("{siid}/{piid}")) {
-            return Err(UNSENT);
+        let actual = before.get(&format!("{siid}/{piid}")).ok_or(UNSENT)?;
+        if let Some(expected) = expected {
+            if !valid(port, expected)
+                || (actual != expected
+                    && !(actual.is_number() && actual.as_f64() == expected.as_f64()))
+            {
+                return Ok(
+                    json!({"status":"rejected","reason":"property_changed","transport":TRANSPORT}),
+                );
+            }
+            if value == expected {
+                return Ok(json!({"status":"unchanged","transport":TRANSPORT}));
+            }
         }
         let status = match bus.set(did, port, value).await {
             Ok(0 | 1) => "accepted",
@@ -239,6 +262,29 @@ impl Vrf {
 impl Reader for Vrf {
     fn identity(&self) -> HubIdentity {
         self.identity
+    }
+
+    fn native_vrf(&self) -> Option<VrfRoster> {
+        Some(VrfRoster {
+            parent: self.parent.clone(),
+            units: self
+                .units
+                .iter()
+                .map(|u| VrfUnit {
+                    did: u.did.clone(),
+                    name: u.name.clone(),
+                    room: u.room.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    fn control_vrf(&self, cmd: Command, before: Value) -> Operation<'_, Value> {
+        Box::pin(async move {
+            let address = cmd.address().clone();
+            self.write_if(&address, &cmd.wire()["value"], Some(&before))
+                .await
+        })
     }
 
     fn fetch(&self, request: Value) -> Operation<'_, Value> {

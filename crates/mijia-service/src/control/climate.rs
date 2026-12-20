@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::time::{Duration, sleep, timeout};
 
+mod native;
+pub use native::{VrfRoster, VrfUnit, native};
+
 const MODEL: &str = "090615.aircondition.ktf";
 const GATEWAY: &str = "090615.gateway.ktvrf";
 const READ: Duration = Duration::from_secs(13);
@@ -151,36 +154,54 @@ async fn read(reader: &dyn Reader, parent: &str, did: Option<&str>) -> Result<Ve
     let result = timeout(READ, reader.fetch(request))
         .await
         .map_err(|_| Error::Timeout("VRF local read"))??;
-    let units = parse(&result, parent, reader)?;
+    let mut units = parse(&result, parent, reader)?;
     if let Some(id) = did
         && (units.len() != 1 || units[0].did != id)
     {
         return Err(Error::Protocol("VRF readback device"));
+    }
+    if let Some(roster) = reader.native_vrf() {
+        roster.verify(reader.identity(), parent, &mut units, did.is_some())?;
     }
     Ok(units)
 }
 
 async fn execute(
     reader: &dyn Reader,
-    inv: &Inventory,
+    inv: Option<&Inventory>,
     parent: &str,
     unit: &mut Unit,
     field: &str,
     address: Address,
     change: &mut Value,
 ) -> &'static str {
-    if !paired(inv, reader) || !reader.allows(&address) {
+    let valid = || match inv {
+        Some(inv) => paired(inv, reader),
+        None => reader.native_vrf().is_some_and(|r| r.parent == parent),
+    };
+    if !valid() || !reader.allows(&address) {
         return "denied";
     }
     let cmd = Command {
         address,
         input: change["value"].clone(),
     };
-    let result = timeout(Duration::from_secs(7), reader.control(cmd)).await;
+    let request = if inv.is_some() {
+        reader.control(cmd)
+    } else {
+        reader.control_vrf(cmd, change["before"].clone())
+    };
+    let result = timeout(Duration::from_secs(7), request).await;
     let accepted = match result {
+        Ok(Ok(r)) if r["status"] == "rejected" && r["reason"] == "property_changed" => {
+            change["reason"] = json!("property_changed");
+            return "rejected";
+        }
         Ok(Ok(r)) if r["status"] == "rejected" => return "rejected",
         Ok(Err(Error::NotSent(_))) => return "rejected",
-        Ok(Ok(r)) => r["status"] == "accepted",
+        Ok(Ok(r)) => {
+            r["status"] == "accepted" && (inv.is_some() || r["transport"] == "native_miio")
+        }
         _ => false,
     };
     if !accepted {
@@ -189,13 +210,16 @@ async fn execute(
     // One send only. Refresh state independently, including on loss of a receipt.
     for ms in [220, 600] {
         sleep(Duration::from_millis(ms)).await;
-        if !paired(inv, reader) {
+        if !valid() {
             break;
         }
         let Ok(mut new) = read(reader, parent, Some(&unit.did)).await else {
             break;
         };
-        if !paired(inv, reader) || new[0].state["name"] != unit.state["name"] {
+        if !valid()
+            || new[0].state["name"] != unit.state["name"]
+            || new[0].state["deviceKey"] != unit.state["deviceKey"]
+        {
             break;
         }
         *unit = new.remove(0);
@@ -226,6 +250,15 @@ pub async fn run(inv: &Inventory, source: Option<&dyn Reader>, args: &Value) -> 
     let reader = source
         .filter(|r| paired(inv, *r))
         .ok_or(Error::Unavailable("paired local VRF reader"))?;
+    if reader.native_vrf().is_some() {
+        return native(reader, args).await;
+    }
+    if ["steps", "deviceKey", "before"]
+        .iter()
+        .any(|k| args.get(k).is_some())
+    {
+        return Err(Error::Unavailable("guarded control requires native VRF"));
+    }
     let execute_now = args["execute"] == true;
     let field = args.get("property").and_then(Value::as_str);
     let device = args.get("device").and_then(Value::as_str).map(str::trim);
@@ -276,7 +309,7 @@ pub async fn run(inv: &Inventory, source: Option<&dyn Reader>, args: &Value) -> 
             change["reason"] = json!("unconfirmed_local_property");
             "denied"
         } else if execute_now {
-            execute(reader, inv, parent, unit, key, address, &mut change).await
+            execute(reader, Some(inv), parent, unit, key, address, &mut change).await
         } else {
             "preview"
         };

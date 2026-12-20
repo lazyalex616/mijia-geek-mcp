@@ -2,6 +2,7 @@
 //!
 //! Keep the signing key in a private, host-local directory. Only the CSR goes
 //! to the authorized issuer. No access tokens or HA files are read here.
+mod direct;
 mod renewal;
 pub use renewal::renew_if_due;
 use std::{
@@ -299,6 +300,9 @@ pub fn lock_anchor(anchor: &Path) -> Result<File> {
 
 /// Persist a validated identity atomically in its private directory.
 pub fn publish(path: &Path, item: &Enrollment, create: bool) -> Result<()> {
+    publish_private(path, item, create)
+}
+fn publish_private(path: &Path, item: &impl Serialize, create: bool) -> Result<()> {
     let dir = path.parent().ok_or(BAD_PATH)?;
     let mut temp = NamedTempFile::new_in(dir).map_err(|_| BAD_PATH)?;
     #[cfg(unix)]

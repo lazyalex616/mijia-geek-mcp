@@ -93,7 +93,7 @@ async fn mock(mode: &'static str) -> (Vrf, JoinHandle<usize>) {
         let mut writes = 0;
         let requests = match mode {
             "wrong_parent" => 0,
-            "foreign_unit" | "bad_preflight" | "partial" => 1,
+            "foreign_unit" | "bad_preflight" | "partial" | "stale" | "unchanged" => 1,
             _ => 2,
         };
         for i in 0..requests {
@@ -210,6 +210,23 @@ async fn parent_and_child_proof_precede_any_control() {
             Err(Error::NotSent(_))
         ));
         assert_eq!(s.await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn same_socket_preflight_catches_stale_automation_and_avoids_noops() {
+    for (mode, before, value, expected) in [
+        ("stale", 25, 26, "rejected"),
+        ("unchanged", 24, 24, "unchanged"),
+        ("ok", 24, 26, "accepted"),
+    ] {
+        let (v, s) = mock(mode).await;
+        let report = v
+            .write_if(&address(2, 4), &json!(value), Some(&json!(before)))
+            .await
+            .unwrap();
+        assert_eq!(report["status"], expected);
+        assert_eq!(s.await.unwrap(), usize::from(mode == "ok"));
     }
 }
 

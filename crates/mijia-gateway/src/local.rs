@@ -64,8 +64,27 @@ impl Local {
 }
 
 impl Reader for Local {
+    fn native_hub(&self) -> bool {
+        self.central.is_some()
+    }
+
+    fn start_native(&self) {
+        if let Some(central) = &self.central {
+            central.start_native();
+        }
+    }
+
     fn identity(&self) -> HubIdentity {
         self.identity
+    }
+    fn native_vrf(&self) -> Option<mijia_service::control::climate::VrfRoster> {
+        self.vrf.as_ref()?.native_vrf()
+    }
+    fn control_vrf(&self, cmd: Command, before: Value) -> Operation<'_, Value> {
+        match self.vrf.as_deref() {
+            Some(bus) => bus.control_vrf(cmd, before),
+            None => Box::pin(async { Err(Error::NotSent("native VRF not configured")) }),
+        }
     }
     fn allows(&self, a: &Address) -> bool {
         self.destination(child(a))
@@ -111,7 +130,10 @@ impl Reader for Local {
                 reply["haAdapterConfigured"] = json!(self.legacy.is_some());
                 return Ok(reply);
             }
-            if !matches!(op.as_str(), "read" | "events" | "vrf_read") {
+            if op == "signals" && self.central.is_none() {
+                return Err(Error::Unavailable("native event subscriptions disabled"));
+            }
+            if !matches!(op.as_str(), "read" | "events" | "signals" | "vrf_read") {
                 return Err(Error::Invalid("reader op"));
             }
             let mut reply = route
@@ -192,6 +214,8 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(legacy.0.load(Ordering::Relaxed), 0);
+        assert!(local.fetch(json!({"op":"signals"})).await.is_err());
         assert_eq!(legacy.0.load(Ordering::Relaxed), 0);
         let route = local.fetch(json!({"op":"routes"})).await.unwrap();
         assert_eq!(route["hubTransport"], "ha_adapter");

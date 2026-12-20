@@ -122,10 +122,7 @@ impl Mips {
             .filter(|s| s.is_live() && !self.stop.is_cancelled())
     }
 
-    async fn ready(&self) -> Result<Arc<Session>> {
-        if self.stop.is_cancelled() || !self.lease.valid() {
-            return Err(OFFLINE);
-        }
+    pub(crate) fn start(&self) {
         self.started.get_or_init(|| {
             tokio::spawn(session::supervise(
                 self.options.clone(),
@@ -135,6 +132,13 @@ impl Mips {
                 self.stop.clone(),
             ));
         });
+    }
+
+    async fn ready(&self) -> Result<Arc<Session>> {
+        if self.stop.is_cancelled() || !self.lease.valid() {
+            return Err(OFFLINE);
+        }
+        self.start();
         let mut rx = self.current.subscribe();
         if let Some(s) = self.online() {
             return Ok(s);
@@ -150,13 +154,15 @@ impl Mips {
 
     async fn query(&self, query: Value) -> Result<Value> {
         let op = query["op"].as_str().ok_or(INVALID)?;
-        if !matches!(op, "routes" | "events" | "read") {
+        if !matches!(op, "routes" | "events" | "signals" | "read") {
             return Err(INVALID);
         }
         let link = self.ready().await?;
         let mut result = match op {
             "routes" => link.routes()?,
-            "events" => link.page(query["cursor"].as_str().unwrap_or(""))?,
+            "events" | "signals" => {
+                link.page(query["cursor"].as_str().unwrap_or(""), op == "signals")?
+            }
             _ => link.read(query).await?,
         };
         if !link.is_live() {

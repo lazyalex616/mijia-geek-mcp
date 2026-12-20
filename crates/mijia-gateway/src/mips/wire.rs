@@ -66,8 +66,10 @@ pub(super) fn decode(mut frame: &[u8]) -> Option<(Option<u32>, Value)> {
     Some((id, payload?))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Route {
+    pub model: Option<String>,
+    pub online: Option<bool>,
     pub read: bool,
     pub push: bool,
 }
@@ -88,17 +90,25 @@ pub(super) fn roster(v: &Value) -> Option<Routes> {
                     || did.starts_with("proxy.")
                     || !d.is_object()
                     || d.get("did").is_some_and(|observed| observed != did)
-                    || !d["model"].is_string()
-                    || !d["urn"].is_string()
                 {
                     return None;
                 }
-                let online = flag(&d["online"]);
+                let model = d["model"].as_str().filter(|m| did_ok(m)).map(str::to_owned);
+                let online = if flag(&d["online"]) {
+                    Some(true)
+                } else if d["online"] == 0 || d["online"] == false {
+                    Some(false)
+                } else {
+                    None
+                };
+                let eligible = online == Some(true) && model.is_some() && d["urn"].is_string();
                 Some((
                     did.clone(),
                     Route {
-                        read: online && flag(&d["specV2Access"]),
-                        push: online && flag(&d["pushAvailable"]),
+                        model,
+                        online,
+                        read: eligible && flag(&d["specV2Access"]),
+                        push: eligible && flag(&d["pushAvailable"]),
                     },
                 ))
             })
@@ -146,6 +156,26 @@ pub(super) fn event(topic: &str, payload: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({"did":did,"siid":siid,"piid":piid,"value":val,"source":"hub_event"}))
+}
+
+/// A button press carries no durable value. Record only its verified address.
+/// In particular, do not store or forward arbitrary arguments (including
+/// images, user identifiers and access codes) in the public event stream.
+pub(super) fn signal(topic: &str, payload: &Value) -> Option<Value> {
+    let did = payload["did"].as_str().filter(|s| did_ok(s))?;
+    let siid = u32::try_from(payload["siid"].as_u64()?).ok()?;
+    let eiid = u32::try_from(payload["eiid"].as_u64()?).ok()?;
+    if siid == 0
+        || eiid == 0
+        || payload.get("error").is_some()
+        || payload.get("code").is_some_and(|code| *code != 0)
+        || payload.get("piid").is_some()
+        || payload.get("aiid").is_some()
+        || topic != format!("appMsg/notify/iot/{did}/event/{siid}.{eiid}")
+    {
+        return None;
+    }
+    Some(json!({"did":did,"siid":siid,"eiid":eiid,"source":"hub_signal"}))
 }
 
 pub(super) fn command(mut request: Value, id: u32) -> Value {

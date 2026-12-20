@@ -1,6 +1,9 @@
 //! Tool implementations shared by stdio and HTTP with injected adapters.
 pub mod alignment;
+mod automation;
 mod display;
+mod local;
+mod observe;
 mod read;
 mod return_signal;
 mod schedule;
@@ -43,6 +46,9 @@ pub struct Operations {
     models: Arc<dyn Models>,
     state: Arc<dyn State>,
     drafts: Drafts,
+    automation: automation::Automation,
+    native: local::Native,
+    observations: observe::Observations,
     address: Option<String>,
     reader: Option<Arc<dyn Reader>>,
     camera: Option<Camera>,
@@ -119,6 +125,9 @@ impl Operations {
             camera: None,
             camera_window: AtomicU64::new(0),
             drafts,
+            automation: automation::Automation::default(),
+            native: local::Native::default(),
+            observations: observe::Observations::default(),
             cache: Mutex::new(None),
         }
     }
@@ -131,12 +140,21 @@ impl Operations {
     /// Poll the adapter's *local event queue*, never the Xiaomi cloud. A connection
     /// change retires pending work and snapshots along with the old inventory.
     pub async fn watch_properties(self: Arc<Self>) {
+        if let Some(reader) = &self.reader {
+            reader.start_native();
+            if reader.native_hub() {
+                tokio::spawn(self.clone().watch_roster());
+            }
+            if reader.native_vrf().is_some() && self.state.archive().is_some() {
+                tokio::spawn(self.clone().watch_climate());
+            }
+        }
         let mut cursor = String::new();
         let mut generation = None;
         let mut delay = 1;
         loop {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            let Ok(session) = self.connected() else {
+            let Ok(session) = self.device_session() else {
                 delay = 5;
                 continue;
             };
@@ -173,18 +191,24 @@ impl Operations {
         {
             return Ok(current.clone());
         }
-        let inventory = Arc::new(Inventory::new(
-            lease,
-            self.clock.clone(),
-            self.models.clone(),
-        ));
+        let active = self.session_for(lease, self.models.clone());
+        *cache = Some(active.clone());
+        Ok(active)
+    }
+
+    fn session_for(
+        &self,
+        lease: mijia_service::ports::Lease,
+        models: Arc<dyn Models>,
+    ) -> Arc<Connected> {
+        let inventory = Arc::new(Inventory::new(lease, self.clock.clone(), models));
         let writer = Coordinator::new(
             self.connections.clone(),
             inventory.clone(),
             self.state.clone(),
             self.clock.clone(),
         );
-        let active = Arc::new(Connected {
+        Arc::new(Connected {
             telemetry: Telemetry::new(
                 self.clock.clone(),
                 self.reader.clone(),
@@ -194,9 +218,7 @@ impl Operations {
             inventory,
             writer,
             state: self.state.clone(),
-        });
-        *cache = Some(active.clone());
-        Ok(active)
+        })
     }
 
     async fn auth(&self, args: &mut Value) -> Result<Value> {
@@ -261,6 +283,7 @@ impl Operations {
         let mutating = contract.mutating(&args);
         let outcome = match name {
             "mijia_auth" => self.auth(&mut args).await,
+            "mijia_status" if args.get("section").is_some() => self.inspect_local(&args).await,
             "mijia_status" => {
                 let mut value = status(self.connections.as_ref(), args["verify"] == true).await;
                 if let Some(state) = self.connections.automatic_login() {
@@ -274,6 +297,9 @@ impl Operations {
                 .await
                 .map(|()| json!({"success":true,"connected":false})),
             "mijia_climate" | "mijia_control_capabilities" | "mijia_control" => {
+                if name == "mijia_climate" && args["execute"] == true {
+                    self.manual_climate(&args);
+                }
                 self.device_control(name, &args).await
             }
             "mijia_device_preferences" => self.preferences(&args).await,
@@ -321,8 +347,17 @@ impl Operations {
 
     async fn device_control(&self, name: &str, args: &Value) -> Result<Value> {
         use mijia_service::control;
-        let session = self.connected()?;
         let reader = self.reader.as_deref();
+        if name == "mijia_climate"
+            && let Some(r) = reader.filter(|r| r.native_vrf().is_some())
+        {
+            let _guard = self.native.climate.lock().await;
+            self.native_allowed(r)?;
+            let reply = control::climate::native(r, args).await?;
+            self.record_climate(r, &reply).await;
+            return Ok(reply);
+        }
+        let session = self.device_session()?;
         if name == "mijia_control_capabilities" {
             return control::capabilities(
                 &session.inventory,
@@ -332,8 +367,13 @@ impl Operations {
             )
             .await;
         }
-        let _guard = self.connections.writer().lock().await;
-        if !Arc::ptr_eq(&session, &self.connected()?) {
+        let _serial = self.native.actions.lock().await;
+        let _guard = if self.offline_session(&session) {
+            None
+        } else {
+            Some(self.connections.writer().lock().await)
+        };
+        if !Arc::ptr_eq(&session, &self.device_session()?) {
             return Err(Error::Conflict("gateway session changed"));
         }
         if name == "mijia_climate" {

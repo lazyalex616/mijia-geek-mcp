@@ -20,7 +20,26 @@ use std::{
 use tokio::sync::watch;
 
 pub trait Reader: Send + Sync {
+    /// Start native background workers after the server successfully binds.
+    /// No Geek Edition session or account login is needed for this operation.
+    fn start_native(&self) {}
+    /// Only the independent, pinned gateway transport can qualify.
+    fn native_hub(&self) -> bool {
+        false
+    }
     fn identity(&self) -> HubIdentity;
+    /// Only a natively provisioned transport can serve VRF without a Geek session.
+    fn native_vrf(&self) -> Option<crate::control::climate::VrfRoster> {
+        None
+    }
+    /// Recheck the expected property on the same authenticated bus before sending.
+    fn control_vrf(
+        &self,
+        _command: crate::control::Command,
+        _before: Value,
+    ) -> Operation<'_, Value> {
+        Box::pin(async { Err(Error::NotSent("VRF control disabled")) })
+    }
     fn fetch(&self, request: Value) -> Operation<'_, Value>;
     fn allows(&self, _address: &crate::control::Address) -> bool {
         false

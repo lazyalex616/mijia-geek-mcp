@@ -111,6 +111,42 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "property": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "section": {
+            "description": "可选的只读本地诊断。offline 可用 device 和 property 通过本地清单核对单项实测，acHistory 需指定 device。",
+            "type": "string",
+            "enum": [
+              "cert",
+              "offline",
+              "health",
+              "automation",
+              "events",
+              "acHistory"
+            ]
+          },
+          "device": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 525600
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
           "verify": {
             "type": "boolean",
             "description": "向网关实际发一次只读请求确认连接可用，默认 false"
@@ -142,6 +178,9 @@
           },
           "error": {
             "type": "string"
+          },
+          "local": {
+            "type": "object"
           },
           "autoLogin": {
             "type": "string",
@@ -5926,7 +5965,7 @@
     {
       "name": "mijia_climate",
       "title": "本地多联机控制",
-      "description": "通过已配对的 VRF 二级网关直读空调内机。只传 device 查询。控制需要 device、property 和 value，默认预览。仅在用户明确要求时 execute=true。禁止推断自动模式，不回退小米云。",
+      "description": "通过已配对的 VRF 二级网关直读空调内机。只传 device 查询。控制需要 device、property 和 value，或仅传 steps 组合已绑定内机，默认预览。仅在用户明确要求时 execute=true。禁止推断自动模式，不回退小米云。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5955,7 +5994,53 @@
           "execute": {
             "type": "boolean",
             "default": false,
-            "description": "显式执行单属性控制，失败后切勿盲目重试。"
+            "description": "显式执行控制，失败后切勿盲目重试。"
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "required": [
+                "device",
+                "property",
+                "value"
+              ],
+              "properties": {
+                "device": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "property": {
+                  "type": "string",
+                  "enum": [
+                    "power",
+                    "mode",
+                    "temperature",
+                    "fan"
+                  ]
+                },
+                "value": {
+                  "type": [
+                    "boolean",
+                    "number"
+                  ]
+                },
+                "before": {
+                  "type": [
+                    "boolean",
+                    "number"
+                  ]
+                },
+                "deviceKey": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                }
+              },
+              "additionalProperties": false
+            }
           }
         },
         "additionalProperties": false,

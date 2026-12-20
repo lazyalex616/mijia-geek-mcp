@@ -87,6 +87,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
         gateway.address,
     )
     .with_reader(gateway.reader)
+    .with_automation(gateway.automation.0, gateway.automation.1)
     .with_camera(
         camera
             .map(|settings| settings.bind(state))
@@ -98,6 +99,7 @@ pub async fn run(command: Command) -> std::io::Result<()> {
     let startup = move || {
         if watch_properties {
             tokio::spawn(worker.clone().watch_properties());
+            tokio::spawn(worker.clone().watch_automation());
         }
         if let Some((source, address)) = auto {
             tokio::spawn(maintain.maintain(address, Arc::new(source)));

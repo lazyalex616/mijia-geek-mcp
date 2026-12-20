@@ -2,7 +2,7 @@
 //! No advertised address, MQTT name or certificate can replace a provisioned pin.
 use crate::{
     discovery::{Advertisement, GatewayPin, SERVICE},
-    enrollment::{Identity, load_identity},
+    enrollment::{Identity, RENEW_MARGIN, load_identity},
     mips::{Config, Mips},
 };
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent};
@@ -27,6 +27,60 @@ use tokio_util::sync::CancellationToken;
 
 const BAD: Error = Error::Invalid("native hub binding");
 const UNAVAILABLE: Error = Error::Unavailable("native hub unavailable");
+const CHECK_INTERVAL: u64 = 6 * 3600;
+
+#[derive(Clone, Copy, Default)]
+struct Renewal {
+    provider: Option<&'static str>,
+    error: Option<&'static str>,
+    checked_at: Option<u64>,
+    renewed_at: Option<u64>,
+    expires: u64,
+    renewed: bool,
+}
+fn problem(err: &Error) -> &'static str {
+    match err {
+        Error::Invalid("missing MIPS issuer") => "issuer_not_configured",
+        Error::Invalid("MIPS issuer pairing") => "invalid_pairing",
+        Error::Invalid("independent MIPS authorization") => "invalid_authorization",
+        Error::Unavailable("MIPS authorization requires renewal") => "reauthorization_required",
+        Error::Storage(_) => "private_file_unavailable",
+        Error::Busy(_) => "enrollment_busy",
+        Error::Conflict("MIPS certificate is not newer") => "certificate_not_newer",
+        Error::Conflict(_) => "binding_changed",
+        Error::Invalid(_) => "invalid_identity_or_certificate",
+        Error::Timeout(_) => "issuer_timeout",
+        Error::Unavailable("clock") => "clock_error",
+        _ => "issuer_unavailable",
+    }
+}
+
+async fn renewal_worker(p: Arc<Provision>, tx: watch::Sender<Renewal>, stop: CancellationToken) {
+    let mut state = Renewal::default();
+    loop {
+        let result = tokio::select! {
+            biased;
+            _=stop.cancelled()=>return,
+            result=crate::enrollment::renew_if_due(&p.dir,&p.settings.hub_did)=>result
+        };
+        let outcome = result.and_then(|report| {
+            state.provider = Some(report.provider);
+            state.expires = report.expires_at;
+            report.renewed
+        });
+        state.checked_at = Some(now());
+        state.renewed = matches!(outcome, Ok(true));
+        if state.renewed {
+            state.renewed_at = state.checked_at;
+        }
+        state.error = outcome.as_ref().err().map(problem);
+        tx.send_replace(state);
+        tokio::select! {
+            _=stop.cancelled()=>return,
+            _=tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL))=>{}
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,10 +131,51 @@ impl Status {
             client: None,
         }
     }
-    fn info(&self) -> Value {
-        let seconds = self.expires.saturating_sub(now());
-        json!({"discovery":self.state,"connection":self.client.as_ref().map(|c|c.status()),"certificateExpiresAt":self.expires,
-            "renewalDue":self.expires==0||seconds<=crate::enrollment::RENEW_MARGIN})
+    fn info(&self, auto: bool, renewal: Renewal, routes: &Value, time: u64) -> Value {
+        // Discovery and authentication are separate. Losing mDNS does not
+        // imply a missing or expired certificate.
+        let expires = if self.expires != 0 {
+            self.expires
+        } else {
+            renewal.expires
+        };
+        let remaining = expires.saturating_sub(time);
+        let warning = match (expires, remaining) {
+            (0, _) => Some("unknown"),
+            (_, 0) => Some("expired"),
+            (_, 1..=86400) => Some("critical"),
+            (_, 1..=RENEW_MARGIN) => Some("due"),
+            _ => None,
+        };
+        let due = expires > 0 && remaining <= RENEW_MARGIN;
+        let connection = self.client.as_ref().map(|c| c.status());
+        let verified = routes["subscriptionsVerified"] == true
+            && connection == Some("ready")
+            && (!renewal.renewed || self.expires >= renewal.expires);
+        let phase = if !auto {
+            "off"
+        } else if renewal.error.is_some() {
+            "renewal_failed"
+        } else if renewal.checked_at.is_none() {
+            "checking"
+        } else if renewal.renewed {
+            "renewed"
+        } else if due {
+            "due"
+        } else {
+            "standby"
+        };
+        json!({
+            "discovery":self.state,"connection":connection,"certificateExpiresAt":expires,
+            "certificateWarning":warning, "renewalDue":due,"renewal":phase,
+            "renewalProvider":renewal.provider,"renewalError":renewal.error,
+            "lastRenewalCheckAt":renewal.checked_at,
+            "nextRenewalCheckAt":renewal.checked_at.map(|n|n.saturating_add(CHECK_INTERVAL)),
+            "lastRenewalAt":renewal.renewed_at,
+            "signalSubscriptions":routes["signalSubscriptions"].as_u64().unwrap_or_default(),
+            "expectedSubscriptions":routes["expectedSubscriptions"].as_u64(),
+            "subscriptionsVerified":verified
+        })
     }
 }
 fn now() -> u64 {
@@ -97,7 +192,7 @@ pub struct Central {
     state: watch::Sender<Status>,
     stop: CancellationToken,
     automatic: bool,
-    renewal: watch::Sender<&'static str>,
+    renewal: watch::Sender<Renewal>,
 }
 impl Central {
     pub fn new(raw: &[u8], dir: PathBuf, trusted: &str) -> Result<Self> {
@@ -136,7 +231,7 @@ impl Central {
             state: watch::channel(Status::empty("starting")).0,
             stop: CancellationToken::new(),
             automatic: false,
-            renewal: watch::channel("off").0,
+            renewal: watch::channel(Renewal::default()).0,
         })
     }
 
@@ -151,21 +246,7 @@ impl Central {
                 let p = self.provision.clone();
                 let renewal = self.renewal.clone();
                 let stop = self.stop.clone();
-                tokio::spawn(async move {
-                    let mut clock = tokio::time::interval(Duration::from_secs(6 * 3600));
-                    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tokio::select! {_=stop.cancelled()=>return,_=clock.tick()=>{}}
-                        let outcome =
-                            crate::enrollment::renew_if_due(&p.dir, &p.settings.hub_did).await;
-                        let state = match outcome {
-                            Ok(true) => "renewed",
-                            Ok(false) => "standby",
-                            Err(_) => "renewal_failed",
-                        };
-                        renewal.send_replace(state);
-                    }
-                });
+                tokio::spawn(renewal_worker(p, renewal, stop));
             }
             let p = self.provision.clone();
             let tx = self.state.clone();
@@ -204,6 +285,12 @@ impl Drop for Central {
     }
 }
 impl Reader for Central {
+    fn native_hub(&self) -> bool {
+        true
+    }
+    fn start_native(&self) {
+        self.start();
+    }
     fn identity(&self) -> HubIdentity {
         self.identity
     }
@@ -219,8 +306,10 @@ impl Reader for Central {
             }
             let mut row =
                 reply.unwrap_or_else(|_| json!({"devices":[],"connected":false,"subscriptions":0}));
-            row["nativeHub"] = self.state.borrow().info();
-            row["nativeHub"]["renewal"] = json!(*self.renewal.borrow());
+            row["nativeHub"] =
+                self.state
+                    .borrow()
+                    .info(self.automatic, *self.renewal.borrow(), &row, now());
             Ok(row)
         })
     }
@@ -323,15 +412,20 @@ async fn reconcile(p: &Provision, tx: &watch::Sender<Status>, services: &BTreeMa
         replace(tx, Status::empty("starting"));
     }
     match p.connect(id) {
-        Ok(client) => replace(
-            tx,
-            Status {
-                state: "matched",
-                epoch: Some(epoch),
-                client: Some(client),
-                expires,
-            },
-        ),
+        Ok(client) => {
+            // Establish the MQTT session and restore subscriptions without
+            // waiting for a client request or an active Geek login.
+            client.start();
+            replace(
+                tx,
+                Status {
+                    state: "matched",
+                    epoch: Some(epoch),
+                    client: Some(client),
+                    expires,
+                },
+            )
+        }
         Err(_) => replace(
             tx,
             Status {
@@ -387,5 +481,80 @@ async fn monitor(
             }
             reconcile(p, tx, &records).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_loss_does_not_impersonate_expiry_or_subscription_success() {
+        let status = Status::empty("not_matched");
+        let last = Renewal {
+            checked_at: Some(1),
+            renewed_at: Some(1),
+            provider: Some("direct"),
+            expires: RENEW_MARGIN + 1000,
+            ..Renewal::default()
+        };
+        let known = status.info(true, last, &json!({"subscriptionsVerified":true}), 100);
+        assert_eq!(known["renewal"], "standby");
+        assert_eq!(known["renewalDue"], false);
+        assert_eq!(known["subscriptionsVerified"], false);
+        assert_eq!(known["lastRenewalAt"], 1);
+        assert_eq!(known["nextRenewalCheckAt"], 1 + CHECK_INTERVAL);
+        assert!(known["certificateWarning"].is_null());
+        let offline = status.info(true, last, &Value::Null, 1000);
+        assert_eq!(offline["renewal"], "due");
+        assert_eq!(offline["certificateWarning"], "due");
+        let failed = Renewal {
+            error: Some("issuer_unavailable"),
+            ..last
+        };
+        let expiring = status.info(true, failed, &Value::Null, last.expires - 1);
+        assert_eq!(expiring["renewal"], "renewal_failed");
+        assert_eq!(expiring["certificateWarning"], "critical");
+        let expired = status.info(true, failed, &Value::Null, last.expires);
+        assert_eq!(expired["certificateWarning"], "expired");
+        assert_eq!(expired["renewalError"], "issuer_unavailable");
+        let missing = status.info(false, Renewal::default(), &Value::Null, last.expires);
+        assert_eq!(missing["renewal"], "off");
+        assert_eq!(missing["certificateWarning"], "unknown");
+        assert_eq!(missing["renewalDue"], false);
+    }
+
+    #[tokio::test]
+    async fn certificate_worker_reports_a_missing_identity_without_network_or_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let binding = json!({"interface":"10.0.0.1","host":"10.0.0.2","port":8883,
+            "group_id":"0101010101010101","hub_did":"12345","server_cert_sha256":"11".repeat(32)});
+        let hub = Central::new(
+            binding.to_string().as_bytes(),
+            dir.path().to_owned(),
+            "12345",
+        )
+        .unwrap()
+        .with_renewal(true);
+        let mut rx = hub.renewal.subscribe();
+        // Only run the certificate worker. No browser, MQTT, WebSocket or HA.
+        let worker = tokio::spawn(renewal_worker(
+            hub.provision.clone(),
+            hub.renewal.clone(),
+            hub.stop.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = *rx.borrow_and_update();
+        assert_eq!(outcome.error, Some("private_file_unavailable"));
+        assert!(outcome.checked_at.is_some());
+        assert_eq!(outcome.renewed_at, None);
+        drop(hub);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

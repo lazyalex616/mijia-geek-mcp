@@ -36,26 +36,93 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNC: Duration = Duration::from_secs(60);
 const QOS: QoS = QoS::ExactlyOnce;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Property,
+    Signal,
+}
+impl Kind {
+    fn topic(self, did: &str) -> String {
+        let path = match self {
+            Self::Property => "property",
+            Self::Signal => "event",
+        };
+        format!("master/appMsg/notify/iot/{did}/{path}/#")
+    }
+}
+
 struct Subscription {
-    device: Option<String>,
+    device: Option<(Kind, String)>,
     packet: Option<u16>,
     done: oneshot::Sender<bool>,
 }
 
 #[derive(Default)]
-struct State {
-    routes: wire::Routes,
+struct Feed {
     subscribed: BTreeSet<String>,
-    waiting: Option<Subscription>,
-    pending: HashMap<u32, oneshot::Sender<Value>>,
     serial: u64,
     queue: VecDeque<(u64, Value)>,
+}
+
+impl Feed {
+    fn add(&mut self, item: Value) {
+        self.serial += 1;
+        if self.queue.len() >= 2048 {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((self.serial, item));
+    }
+
+    fn page(&self, epoch: &str, cursor: &str) -> Value {
+        let start = cursor
+            .split_once('.')
+            .and_then(|(tag, n)| (tag == epoch).then_some(n))
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| *n <= self.serial);
+        let mut last = start.unwrap_or(0);
+        let gap = !cursor.is_empty()
+            && (start.is_none()
+                || self
+                    .queue
+                    .front()
+                    .is_some_and(|(n, _)| *n > last.saturating_add(1)));
+        let mut items = Vec::new();
+        for (n, v) in &self.queue {
+            if *n > last {
+                items.push(v.clone());
+                last = *n;
+            }
+            if items.len() >= 512 {
+                break;
+            }
+        }
+        if items.is_empty() {
+            last = self.serial;
+        }
+        json!({"items":items,"gap":gap,"subscriptions":self.subscribed.len(),"cursor":format!("{epoch}.{last}")})
+    }
+}
+
+#[derive(Default)]
+struct State {
+    routes: wire::Routes,
+    properties: Feed,
+    signals: Feed,
+    waiting: Option<Subscription>,
+    pending: HashMap<u32, oneshot::Sender<Value>>,
     revision: u64,
     dirty: BTreeSet<String>,
     invalidate_all: bool,
 }
 
 impl State {
+    fn feed(&mut self, kind: Kind) -> &mut Feed {
+        match kind {
+            Kind::Property => &mut self.properties,
+            Kind::Signal => &mut self.signals,
+        }
+    }
+
     fn current(&self, did: &str) -> bool {
         !self.invalidate_all && !self.dirty.contains(did)
     }
@@ -100,8 +167,8 @@ impl State {
         );
         // A PUBLISH can be buffered in the same TLS record as the SUBACK.
         // Commit the subscription here, before handing off to the waiter.
-        if granted && let Some(did) = waiting.device {
-            self.subscribed.insert(did);
+        if granted && let Some((kind, did)) = waiting.device {
+            self.feed(kind).subscribed.insert(did);
         }
         let _ = waiting.done.send(granted);
         Ok(())
@@ -202,12 +269,21 @@ impl Session {
         } else if suffix == "appMsg/devListChange" {
             state.invalidate(&v);
             self.refresh.notify_one();
-        } else if let Some(mut item) = wire::event(suffix, &v)
-            && let Some(did) = item["did"].as_str()
-            && state.current(did)
-            && state.subscribed.contains(did)
-            && state.routes.get(did).is_some_and(|r| r.push)
-        {
+        } else {
+            let (kind, mut item) = if let Some(prop) = wire::event(suffix, &v) {
+                (Kind::Property, prop)
+            } else if let Some(signal) = wire::signal(suffix, &v) {
+                (Kind::Signal, signal)
+            } else {
+                return Ok(());
+            };
+            let did = item["did"].as_str().ok_or(INVALID)?;
+            if !state.current(did)
+                || !state.routes.get(did).is_some_and(|r| r.push)
+                || !state.feed(kind).subscribed.contains(did)
+            {
+                return Ok(());
+            }
             item["observedAt"] = json!(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -215,12 +291,10 @@ impl Session {
                     .as_millis()
             );
             item["transport"] = json!(VIA);
-            state.serial += 1;
-            let seq = state.serial;
-            if state.queue.len() >= 2048 {
-                state.queue.pop_front();
+            if kind == Kind::Signal {
+                item["eventId"] = json!(format!("s{}.{}", self.epoch, state.signals.serial + 1));
             }
-            state.queue.push_back((seq, item));
+            state.feed(kind).add(item);
         }
         Ok(())
     }
@@ -245,7 +319,9 @@ impl Session {
                 }
                 Event::Incoming(Incoming::Disconnect(_)) => return Err(OFFLINE),
                 Event::Incoming(Incoming::Publish(msg)) if !msg.retain => {
-                    if let Ok(topic) = std::str::from_utf8(&msg.topic) {
+                    if let Ok(topic) = std::str::from_utf8(&msg.topic)
+                        && !(msg.dup && topic.contains("/event/"))
+                    {
                         self.notify(topic, &msg.payload)?;
                     }
                 }
@@ -261,10 +337,10 @@ impl Session {
         }
     }
 
-    async fn subscribe(&self, topic: String, device: Option<&str>) -> Result<bool> {
+    async fn subscribe(&self, topic: String, device: Option<(Kind, String)>) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         self.lock()?.waiting = Some(Subscription {
-            device: device.map(str::to_owned),
+            device,
             packet: None,
             done: tx,
         });
@@ -334,27 +410,31 @@ impl Session {
                 .filter(|(_, r)| r.push)
                 .map(|(d, _)| d.clone())
                 .collect::<BTreeSet<_>>();
-            let old = {
+            {
                 let mut state = self.lock()?;
                 // A list response to a request predating a change cannot
                 // re-authorize a stale route. Fetch a new snapshot instead.
                 if !state.update(revision, routes) {
                     continue;
                 }
-                state.subscribed.clone()
-            };
-            for did in old.difference(&desired) {
-                self.lock()?.subscribed.remove(did);
-                self.client
-                    .try_unsubscribe(format!("master/appMsg/notify/iot/{did}/property/#"))
-                    .map_err(|_| OFFLINE)?;
             }
-            for did in desired.difference(&old) {
-                self.subscribe(
-                    format!("master/appMsg/notify/iot/{did}/property/#"),
-                    Some(did),
-                )
-                .await?;
+            // Each topic has its own SUBACK. An event grant must never be
+            // inferred from the property registration, or vice versa.
+            for kind in [Kind::Property, Kind::Signal] {
+                let old = self.lock()?.feed(kind).subscribed.clone();
+                for did in old.difference(&desired) {
+                    self.lock()?.feed(kind).subscribed.remove(did);
+                    self.client
+                        .try_unsubscribe(kind.topic(did))
+                        .map_err(|_| OFFLINE)?;
+                }
+                for did in desired.difference(&old) {
+                    self.subscribe(kind.topic(did), Some((kind, did.clone())))
+                        .await?;
+                }
+            }
+            if self.lock()?.revision != revision {
+                continue;
             }
             if !self.is_live() {
                 return Err(OFFLINE);
@@ -371,43 +451,39 @@ impl Session {
             .routes
             .iter()
             .map(|(did, r)| {
-                json!({
+                let mut row=json!({
                     "did":did,"hubRead":r.read && state.current(did),"hubPush":r.push && state.current(did),
                     "haProperties":0,"transport":VIA
-                })
+                });
+                if state.current(did) {
+                    if let Some(ref model) = r.model { row["model"]=json!(model); }
+                    if let Some(online) = r.online { row["online"]=json!(online); }
+                }
+                row
             })
             .collect::<Vec<_>>();
-        Ok(
-            json!({"devices":rows,"connected":!state.invalidate_all,"subscriptions":state.subscribed.len()}),
-        )
+        let wanted: BTreeSet<_> = state
+            .routes
+            .iter()
+            .filter(|(_, route)| route.push)
+            .map(|(d, _)| d.clone())
+            .collect();
+        let verified = !state.invalidate_all
+            && state.dirty.is_empty()
+            && state.properties.subscribed == wanted
+            && state.signals.subscribed == wanted;
+        Ok(json!({"devices":rows,"connected":!state.invalidate_all,
+            "subscriptions":state.properties.subscribed.len(),
+            "signalSubscriptions":state.signals.subscribed.len(),
+            "expectedSubscriptions":wanted.len(), "subscriptionsVerified":verified}))
     }
 
-    pub(super) fn page(&self, cursor: &str) -> Result<Value> {
+    pub(super) fn page(&self, cursor: &str, signals: bool) -> Result<Value> {
         let state = self.lock()?;
-        let start = cursor
-            .split_once('.')
-            .and_then(|(epoch, n)| (epoch == self.epoch).then_some(n))
-            .and_then(|n| n.parse::<u64>().ok())
-            .filter(|n| *n <= state.serial);
-        let mut last = start.unwrap_or(0);
-        let gap = !cursor.is_empty()
-            && (start.is_none() || state.queue.front().is_some_and(|(n, _)| *n > last + 1));
-        let mut items = Vec::new();
-        for (n, v) in &state.queue {
-            if *n > last {
-                items.push(v.clone());
-                last = *n;
-            }
-            if items.len() >= 512 {
-                break;
-            }
+        if signals {
+            return Ok(state.signals.page(&format!("s{}", self.epoch), cursor));
         }
-        if items.is_empty() {
-            last = state.serial;
-        }
-        Ok(
-            json!({"items":items,"gap":gap,"subscriptions":state.subscribed.len(),"cursor":format!("{}.{last}",self.epoch)}),
-        )
+        Ok(state.properties.page(&self.epoch, cursor))
     }
 
     async fn read_one(&self, request: &Value) -> std::result::Result<Value, &'static str> {
@@ -547,6 +623,49 @@ mod tests {
     use rumqttc::v5::mqttbytes::v5::SubAck;
 
     #[test]
+    fn signal_history_is_bounded_and_marks_gaps_and_epoch_changes() {
+        let mut feed = Feed::default();
+        for n in 1..=2049 {
+            feed.add(json!(n));
+        }
+        assert_eq!(feed.queue.len(), 2048);
+        let page = feed.page("s123", "s123.0");
+        assert_eq!(page["gap"], true);
+        assert_eq!(page["items"][0], 2);
+        assert_eq!(page["items"].as_array().unwrap().len(), 512);
+        assert_eq!(page["cursor"], "s123.513");
+        let next = feed.page("s123", "s123.513");
+        assert_eq!(next["gap"], false);
+        assert_eq!(next["items"][0], 514);
+        assert_eq!(feed.page("s123", "123.513")["gap"], true);
+        assert_eq!(feed.page("s123", "s124.513")["gap"], true);
+        assert_eq!(feed.page("s123", "s123.2049")["items"], json!([]));
+    }
+
+    #[test]
+    fn unrelated_ack_cannot_grant_event_subscription() {
+        let (done, _) = oneshot::channel();
+        let mut state = State {
+            waiting: Some(Subscription {
+                packet: Some(12),
+                done,
+                device: Some((Kind::Signal, "foo".into())),
+            }),
+            ..State::default()
+        };
+        assert!(
+            state
+                .acknowledge(SubAck {
+                    pkid: 13,
+                    return_codes: vec![SubscribeReasonCode::Success(QOS)],
+                    properties: None
+                })
+                .is_err()
+        );
+        assert!(state.signals.subscribed.is_empty());
+    }
+
+    #[test]
     fn subscription_commits_before_waiter_and_only_on_matching_ack() {
         for grant in [true, false] {
             let mut state = State::default();
@@ -554,7 +673,7 @@ mod tests {
             state.waiting = Some(Subscription {
                 packet: Some(17),
                 done,
-                device: Some("sensor".into()),
+                device: Some((Kind::Signal, "sensor".into())),
             });
             state
                 .acknowledge(SubAck {
@@ -567,7 +686,8 @@ mod tests {
                     properties: None,
                 })
                 .unwrap();
-            assert_eq!(state.subscribed.contains("sensor"), grant);
+            assert_eq!(state.signals.subscribed.contains("sensor"), grant);
+            assert!(state.properties.subscribed.is_empty());
             assert_eq!(waiter.try_recv(), Ok(grant));
         }
     }
@@ -575,15 +695,21 @@ mod tests {
     #[test]
     fn device_change_invalidates_only_affected_routes_and_outdated_rosters() {
         let route = wire::Route {
+            model: Some("fixture".into()),
+            online: Some(true),
             read: true,
             push: true,
         };
         let mut state = State::default();
         assert!(state.update(
             0,
-            wire::Routes::from([("a".to_owned(), route), ("b".to_owned(), route)])
+            wire::Routes::from([
+                ("a".to_owned(), route.clone()),
+                ("b".to_owned(), route.clone())
+            ])
         ));
         state
+            .properties
             .queue
             .push_back((1, json!({"did":"a","source":"hub_event"})));
         state.invalidate(&json!({"devList":["a"]}));
@@ -592,7 +718,7 @@ mod tests {
         assert!(!state.update(0, wire::Routes::new()));
         assert_eq!(state.routes.len(), 2);
         assert!(state.update(1, wire::Routes::from([("b".to_owned(), route)])));
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.properties.queue.len(), 1);
         assert!(!state.routes.contains_key("a"));
         state.invalidate(&json!({"devList":[{}]}));
         assert!(!state.current("b"));

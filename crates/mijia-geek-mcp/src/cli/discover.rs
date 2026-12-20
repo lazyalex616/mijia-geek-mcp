@@ -34,6 +34,69 @@ const fn entry(
 
 const ENTRIES: &[Entry] = &[
     entry(
+        "cert",
+        "status|doctor",
+        &[],
+        "read",
+        "Inspect issuer, expiry and renewal health",
+        "cert status",
+        Some("mijia_status"),
+    ),
+    entry(
+        "offline",
+        "[DEVICE PROPERTY]",
+        &[],
+        "read",
+        "Check independent local data paths with an optional cold roster probe",
+        "offline",
+        Some("mijia_status"),
+    ),
+    entry(
+        "health",
+        "",
+        &[],
+        "read",
+        "Inspect local health and measured VRF states",
+        "health",
+        Some("mijia_status"),
+    ),
+    entry(
+        "automation",
+        "[status]",
+        &[],
+        "read",
+        "Show local policy, last evaluations and pauses",
+        "automation status",
+        Some("mijia_status"),
+    ),
+    entry(
+        "events",
+        "[--cursor TOKEN]",
+        &[],
+        "read",
+        "Read recent local device events without raw payloads",
+        "events",
+        Some("mijia_status"),
+    ),
+    entry(
+        "watch",
+        "[--limit N] [--cursor TOKEN]",
+        &[],
+        "read",
+        "Watch local event pages at two second intervals (default 10 pages)",
+        "watch --limit 3",
+        Some("mijia_status"),
+    ),
+    entry(
+        "ac history",
+        "DEVICE [--days N|--minutes N] [--limit N]",
+        &[],
+        "read",
+        "Read VRF samples and bounded runtime estimate",
+        "ac history Studio --days 7",
+        Some("mijia_status"),
+    ),
+    entry(
         "status",
         "",
         &[],
@@ -107,10 +170,10 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "ac",
-        "[DEVICE [PROPERTY VALUE]]",
+        "[DEVICE|A,B|all [PROPERTY VALUE ...]] | batch JSON_ARRAY_OR_FILE | preset list|save NAME ...|NAME",
         &[],
         "device",
-        "Read VRF units or preview one local property change",
+        "Read VRF units, preview plans or use a pinned preset",
         "ac Studio temperature 24 --dry-run",
         Some("mijia_climate"),
     ),
@@ -325,7 +388,10 @@ impl Entry {
                 "mijia ac",
                 "mijia ac Studio",
                 "mijia ac Studio temperature 24 --dry-run",
-                "mijia ac 主卧 模式 制冷"
+                "mijia ac 主卧 模式 制冷",
+                "mijia ac 主卧 制冷 26 低风 开机 --dry-run",
+                "mijia ac all power off --dry-run",
+                "mijia ac preset save night Studio temperature 26 fan low"
             ]);
             def["writeRequired"] = json!(["device", "property", "value"]);
             def["properties"] = json!({
@@ -379,6 +445,9 @@ fn detail(words: &[&str]) -> Parsed<Value> {
     }
     let key = match words {
         ["tools"] => "version".into(),
+        ["cert", "doctor" | "status"] => "cert".into(),
+        ["automation", "status"] => "automation".into(),
+        ["ac", "preset" | "batch" | "all"] => "ac".into(),
         ["trace"] => "rules trace".into(),
         _ => words.join(" "),
     };
@@ -444,7 +513,7 @@ pub(crate) fn render(input: &[String]) -> Parsed<String> {
     if args.iter().any(|s| matches!(*s, "--help" | "-h")) {
         let names = match args.as_slice() {
             ["rules", sub, ..] if !sub.starts_with('-') => &args[..2],
-            ["scene", "save" | "list", ..] => &args[..2],
+            ["scene", "save" | "list", ..] | ["ac", "history", ..] => &args[..2],
             [first, ..] if !first.starts_with('-') => &args[..1],
             _ => &[],
         };

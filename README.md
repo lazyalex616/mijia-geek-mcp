@@ -51,6 +51,24 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。开发构建只在个人 fork 验收，未发布正式版本。
 
+## 0.7.0 本地运行与多联机联动
+
+本版本保留 47 个完整工具和 8 个精简只读工具。优先使用 CLI 和 Skill。极客版登录不可用时，原生 VRF 可独立核对已绑定内机。中枢设备只使用已验证清单与当前 MIPS 名单的交集，以及磁盘上的型号定义。主动暂停后不恢复设备控制。规则编辑和图内触发仍需要极客版连接。
+
+```sh
+mijia cert status
+mijia offline Desk light/on
+mijia health
+mijia events
+mijia watch --limit 3
+mijia automation status
+mijia ac Studio cool 26 low on --dry-run
+mijia ac all power off --dry-run
+mijia ac history Studio --days 7
+```
+
+[本地自动化](docs/automation.md)支持图内时间戳、瞬时事件、实测温差、人工优先和有序预设。新策略默认预览，不主动启用任何真实控制。组合操作逐项执行，先前成功的步骤可能已经生效。出现不确定回执时停止并只读核对。活动时间为有覆盖数据的估算，无法换算用电。详见[部署与续签](docs/native-07.md)及[可选通知](deploy/notify/README.md)。
+
 ## 0.6.1–0.6.3 兼容性
 
 0.6.1 和 0.6.2 保护手机观看时的摄像机位置，减少流量抖动造成的误判。0.6.3 兼容[中枢代理重写内部 RPC 编号](https://github.com/XiaoMi/ha_xiaomi_home/issues/916#issuecomment-2745255842)。只有当前会话的消息编号、唯一回执行和完整属性地址都一致时，才会接受不同的内部编号，并标记 `rpcIdRewritten`。回执缺失时不自动重发。

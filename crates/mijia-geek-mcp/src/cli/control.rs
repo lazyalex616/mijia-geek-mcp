@@ -36,7 +36,7 @@ fn scalar(text: &str) -> Parsed<Value> {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 96
         && name.trim() == name
@@ -47,7 +47,7 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
 }
 
-fn directory(create: bool) -> Result<PathBuf> {
+pub(super) fn directory(create: bool) -> Result<PathBuf> {
     let root = state_directory()?;
     let folder = root.join("scenes");
     for path in [&root, &folder] {
@@ -88,6 +88,10 @@ fn private(_meta: &fs::Metadata) -> bool {
 }
 
 pub(super) fn list() -> Result<Value> {
+    Ok(json!({"scenes":list_named("scene-")?}))
+}
+
+pub(super) fn list_named(prefix: &str) -> Result<Vec<String>> {
     let folder = directory(false)?;
     let mut names = vec![];
     if folder
@@ -99,7 +103,7 @@ pub(super) fn list() -> Result<Value> {
             if let Some(name) = entry
                 .file_name()
                 .to_str()
-                .and_then(|s| s.strip_prefix("scene-"))
+                .and_then(|s| s.strip_prefix(prefix))
                 .and_then(|s| s.strip_suffix(".json"))
                 && valid_name(name)
                 && entry.file_type().is_ok_and(|t| t.is_file())
@@ -109,10 +113,10 @@ pub(super) fn list() -> Result<Value> {
         }
     }
     names.sort();
-    Ok(json!({"scenes":names}))
+    Ok(names)
 }
 
-fn load(path: &Path, saved: bool) -> Parsed<String> {
+pub(super) fn load(path: &Path, saved: bool) -> Parsed<String> {
     const FAIL: &str = "expected a regular UTF-8 batch file or saved scene up to 128 KiB";
     let m = path.symlink_metadata().map_err(|_| FAIL)?;
     if !m.is_file() || (saved && !private(&m)) || m.len() > MAX as u64 {
@@ -317,13 +321,20 @@ fn pinned(args: &Value, preview: &Value) -> Result<Vec<u8>> {
 
 pub(super) fn save(name: &str, args: &Value, preview: &Value) -> Result<()> {
     let bytes = pinned(args, preview)?;
+    save_named("scene-", name, &bytes)
+}
+
+pub(super) fn save_named(prefix: &str, name: &str, bytes: &[u8]) -> Result<()> {
+    if !valid_name(name) || bytes.len() > MAX {
+        return Err(Error::Invalid("scene name or size"));
+    }
     let folder = directory(true)?;
     let mut file =
         NamedTempFile::new_in(&folder).map_err(|_| Error::Storage("cannot create scene"))?;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(|_| Error::Storage("cannot save scene"))?;
-    file.persist_noclobber(folder.join(format!("scene-{name}.json")))
+    file.persist_noclobber(folder.join(format!("{prefix}{name}.json")))
         .map_err(|_| Error::Storage("scene exists or cannot be saved; choose an unused name"))?;
     Ok(())
 }

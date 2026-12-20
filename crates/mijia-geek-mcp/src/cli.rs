@@ -20,6 +20,8 @@ enum Task {
     Trace(String),
     Control { save: Option<String> },
     Climate,
+    Local,
+    Watch(usize),
     Scenes,
     Version,
     Doctor,
@@ -53,6 +55,7 @@ impl Command {
             (s, _) if s.starts_with('-') => return Ok(None),
             (s, r) => (s, r),
         };
+        let ac_history = verb == "ac" && rest.first().is_some_and(|v| v == "history");
         let mut args = json!({});
         let mut names = vec![];
         let mut lights = None;
@@ -120,15 +123,22 @@ impl Command {
                     ("maxAgeSeconds", json!(0))
                 }
                 "--allow-ha" if matches!(verb, "get" | "snapshot") => ("allowHa", json!(true)),
-                "--minutes" if matches!(verb, "history" | "trace" | "doctor") => (
+                "--cursor" if matches!(verb, "watch" | "events") => ("cursor", json!(next()?)),
+                "--minutes" if ac_history || matches!(verb, "history" | "trace" | "doctor") => (
                     "minutes",
                     json!(number(
                         next()?,
-                        if verb == "history" { 525600 } else { 10080 }
+                        if ac_history || verb == "history" {
+                            525600
+                        } else {
+                            10080
+                        }
                     )?),
                 ),
-                "--days" if verb == "history" => ("minutes", json!(number(next()?, 365)? * 1440)),
-                "--limit" if matches!(verb, "history" | "trace") => {
+                "--days" if ac_history || verb == "history" => {
+                    ("minutes", json!(number(next()?, 365)? * 1440))
+                }
+                "--limit" if ac_history || matches!(verb, "history" | "trace" | "watch") => {
                     ("limit", json!(number(next()?, 500)?))
                 }
                 "--issues" if verb == "snapshot" => ("onlyIssues", json!(true)),
@@ -187,6 +197,28 @@ impl Command {
                 Task::History(props.first().map(|v| v.to_string()))
             }
             ("trace", [rule]) => Task::Trace(rule.to_string()),
+            ("ac", ["history", device]) if ac_history && execute.is_none() => {
+                args["device"] = json!(device);
+                args["section"] = json!("acHistory");
+                Task::Local
+            }
+            ("ac", _) if ac_history => return Err("expected ac history DEVICE [--days N]"),
+            ("offline", [device, property]) => {
+                args = json!({"section":"offline","device":device,"property":property});
+                Task::Local
+            }
+            ("cert", ["status" | "doctor"])
+            | ("health" | "offline" | "events", [])
+            | ("automation", [] | ["status"]) => {
+                args["section"] = json!(verb);
+                Task::Local
+            }
+            ("watch", []) => {
+                args["section"] = json!("events");
+                let n = args["limit"].take().as_u64().unwrap_or(10);
+                args.as_object_mut().unwrap().shift_remove("limit");
+                Task::Watch(n as usize)
+            }
             ("ac", _) => {
                 args = climate::parse(&names, execute)?;
                 Task::Climate
@@ -212,16 +244,41 @@ impl Command {
         if matches!(self.task, Task::Scenes) {
             return self.print(&control::list()?);
         }
+        if matches!(self.task, Task::Climate) && self.args["_list"] == true {
+            return self.print(&climate::list()?);
+        }
         let client = crate::profile::connect().await?;
         let data = match self.task {
             Task::Version => client.catalog_status().await,
             Task::Doctor => self.doctor(&client).await,
+            Task::Watch(n) => {
+                let result = self.watch(&client, n).await;
+                client.close().await;
+                return result;
+            }
             _ => self.call(&client).await,
         };
         client.close().await;
         self.print(&data?)
     }
 
+    async fn watch(&self, client: &dyn Tools, n: usize) -> Result<()> {
+        let mut args = self.args.clone();
+        for i in 0..n {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await
+            }
+            let reply = client.call("mijia_status", args.clone()).await?;
+            let data = &reply["local"];
+            args["cursor"] = json!(
+                data["cursor"]
+                    .as_str()
+                    .ok_or(Error::Protocol("missing event cursor"))?
+            );
+            self.print(data)?;
+        }
+        Ok(())
+    }
     async fn doctor(&self, client: &Client) -> Result<Value> {
         let catalog = client.catalog_status().await?;
         let status = client.call("mijia_status", json!({"verify":true})).await?;
@@ -286,12 +343,17 @@ impl Command {
                 "mijia_trace"
             }
             Task::Control { .. } => "mijia_control",
-            Task::Climate => "mijia_climate",
+            Task::Climate => return climate::call(client, args).await,
+            Task::Local => "mijia_status",
             _ => unreachable!("local or metadata command"),
         };
         let mut data = client.call(tool, args).await?;
-        if let Task::Climate = self.task {
-            climate::verify(&self.args, &data)?;
+        if matches!(self.task, Task::Local) {
+            return data
+                .get_mut("local")
+                .filter(|v| v.is_object())
+                .map(Value::take)
+                .ok_or(Error::Protocol("server lacks local diagnostics"));
         }
         if let Task::Control { save } = &self.task {
             control::verify(&self.args, &data)?;
@@ -321,6 +383,13 @@ impl Command {
             println!("{value}");
         }
         match self.task {
+            Task::Local
+                if self.args["section"] == "offline"
+                    && self.args.get("device").is_some()
+                    && data["probe"]["complete"] != true =>
+            {
+                Err(Error::Unavailable("offline probe incomplete"))
+            }
             Task::Climate if data["complete"] != true => Err(Error::Conflict(
                 "incomplete local AC result, inspect the device before making changes",
             )),

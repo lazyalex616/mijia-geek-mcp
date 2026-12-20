@@ -22,6 +22,7 @@ const PREFERENCES: &str = "device-preferences.json";
 pub struct FileState {
     root: PathBuf,
     cleanup: Arc<Cleanup>,
+    archive: Option<Arc<dyn mijia_service::samples::Archive>>,
 }
 
 struct Reservation {
@@ -108,6 +109,7 @@ fn blocking<T: Send + 'static>(
 impl FileState {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            archive: crate::archive::configured(root.clone()),
             root,
             cleanup: Arc::default(),
         }
@@ -132,6 +134,7 @@ impl FileState {
                 Document::Drafts => (root, "graph-drafts.json"),
                 Document::Pending => (crate::pending::directory(&root)?, "pending-writes.json"),
                 Document::Preferences => (root, PREFERENCES),
+                Document::LocalRoster => (root, "native-roster.json"),
             };
             let _guard = atomic::lock(&root.join(format!("{filename}.lock")), true)?;
             let path = root.join(filename);
@@ -180,7 +183,7 @@ impl FileState {
 
 impl State for FileState {
     fn archive(&self) -> Option<Arc<dyn mijia_service::samples::Archive>> {
-        crate::archive::configured(self.root.clone())
+        self.archive.clone()
     }
 
     fn claim_writer(&self) -> Operation<'_, Box<dyn Owner>> {
