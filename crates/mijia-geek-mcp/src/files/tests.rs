@@ -6,7 +6,21 @@ const EXAMPLE: &str = include_str!("../../../../tests/fixtures/rules/demo.rule")
 const CONTENT: &str = "eff114b7f6403aad";
 const LAYOUT: &str = "9631aae30524fd11";
 
-// Synthetic revisions only. The mock enforces the previous pair on each
+fn snapshot(writes: usize) -> Value {
+    let hub: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/hub/scenarios.json"
+    ))
+    .unwrap();
+    let mut graph = hub["graphs"]["demo"].clone();
+    if writes != 0 {
+        graph["nodes"][0]["props"]["fixture"] = json!(writes);
+        graph["nodes"][0]["cfg"]["pos"]["x"] = json!(writes);
+    }
+    let rev = mijia_rules::revision::Revisions::of(graph["nodes"].as_array().unwrap()).unwrap();
+    json!({"graph":graph,"hash":rev.hash,"layoutHash":rev.layout_hash,"hubKey":"a".repeat(64)})
+}
+
+// Synthetic graph revisions. The mock enforces the previous pair on each
 // request, allowing tests to detect reuse of a stale or preview revision.
 struct Remote {
     saved: Value,
@@ -17,7 +31,7 @@ impl Default for Remote {
     fn default() -> Self {
         Self {
             saved: json!({"id":"demo","name":"Morning","enable":true,"text":"a onLoad",
-                "hash":CONTENT,"layoutHash":LAYOUT}),
+                "hash":CONTENT,"layoutHash":LAYOUT,"hubKey":"a".repeat(64)}),
             writes: 0,
         }
     }
@@ -37,7 +51,7 @@ impl Remote {
         let next = self.writes + 1;
         let mut result = json!({
             "graphId":args["id"], "message":"saved",
-            "hash":format!("{next:016x}"), "layoutHash":format!("{:016x}", next + 100),
+            "hash":snapshot(next)["hash"], "layoutHash":snapshot(next)["layoutHash"],"hubKey":"a".repeat(64),"dryRun":args["dryRun"],
         });
         if args["dryRun"] == true {
             result["message"] = json!("preview");
@@ -58,6 +72,7 @@ struct Fake {
     sent: Mutex<Vec<(String, Value)>>,
     remote: Mutex<Remote>,
     reply: Option<Value>,
+    write_reply: Option<Value>,
     concurrent_edit: Option<PathBuf>,
 }
 
@@ -76,11 +91,7 @@ impl Tools for Fake {
                     Ok(json!({"count":1,"graphs":[{"id":"demo","name":"Morning","enable":true}]}))
                 }
                 "mijia_get_graph" if args["detail"] == "full" => {
-                    let hub: Value = serde_json::from_str(include_str!(
-                        "../../../../tests/fixtures/hub/scenarios.json"
-                    ))
-                    .unwrap();
-                    Ok(json!({"hash":CONTENT,"graph":hub["graphs"]["demo"]}))
+                    Ok(snapshot(self.remote.lock().unwrap().writes))
                 }
                 "mijia_get_graph" if args["id"] == "demo" => {
                     let mut data = self.remote.lock().unwrap().saved.clone();
@@ -93,13 +104,23 @@ impl Tools for Fake {
                 }
                 "mijia_put_graph_text" => {
                     let result = self.remote.lock().unwrap().put(&args)?;
-                    if let Some(path) = &self.concurrent_edit {
+                    if args["dryRun"] == false
+                        && let Some(reply) = &self.write_reply
+                    {
+                        return Ok(reply.clone());
+                    }
+                    if args["dryRun"] == false
+                        && let Some(path) = &self.concurrent_edit
+                    {
                         fs::write(path, format!("{EXAMPLE}b delay 5s\n")).unwrap();
                     }
                     Ok(result)
                 }
                 "mijia_call_api" if args["method"] == "getDevList" => {
                     Ok(json!({"method":"getDevList","params":{},"result":{"devList":{}}}))
+                }
+                "mijia_status" if args["verify"] == true => {
+                    Ok(json!({"connected":true,"responsive":true,"hubKey":"a".repeat(64)}))
                 }
                 "mijia_status" => Ok(json!({"connected":false})),
                 _ => Err(Error::Invalid("unknown request")),
@@ -201,20 +222,31 @@ async fn push_uses_the_last_complete_receipt_and_preview_leaves_bytes_alone() {
     assert!(second.matches_status(&remote.saved).unwrap());
     assert!(!first.matches_status(&remote.saved).unwrap());
     let sent = peer.sent.lock().unwrap();
-    assert_eq!(sent.len(), 7);
+    assert_eq!(sent.len(), 15);
+    assert_eq!(
+        history::versions(&root, "demo").unwrap()["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(sent[0].0, "mijia_get_graphs");
     assert_eq!(sent[1].1, json!({"id":"demo","format":"text"}));
-    for i in [2, 6] {
-        assert_eq!(sent[i].1, json!({"id":"demo","detail":"summary"}));
+    for i in [2, 14] {
+        assert_eq!(sent[i].1, json!({"id":"demo","format":"text"}));
     }
-    for (i, dry_run) in [(3, true), (4, false)] {
+    for (i, dry_run) in [(3, true), (4, true)] {
         assert_eq!(
             sent[i].1,
             json!({"id":"demo","text":text,"baseHash":CONTENT,"dryRun":dry_run})
         );
     }
     assert_eq!(
-        sent[5].1,
+        sent[8].1,
+        json!({"id":"demo","text":text,"baseHash":CONTENT,"baseLayoutHash":LAYOUT,"dryRun":false})
+    );
+    assert_eq!(
+        sent[13].1,
         json!({"id":"demo","text":next,"baseHash":first.base,
         "baseLayoutHash":first.layout,"dryRun":false})
     );
@@ -351,14 +383,14 @@ async fn bad_receipts_keep_the_local_file_and_stop_the_batch() {
             reply[field] = value;
         }
         let peer = Fake {
-            reply: Some(reply),
+            write_reply: Some(reply),
             ..Default::default()
         };
-        let result = Command::Push(vec![path.clone(), path.clone()], false)
+        let result = Command::Push(vec![path.clone()], false)
             .execute(&peer)
             .await;
         assert!(matches!(result, Err(Error::Partial(_))), "{field}");
-        assert_eq!(peer.sent.lock().unwrap().len(), 1);
+        assert_eq!(peer.sent.lock().unwrap().len(), 5);
         assert_eq!(read(&path).unwrap(), local);
     }
 }
@@ -405,7 +437,7 @@ async fn concurrent_edit_during_a_confirmed_push_survives() {
         .await;
     assert!(matches!(result, Err(Error::Partial(_))));
     assert_eq!(peer.remote.lock().unwrap().writes, 1);
-    assert_eq!(peer.sent.lock().unwrap().len(), 1);
+    assert_eq!(peer.sent.lock().unwrap().len(), 5);
     assert_eq!(read(&path).unwrap(), format!("{EXAMPLE}b delay 5s\n"));
 }
 
@@ -463,4 +495,83 @@ async fn call_keeps_session_changes_out_of_command_arguments_and_requests() {
     }
     assert!(peer.sent.lock().unwrap().is_empty());
     assert!(Command::parse(&["call".into(), "mijia_status".into()]).is_ok());
+}
+
+#[tokio::test]
+async fn local_body_and_remote_layout_are_compared_independently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("demo.rule");
+    let peer = Fake::default();
+    Command::Pull(tmp.path().to_owned(), vec!["demo".into()])
+        .execute(&peer)
+        .await
+        .unwrap();
+    fs::write(&path, format!("{EXAMPLE}b delay 1s\n")).unwrap();
+    let diff = history::remote_diff(&peer, &"a".repeat(64), &path)
+        .await
+        .unwrap();
+    assert_eq!(diff["status"], "local");
+    assert_eq!(diff["after"], json!(["b delay 1s"]));
+    assert_eq!(diff["layoutRevisionChanged"], false);
+    peer.remote.lock().unwrap().saved["layoutHash"] = json!("eff114b7f6403aaa");
+    let diff = history::remote_diff(&peer, &"a".repeat(64), &path)
+        .await
+        .unwrap();
+    assert_eq!(diff["status"], "both");
+    assert_eq!(diff["layoutRevisionChanged"], true);
+    fs::write(&path, EXAMPLE).unwrap();
+    let diff = history::remote_diff(&peer, &"a".repeat(64), &path)
+        .await
+        .unwrap();
+    assert_eq!(diff["status"], "hub-layout");
+    assert!(
+        history::remote_diff(&peer, &"c".repeat(64), &path)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn validate_every_file_before_the_first_mutation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("demo.rule");
+    let b = tmp.path().join("wrong.rule");
+    fs::write(&a, EXAMPLE).unwrap();
+    fs::write(&b, EXAMPLE.replace("# id: demo", "# id: wrong")).unwrap();
+    let peer = Fake::default();
+    assert!(
+        workflow::push(&peer, &[a.clone(), a.clone()], false)
+            .await
+            .is_err()
+    );
+    assert!(peer.sent.lock().unwrap().is_empty());
+    assert!(workflow::push(&peer, &[a, b], false).await.is_err());
+    let calls = peer.sent.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(_, args)| args["dryRun"] == true));
+    assert_eq!(peer.remote.lock().unwrap().writes, 0);
+    assert!(!tmp.path().join(".mijia-history").exists());
+}
+
+#[tokio::test]
+async fn older_server_cannot_receive_graph_previews_with_new_write_verbs() {
+    for args in [
+        &["restore", "old.json"][..],
+        &["migrate", "a", "b", "demo"],
+        &["copy", "t", "b", "n"],
+        &["layout", "demo"],
+    ] {
+        let peer = Fake {
+            reply: Some(json!({"connected":true,"responsive":true})),
+            ..Default::default()
+        };
+        assert!(command(args).execute(&peer).await.is_err());
+        assert_eq!(
+            *peer.sent.lock().unwrap(),
+            [("mijia_status".into(), json!({"verify":true}))]
+        );
+        let mut no_plan: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        no_plan.push("--execute".into());
+        assert!(Command::parse(&no_plan).is_err());
+    }
 }

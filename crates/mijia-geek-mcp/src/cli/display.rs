@@ -318,6 +318,9 @@ pub(super) fn compact(data: &Value, task: &Task) -> Value {
             }
         }
         Task::History(_) => {
+            if data.get("buckets").is_some() {
+                return data.clone();
+            }
             out = fields(
                 data,
                 &[

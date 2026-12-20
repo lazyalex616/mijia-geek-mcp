@@ -104,6 +104,33 @@ impl Client {
         Ok(Self { service })
     }
 
+    /// One explicit, interactive login. Never log, retry or return its payload.
+    pub async fn login_once(&self, mut code: String) -> Result<()> {
+        use zeroize::Zeroize;
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            code.zeroize();
+            return Err(Error::Invalid("passcode"));
+        }
+        let mut args = serde_json::Map::new();
+        args.insert("passcode".into(), Value::String(code));
+        let request = CallToolRequestParams::new("mijia_auth").with_arguments(args);
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            self.service.call_tool_once(request),
+        )
+        .await;
+        if let Ok(Ok(CallToolResponse::Complete(r))) = result
+            && r.is_error != Some(true)
+            && r.structured_content
+                .is_some_and(|v| v["connected"] == true && v["success"] == true)
+        {
+            return Ok(());
+        }
+        Err(Error::Unavailable(
+            "check login status before requesting another code",
+        ))
+    }
+
     /// Compare the remote catalog to this build without executing a tool.
     pub async fn catalog_status(&self) -> Result<Value> {
         use std::collections::BTreeSet;

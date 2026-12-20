@@ -13,8 +13,29 @@ use mijia_service::{
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
+mod history;
+pub(crate) use transfer::compatible;
+mod layout;
+#[cfg(test)]
+mod scenarios;
 #[cfg(test)]
 mod tests;
+mod transfer;
+mod workflow;
+
+pub(crate) fn save_revision(dir: &Path, r: &Value) -> Result<PathBuf> {
+    let key = r["hubKey"]
+        .as_str()
+        .filter(|s| history::valid_key(s))
+        .ok_or(Error::Invalid("verified hub binding required"))?;
+    let id = r["graph"]["id"]
+        .as_str()
+        .ok_or(Error::Invalid("graph ID"))?;
+    check_id(id)?;
+    history::check_graph(r, id, key)?;
+    fs::create_dir_all(dir).map_err(|_| Error::Storage("cannot create archive directory"))?;
+    history::archive(dir, r, "archive", "scheduled backup")
+}
 
 pub enum Command {
     Pull(PathBuf, Vec<String>),
@@ -22,6 +43,7 @@ pub enum Command {
     Push(Vec<PathBuf>, bool),
     Call(String, Value),
     Check(Vec<String>),
+    Extended(workflow::Task),
 }
 
 struct Rule {
@@ -271,6 +293,9 @@ async fn targets(client: &dyn Tools, ids: &[String]) -> Result<Vec<String>> {
 impl Command {
     pub fn parse(args: &[String]) -> std::result::Result<Self, &'static str> {
         let (command, rest) = args.split_first().ok_or("expected rules subcommand")?;
+        if let Some(task) = workflow::Task::parse(command, rest)? {
+            return Ok(Self::Extended(task));
+        }
         let mut dir = None;
         let mut preview = false;
         let mut items = vec![];
@@ -310,11 +335,16 @@ impl Command {
                 }
                 Ok(Self::Call(items[0].clone(), args))
             }
-            _ => Err("expected rules pull, status, push, call or check"),
+            _ => Err("unknown rules command or invalid arguments"),
         }
     }
 
     pub async fn run(&self) -> Result<()> {
+        if let Self::Extended(task) = self
+            && task.offline()?
+        {
+            return Ok(());
+        }
         let client = crate::profile::connect().await?;
         let result = self.execute(&client).await;
         client.close().await;
@@ -323,6 +353,7 @@ impl Command {
 
     async fn execute(&self, client: &dyn Tools) -> Result<()> {
         match self {
+            Self::Extended(task) => task.request(client).await?,
             Self::Pull(dir, ids) => {
                 fs::create_dir_all(dir)
                     .map_err(|_| Error::Storage("cannot create rules directory"))?;
@@ -345,6 +376,9 @@ impl Command {
                         .call("mijia_get_graph", json!({"id":id,"format":"text"}))
                         .await?;
                     let rule = Rule::receipt(&data, &id, previous.as_ref())?;
+                    if let Some(local) = &previous {
+                        history::check_origin(&path, local, data["hubKey"].as_str().unwrap_or(""))?;
+                    }
                     // The header tracks the last hub revision, not local edits.
                     // Refresh metadata only when the two rule bodies agree.
                     if let Some(local) = previous
@@ -355,6 +389,7 @@ impl Command {
                         ));
                     }
                     save(&rule, &path, prior.as_deref())?;
+                    history::record_head(&path, &rule, data["hubKey"].as_str())?;
                     println!("{} {}", rule.id, rule.name);
                 }
             }
@@ -371,51 +406,13 @@ impl Command {
                 {
                     let rule = Rule::parse(&read(&path)?)?;
                     let data = client
-                        .call("mijia_get_graph", json!({"id":rule.id,"detail":"summary"}))
+                        .call("mijia_get_graph", json!({"id":rule.id,"format":"text"}))
                         .await?;
-                    let same = rule.matches_status(&data)?;
-                    println!(
-                        "{} {}",
-                        if same { "unchanged" } else { "changed" },
-                        path.display()
-                    );
+                    let status = history::status(&path, &rule, &data)?;
+                    println!("{} {}", status, path.display());
                 }
             }
-            Self::Push(paths, preview) => {
-                for path in paths {
-                    let source = read(path)?;
-                    let rule = Rule::parse(&source)?;
-                    let data = client
-                        .call("mijia_put_graph_text", rule.arguments(*preview))
-                        .await?;
-                    if *preview
-                        && (data["truncated"] == true
-                            || data.get("id").is_some_and(|id| id != rule.id.as_str())
-                            || data["graphId"] != rule.id
-                            || hash(data["hash"].as_str()).is_err()
-                            || layout_receipt(&data, rule.layout.is_some()).is_err())
-                    {
-                        return Err(Error::Protocol("incomplete or mismatched preview"));
-                    }
-                    if data["truncated"] == true {
-                        return Err(Error::Partial(format!(
-                            "{}: truncated receipt; local file retained, do not resubmit",
-                            rule.id
-                        )));
-                    }
-                    if !*preview {
-                        let updated = Rule::receipt(&data, &rule.id, Some(&rule))
-                            .and_then(|next| save(&next, path, Some(&source)));
-                        if updated.is_err() {
-                            return Err(Error::Partial(format!(
-                                "{}: local file retained; check the hub before resubmitting",
-                                rule.id
-                            )));
-                        }
-                    }
-                    println!("{data}");
-                }
-            }
+            Self::Push(paths, preview) => workflow::push(client, paths, *preview).await?,
             Self::Check(ids) => {
                 let mut listing = client
                     .call("mijia_call_api", json!({"method":"getDevList","params":{}}))

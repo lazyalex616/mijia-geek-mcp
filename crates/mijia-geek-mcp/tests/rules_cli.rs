@@ -89,13 +89,12 @@ fn respond(mut socket: TcpStream, step: usize, expected: &Exchange<'_>) {
             .unwrap();
             return;
         }
-        2 => {
+        _ => {
             assert_eq!(frame["method"], "tools/call");
             assert_eq!(frame["params"]["name"], expected.0);
             assert_eq!(frame["params"]["arguments"], expected.1);
             expected.2.clone()
         }
-        _ => panic!("unexpected extra HTTP request, possibly a retried write"),
     };
     let body = json!({"jsonrpc":"2.0","id":frame["id"],"result":result}).to_string();
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -117,6 +116,10 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], expected: Option<Exchange<'_>>, success: bool) -> String {
+        self.run_sequence(args, expected.into_iter().collect(), success)
+    }
+
+    fn run_sequence(&self, args: &[&str], expected: Vec<Exchange<'_>>, success: bool) -> String {
         let root = self.root.path();
         let address = self.listener.local_addr().unwrap();
         let mut command = Command::new(BIN);
@@ -141,7 +144,7 @@ impl Fixture {
         command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         let mut child = Running(command.spawn().unwrap());
         let deadline = Instant::now() + LIMIT;
-        let mut step = 0;
+        let mut step = 0usize;
         let status = loop {
             assert!(Instant::now() < deadline, "CLI timeout: {args:?}");
             match self.listener.accept() {
@@ -150,7 +153,9 @@ impl Fixture {
                     respond(
                         socket,
                         step,
-                        expected.as_ref().expect("unexpected network request"),
+                        expected
+                            .get(step.saturating_sub(2))
+                            .expect("unexpected network request or retried write"),
                     );
                     step += 1;
                 }
@@ -183,7 +188,11 @@ impl Fixture {
         assert_eq!(status.success(), success, "{args:?}: {err}");
         assert_eq!(
             step,
-            if expected.is_some() { 3 } else { 0 },
+            if expected.is_empty() {
+                0
+            } else {
+                2 + expected.len()
+            },
             "{args:?}: {err}"
         );
         if success { out } else { err }
@@ -458,18 +467,17 @@ fn real_cli_uses_structured_http_replies_and_chains_confirmed_revisions() {
         Some((
             "mijia_get_graph",
             json!({"id":"demo","format":"text"}),
-            structured(graph),
+            structured(graph.clone()),
         )),
         true,
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), FIXTURE);
-    let summary = json!({"id":"demo","hash":base,"layoutHash":layout});
     let output = fixture.run(
         &["rules", "status", "--dir", "rules with spaces"],
         Some((
             "mijia_get_graph",
-            json!({"id":"demo","detail":"summary"}),
-            structured(summary),
+            json!({"id":"demo","format":"text"}),
+            structured(graph),
         )),
         true,
     );
@@ -489,16 +497,48 @@ fn real_cli_uses_structured_http_replies_and_chains_confirmed_revisions() {
     );
     assert!(output.contains("preview warning"));
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
-    args["dryRun"] = json!(false);
-    for (hash, pos, appended) in [
-        ("1111111111111111", "2222222222222222", "c delay 2s"),
-        ("3333333333333333", "4444444444444444", "d delay 3s"),
-    ] {
+    let hub: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/hub/scenarios.json")).unwrap();
+    let mut original = hub["graphs"]["demo"].clone();
+    let verify = (
+        "mijia_status",
+        json!({"verify":true}),
+        structured(json!({"connected":true,"responsive":true,"hubKey":"a".repeat(64)})),
+    );
+    for (id, appended) in [("b", "c delay 2s"), ("c", "d delay 3s")] {
+        let prior = structured(
+            json!({"hash":args["baseHash"],"layoutHash":args["baseLayoutHash"],"graph":original,"hubKey":"a".repeat(64)}),
+        );
+        original["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(mijia_rules::nodes::lookup("delay").unwrap().template(id));
+        let rev =
+            mijia_rules::revision::Revisions::of(original["nodes"].as_array().unwrap()).unwrap();
+        let (hash, pos) = (rev.hash.as_str(), rev.layout_hash.as_str());
         let saved = json!({"graphId":"demo","message":"saved","hash":hash,"layoutHash":pos,
-            "text":args["text"]});
-        fixture.run(
+            "text":args["text"],"hubKey":"a".repeat(64)});
+        let mut write = args.clone();
+        write["dryRun"] = json!(false);
+        fixture.run_sequence(
             &["rules", "push", FILE],
-            Some((put, args.clone(), structured(saved))),
+            vec![
+                (
+                    put,
+                    args.clone(),
+                    structured(
+                        json!({"graphId":"demo","message":"preview","hash":hash,"layoutHash":pos,"dryRun":true,"hubKey":"a".repeat(64)}),
+                    ),
+                ),
+                verify.clone(),
+                (
+                    "mijia_get_graph",
+                    json!({"id":"demo","detail":"full","format":"json"}),
+                    prior,
+                ),
+                verify.clone(),
+                (put, write, structured(saved)),
+            ],
             true,
         );
         let current = fs::read_to_string(&file).unwrap();
@@ -509,6 +549,24 @@ fn real_cli_uses_structured_http_replies_and_chains_confirmed_revisions() {
         args["text"] = json!(format!("{}\n{appended}", args["text"].as_str().unwrap()));
         fs::write(&file, format!("{current}{appended}\n")).unwrap();
     }
+    let versions: Value = serde_json::from_str(&fixture.run(
+        &["rules", "history", "demo", "--dir", "rules with spaces"],
+        None,
+        true,
+    ))
+    .unwrap();
+    assert_eq!(versions["versions"].as_array().unwrap().len(), 2);
+    let diff = fixture.run(
+        &[
+            "rules",
+            "diff",
+            versions["versions"][1]["path"].as_str().unwrap(),
+            versions["versions"][0]["path"].as_str().unwrap(),
+        ],
+        None,
+        true,
+    );
+    assert!(diff.contains("added"));
     let before = fs::read(&file).unwrap();
     let rejected = json!({"isError":true,"content":[{"type":"text","text":"stale baseHash"}]});
     let failure = fixture.run(&["rules", "push", FILE], Some((put, args, rejected)), false);

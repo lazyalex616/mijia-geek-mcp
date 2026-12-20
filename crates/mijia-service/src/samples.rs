@@ -110,7 +110,10 @@ impl ArchivedPoint {
     }
 }
 
+mod periods;
+
 pub struct HistoryQuery {
+    bucket: Option<periods::Bucket>,
     pub did: String,
     pub siid: Option<u32>,
     pub piid: Option<u32>,
@@ -139,6 +142,7 @@ impl HistoryQuery {
             return Err(Error::Invalid("history window or limit"));
         }
         Ok(Self {
+            bucket: periods::Bucket::parse(args)?,
             did,
             siid: positive("siid")?,
             piid: positive("piid")?,
@@ -709,6 +713,7 @@ impl Samples {
         archived: Option<ArchivedHistory>,
     ) -> Result<Value> {
         let HistoryQuery {
+            bucket,
             ref did,
             siid,
             piid,
@@ -821,14 +826,21 @@ impl Samples {
         }
         points.sort_by_key(|(_, s)| s.time());
         let mut readings = vec![];
-        for (port, sample) in points.iter().rev().take(limit) {
+        for (port, sample) in points
+            .iter()
+            .rev()
+            .take(if bucket.is_some() { 0 } else { limit })
+        {
             if !append(&mut readings, &mut reading_budget, sample.reading(port)) {
                 break;
             }
         }
         readings.reverse();
-        truncated |= readings.len() < points.len();
-        Ok(json!({
+        let grouped = bucket.map(|b| periods::summarize(&series, b, since, now));
+        truncated |= grouped
+            .as_ref()
+            .map_or(readings.len() < points.len(), |t| t["truncated"] == true);
+        let mut result = json!({
             "did":did,"minutes":minutes,"count":readings.len(),"total":points.len(),
             "from":since,"to":now,"sampledFrom":points.first().map(|(_,p)|p.time()),
             "sampledTo":points.last().map(|(_,p)|p.time()),"errors":failures,
@@ -836,7 +848,11 @@ impl Samples {
             "windowMs":now-since,"observationsOnly":true,
             "complete":!points.is_empty() && !truncated && !retention_limited && failures==0,
             "truncated":truncated,"readings":readings,"properties":properties
-        }))
+        });
+        if let Some(v) = grouped {
+            result["buckets"] = v;
+        }
+        Ok(result)
     }
 
     /// Health findings are hints over observed points, never a reason to send an action.
@@ -1188,6 +1204,7 @@ fn statistics(port: &Port, points: &[Arc<Sample>], window_ms: u64) -> Value {
         stat["durationTruncated"] = json!(state_overflow);
         stat["maxGapMs"] = json!(MAX_GAP);
     }
+    periods::quality(points, &mut stat);
     stat
 }
 
@@ -1199,6 +1216,29 @@ mod persistence_tests {
         json!({"source":"hub","did":"lamp","siid":2,"piid":1,"value":false,"readAt":at,"name":"on"})
     }
 
+    #[test]
+    fn calendar_aggregation_uses_retained_rows_before_display_limit() {
+        let db = Samples::default();
+        let q = HistoryQuery::parse(
+            &json!({"did":"lamp","bucket":"day","minutes":129600,"limit":1}),
+            90 * DAY,
+        )
+        .unwrap();
+        let archive = ArchivedHistory {
+            points: (0..700)
+                .map(|n| ArchivedPoint::from_reading(&reading(80 * DAY + n * MINUTE)).unwrap())
+                .collect(),
+            retention_limited: false,
+            days: 90,
+            max_rows: 10000,
+        };
+        let r = db.with_archive(&q, Some(archive)).unwrap();
+        assert_eq!(r["buckets"]["items"][0]["count"], 700);
+        assert_eq!(r["buckets"]["items"][0]["coveredMs"], 699 * MINUTE);
+        assert_eq!(r["buckets"]["truncated"], false);
+        assert_eq!(r["readings"], json!([]));
+        assert!(HistoryQuery::parse(&json!({"did":"lamp","bucket":"year"}), DAY).is_err());
+    }
     #[test]
     fn only_native_local_scalars_can_leave_the_session() {
         for (key, val) in [

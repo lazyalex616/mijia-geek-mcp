@@ -34,6 +34,285 @@ const fn entry(
 
 const ENTRIES: &[Entry] = &[
     entry(
+        "setup",
+        "[--agent NAME] [--gateway IP | --endpoint URL] [--config FILE] [--execute]",
+        &[],
+        "local-change",
+        "Preview or apply agent setup",
+        "setup --agent codex",
+        None,
+    ),
+    entry(
+        "demo",
+        "",
+        &[],
+        "offline",
+        "Explore the offline rule demo",
+        "demo",
+        None,
+    ),
+    entry(
+        "agent list",
+        "",
+        &[],
+        "offline",
+        "List client configuration support",
+        "agent list",
+        None,
+    ),
+    entry(
+        "agent template",
+        "NAME [--gateway IP | --endpoint URL] [--bind]",
+        &["NAME"],
+        "offline",
+        "Show a credential-free agent template",
+        "agent template codex",
+        None,
+    ),
+    entry(
+        "agent install",
+        "NAME [--config FILE] [--gateway IP | --endpoint URL] [--bind] [--execute]",
+        &["NAME"],
+        "local-change",
+        "Install a client entry after preview",
+        "agent install codex",
+        None,
+    ),
+    entry(
+        "agent remove",
+        "NAME --config FILE [--execute]",
+        &["NAME", "FILE"],
+        "local-change",
+        "Remove a managed client entry",
+        "agent remove codex --config /home/user/.codex/config.toml",
+        None,
+    ),
+    entry(
+        "skill install",
+        "[--from DIR | --archive FILE] [--dir PATH] [--execute]",
+        &[],
+        "local-change",
+        "Install the matching automation skill",
+        "skill install",
+        None,
+    ),
+    entry(
+        "skill rollback",
+        "[--dir PATH] [--execute]",
+        &[],
+        "local-change",
+        "Restore the previous skill",
+        "skill rollback",
+        None,
+    ),
+    entry(
+        "discover",
+        "--interface LOCAL_PRIVATE_IPV4",
+        &["LOCAL_PRIVATE_IPV4"],
+        "read",
+        "Discover hubs on one local interface",
+        "discover --interface 192.168.1.10",
+        None,
+    ),
+    entry(
+        "login",
+        "[--prompt]",
+        &[],
+        "session",
+        "Reuse the current session or prompt privately",
+        "login",
+        None,
+    ),
+    entry(
+        "upgrade",
+        "VERSION [--archive FILE] [--execute]",
+        &["VERSION"],
+        "local-change",
+        "Check a native package before replacing this executable",
+        "upgrade VERSION",
+        None,
+    ),
+    entry(
+        "rollback",
+        "[--execute]",
+        &[],
+        "local-change",
+        "Restore the previous executable",
+        "rollback",
+        None,
+    ),
+    entry(
+        "room environment",
+        "[ROOM] [--days 7|30|90]",
+        &[],
+        "read",
+        "Room temperature and humidity with data quality",
+        "room environment",
+        None,
+    ),
+    entry(
+        "health report",
+        "",
+        &[],
+        "read",
+        "Report battery, offline and rule impact",
+        "health report",
+        None,
+    ),
+    entry(
+        "bridge template",
+        "KIND DEVICE SIID IID [--writable | --levels HIGH LOW]",
+        &["KIND", "DEVICE", "SIID", "IID"],
+        "read",
+        "Generate a private Geek binding preview from available ports",
+        "bridge template brightness Desk 2 2 --levels 60 15",
+        None,
+    ),
+    entry(
+        "automation replay",
+        "NAME_OR_ID [--minutes N] [--limit N]",
+        &["NAME_OR_ID"],
+        "read",
+        "Inspect recorded native rule events without executing actions",
+        "automation replay Morning",
+        None,
+    ),
+    entry(
+        "rules suggest",
+        "TEMPLATE ROOM",
+        &["TEMPLATE", "ROOM"],
+        "read",
+        "Match room devices to a redacted template",
+        "rules suggest light.json Bedroom",
+        None,
+    ),
+    entry(
+        "rules rehearse",
+        "SCENARIO GRAPH...",
+        &["SCENARIO", "GRAPH"],
+        "read",
+        "Simulate multiple enabled rules together",
+        "rules rehearse motion.json entry.json light.json",
+        None,
+    ),
+    entry(
+        "rules archive",
+        "DIR",
+        &["DIR"],
+        "read",
+        "Create a daily private backup and restorable local revisions",
+        "rules archive private",
+        None,
+    ),
+    entry(
+        "rules layout",
+        "ID [--dir DIR]",
+        &["ID"],
+        "rule-plan",
+        "Preview selective card layout",
+        "rules layout demo",
+        None,
+    ),
+    entry(
+        "rules migrate",
+        "OLD_DID NEW_DID [ID...] [--map FILE] [--dir DIR] [--export DIR]",
+        &["OLD_DID", "NEW_DID"],
+        "rule-plan",
+        "Validate device replacement across rules",
+        "rules migrate old new demo",
+        None,
+    ),
+    entry(
+        "rules restore",
+        "FILE",
+        &["FILE"],
+        "rule-plan",
+        "Preview restoring a local revision",
+        "rules restore saved.json",
+        None,
+    ),
+    entry(
+        "rules history",
+        "ID [--dir DIR]",
+        &["ID"],
+        "offline",
+        "Inspect private revisions",
+        "rules history demo",
+        None,
+    ),
+    entry(
+        "rules copy",
+        "FILE BINDINGS NAME [--export DIR]",
+        &["FILE", "BINDINGS", "NAME"],
+        "rule-plan",
+        "Preview a rule with new device bindings",
+        "rules copy room.json bindings.json Bedroom",
+        None,
+    ),
+    entry(
+        "rules template",
+        "ID FILE",
+        &["ID", "FILE"],
+        "read",
+        "Create a reusable local rule template",
+        "rules template demo room.json",
+        None,
+    ),
+    entry(
+        "rules diff",
+        "LEFT [RIGHT]",
+        &["LEFT"],
+        "read",
+        "Compare two local rules or one file to the hub",
+        "rules diff old.rule new.rule",
+        None,
+    ),
+    entry(
+        "rules simulate",
+        "GRAPH SCENARIO.json",
+        &["GRAPH"],
+        "read",
+        "Replay synthetic inputs on a graph file or ID",
+        "rules simulate demo events.json",
+        None,
+    ),
+    entry(
+        "rules compare",
+        "BEFORE AFTER SCENARIO.json",
+        &["BEFORE", "AFTER"],
+        "read",
+        "Compare actions under the same inputs",
+        "rules compare old.json new.json events.json",
+        None,
+    ),
+    entry(
+        "rules render",
+        "GRAPH FILE [--before GRAPH] [--trace FILE]",
+        &["GRAPH", "FILE"],
+        "read",
+        "Export SVG, PNG or Mermaid from a rule",
+        "rules render demo flow.svg",
+        None,
+    ),
+    entry(
+        "rules investigate",
+        "DEVICE_OR_RULE [--minutes N]",
+        &["DEVICE_OR_RULE"],
+        "read",
+        "Trace possible connections between rule logs",
+        "rules investigate demo --minutes 60",
+        None,
+    ),
+    entry(
+        "rules map",
+        "FILE [--backup FILE]",
+        &["FILE"],
+        "read",
+        "Map home rules, devices and shared variables",
+        "rules map home.svg",
+        None,
+    ),
+    entry(
         "network audit",
         "",
         &[],
@@ -71,7 +350,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "bridge set",
-        "NAME on|off",
+        "NAME on|off|PRESET",
         &[],
         "device",
         "Use a pinned lamp bridge with independent readback",
@@ -116,7 +395,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "automation conflicts",
-        "",
+        "[--evidence]",
         &[],
         "read",
         "Static rule checks plus local policy diagnostics",
@@ -215,7 +494,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "diagnose",
-        "",
+        "[--expired-cert]",
         &[],
         "read",
         "Inspect service, certificate, devices, bridge and network",
@@ -377,7 +656,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "doctor",
-        "[--with-readings] [--minutes N] [--refresh]",
+        "[--local] [--with-readings] [--minutes N] [--refresh]",
         &[],
         "read",
         "Check service, local sources and rule health",
@@ -512,7 +791,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "history",
-        "DEVICE [PROPERTY] [--days 1..365|--minutes 1..525600] [--limit 1..500]",
+        "DEVICE [PROPERTY] [--days 1..365|--minutes 1..525600] [--limit 1..500] [--bucket hour|day|month]",
         &["device"],
         "read",
         "Summarize observations and retention gaps",
@@ -613,12 +892,31 @@ impl Entry {
         )
         .trim_end()
         .to_owned();
+        if self.risk == "rule-plan" {
+            line.push_str(" [--dry-run | --execute --plan DIGEST]");
+        }
         if self.risk == "device" {
             line.push_str(" [--dry-run|--execute]");
         }
         if !self.name.starts_with("rules ") || self.name == "rules trace" {
             line.push_str(" [--json]");
-            if !matches!(self.name, "list" | "help" | "schema") {
+            if !matches!(
+                self.name.split_whitespace().next(),
+                Some(
+                    "list"
+                        | "help"
+                        | "schema"
+                        | "setup"
+                        | "upgrade"
+                        | "rollback"
+                        | "discover"
+                        | "agent"
+                        | "login"
+                        | "demo"
+                        | "skill"
+                )
+            ) && self.name != "bridge template"
+            {
                 line.push_str(" [--verbose]");
             }
         }
@@ -635,9 +933,14 @@ impl Entry {
         def["required"] = json!(self.required);
         def["arguments"] = json!(self.args.replace("[FILTERS]", FILTERS));
         def["examples"] = json!([format!("mijia {}", self.example)]);
-        def["previewByDefault"] = json!(self.risk == "device");
-        def["supportsDryRun"] = json!(matches!(self.risk, "device" | "rule-write"));
-        def["requiresExecute"] = json!(self.risk == "device");
+        def["previewByDefault"] =
+            json!(matches!(self.risk, "device" | "rule-plan" | "local-change"));
+        def["supportsDryRun"] = json!(matches!(
+            self.risk,
+            "device" | "rule-write" | "rule-plan" | "local-change"
+        ));
+        def["requiresExecute"] =
+            json!(matches!(self.risk, "device" | "rule-plan" | "local-change"));
         if let Some(tool) = self.tool {
             def["tool"] = json!(tool);
         }
@@ -739,7 +1042,7 @@ fn help(value: Value, json: bool) -> String {
             The full binary defaults to offline stdio. Live access requires MIJIA_LIVE_GATEWAY=1.\n\
             Gateway writes require GATEWAY_URL and a verified MIJIA_TRUSTED_HUB_DID.\n\
             Automatic login requires MIJIA_AUTO_LOGIN=1 and a private MIJIA_ACCOUNT_FILE.\n\
-            Never send login codes via the CLI.");
+            Enter a code only at the private login prompt. Never put it in arguments.");
         return text;
     }
     let mut lines = vec![

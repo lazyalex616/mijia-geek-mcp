@@ -53,6 +53,15 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
 
+## 0.9.0 先模拟，再把改动交给中枢
+
+让 Agent 把“走廊无人关灯从五分钟改成两分钟”变成一次可复核的修改。先用同一段传感器记录比较两个版本。如果你离开三分钟又折返，新版会在第二分钟关灯，旧版可能还在等。再决定用哪个版本。模拟命令不会控制设备。
+
+- [安装与升级](docs/setup.md) 提供原生程序、Skill、十款客户端的配置指导和离线演示。先试 `mijia demo`。从 [Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases/tag/v0.9.0) 下载对应平台的包并核对 SHA-256。Linux amd64 也可用 `docker load -i mijia-geek-mcp-0.9.0-docker-amd64.tar.gz` 导入镜像，按 [部署说明](deploy/README.md) 配置独立状态目录与鉴权。
+- [极客版模拟](docs/simulation.md) 支持多条规则、跨天、重复触发、变量和断线演练。用 `rules render` 画图，`rules investigate` 按时间核对相关规则的实际记录。缺失输入会降低结论的可信度。
+- [规则修改](docs/rule-workflow.md) 包含本地和网关双向差异、整批预检、迁移、模板、排版、私有版本与恢复。先更新服务再用新版客户端，请勿向未升级的服务尝试新预览参数。
+- [本地运行](docs/operations-09.md) 包含房间分析、日历汇总、告警、独立通道诊断、备用控制和命令示例。上述 0.8.x 后续改进随 0.9.0 一并发布。精简 MCP 继续只提供 8 个入口。
+
 ## 0.8.4 设备引用查询与摄像机状态
 
 - 反查自动化时，空白搜索词不会展开成全屋设备。找不到设备时会提示先查设备清单。已找到但没有被任何规则使用的设备仍返回零引用。已删除的设备可继续按原 ID 查残留引用。

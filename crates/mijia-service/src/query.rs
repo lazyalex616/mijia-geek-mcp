@@ -758,7 +758,7 @@ pub async fn search_scoped(inventory: &Inventory, query: &Value, prefs: &Value) 
         "variable", "device", "nodeType", "contains", "group", "property",
     ]
     .iter()
-    .any(|key| query[key].as_str().is_some_and(|s| !s.is_empty()))
+    .any(|key| query[key].as_str().is_some_and(|s| !s.trim().is_empty()))
     {
         return Err(Error::Invalid("missing search criteria"));
     }

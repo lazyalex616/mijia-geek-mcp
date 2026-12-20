@@ -216,6 +216,11 @@
               "stopped",
               "paused"
             ]
+          },
+          "hubKey": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "已核验的中枢绑定标识。仅在有绑定时返回，状态查询需 verify=true。"
           }
         },
         "required": [
@@ -1378,6 +1383,11 @@
               "nodes"
             ],
             "additionalProperties": true
+          },
+          "hubKey": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "已核验的中枢绑定标识。仅在有绑定时返回，状态查询需 verify=true。"
           }
         },
         "required": [
@@ -1786,6 +1796,15 @@
               "note"
             ],
             "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
         "required": [
@@ -1988,6 +2007,20 @@
           },
           "text": {
             "type": "string"
+          },
+          "hubKey": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "已核验的中枢绑定标识。仅在有绑定时返回，状态查询需 verify=true。"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
         "required": [
@@ -2189,7 +2222,7 @@
     {
       "name": "mijia_create_graph",
       "title": "创建自动化规则",
-      "description": "创建新的自动化规则。\n\n注意：在调用此工具前，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。该 Skill 包含：\n- 完整的节点类型模板（deviceInput, deviceOutput, condition, timeRange, delay 等）\n- 节点连接规则（outputs 格式、state/event 节点区别）\n- 关键校验规则（节点ID格式、inputs/outputs 要求）\n- dtype 映射规则（bool/int/float/string）\n- 设备控制常见模式\n\n只有理解这些规则后才能正确构建 nodes 数组。小规则可直接使用本工具；超过 10 个节点的复杂规则应使用 graph_draft 工具分块上传，避免在上下文中重复传输完整节点图。\n\n系统会自动进行节点布局和连接完整性校验。创建前可用 mijia_validate_graph / mijia_validate_graph_capabilities 预检（后者接受同样的 variables，用于校验 scope=\"rule\" 的引用）。\n\n参数：\n  - name (string): 规则名称\n  - text (string, 推荐): 紧凑文本（见 mijia-automation Skill 的 references/rule-text-format.md），支持 var 声明与 @tts/@pulse 宏，与 nodes 二选一\n  - nodes (array): 节点列表，包含触发器、条件、动作等（必须符合 mijia-automation Skill 中的模板规范）\n  - variables (array, optional): 同时创建的本规则变量；节点中使用 scope=\"rule\"，系统会替换为真实作用域\n  - enable (boolean, optional): 是否立即启用，默认 true\n\n返回：\n  - graphId: 创建的规则ID\n\n错误处理：\n  - \"规则校验失败\" - 节点连接不完整或不符合规范\n  - \"网关未连接\" - 请先调用 mijia_auth 紧凑文本允许唯一别名、房间/名称、中文属性和动作，例如 a set 主卧/灯 亮度 = 30%。同名属性可写 服务名/属性名，仍可使用数字地址。",
+      "description": "创建新的自动化规则。\n\n注意：在调用此工具前，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。该 Skill 包含：\n- 完整的节点类型模板（deviceInput, deviceOutput, condition, timeRange, delay 等）\n- 节点连接规则（outputs 格式、state/event 节点区别）\n- 关键校验规则（节点ID格式、inputs/outputs 要求）\n- dtype 映射规则（bool/int/float/string）\n- 设备控制常见模式\n\n只有理解这些规则后才能正确构建 nodes 数组。小规则可直接使用本工具；超过 10 个节点的复杂规则应使用 graph_draft 工具分块上传，避免在上下文中重复传输完整节点图。\n\n系统会自动进行节点布局和连接完整性校验。创建前可用 mijia_validate_graph / mijia_validate_graph_capabilities 预检（后者接受同样的 variables，用于校验 scope=\"rule\" 的引用）。\n\n参数：\n  - name (string): 规则名称\n  - text (string, 推荐): 紧凑文本（见 mijia-automation Skill 的 references/rule-text-format.md），支持 var 声明与 @tts/@pulse 宏，与 nodes 二选一\n  - nodes (array): 节点列表，包含触发器、条件、动作等（必须符合 mijia-automation Skill 中的模板规范）\n  - variables (array, optional): 同时创建的本规则变量；节点中使用 scope=\"rule\"，系统会替换为真实作用域\n  - enable (boolean, optional): 是否立即启用，默认 true\n\n返回：\n  - graphId: 创建的规则ID\n\n错误处理：\n  - \"规则校验失败\" - 节点连接不完整或不符合规范\n  - \"网关未连接\" - 请先调用 mijia_auth 紧凑文本允许唯一别名、房间/名称、中文属性和动作，例如 a set 主卧/灯 亮度 = 30%。同名属性可写 服务名/属性名，仍可使用数字地址。 传 dryRun=true 先检查预览，不提交网关或草稿。预览中的新规则 ID 仅供本次校验。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2274,6 +2307,10 @@
             "type": "boolean",
             "default": true,
             "description": "是否启用，默认 true"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "仅预览，未保存"
           }
         },
         "required": [
@@ -2310,14 +2347,140 @@
             "items": {
               "type": "string"
             }
+          },
+          "hash": {
+            "type": "string"
+          },
+          "layoutHash": {
+            "type": "string"
+          },
+          "nodeCount": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noteChanged": {
+            "type": "boolean"
+          },
+          "createdVariables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "overlaps": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "possibleOverlaps": {
+                "type": "number"
+              },
+              "edgesThroughCards": {
+                "type": "number"
+              },
+              "crossings": {
+                "type": "number"
+              },
+              "regions": {
+                "type": "number"
+              },
+              "savedPositionsVerified": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "overlaps",
+              "possibleOverlaps",
+              "edgesThroughCards",
+              "crossings",
+              "regions",
+              "note"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
-        "required": [
-          "graphId",
-          "message"
-        ],
         "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "if": {
+          "required": [
+            "dryRun"
+          ],
+          "properties": {
+            "dryRun": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "message",
+            "dryRun",
+            "graphId"
+          ]
+        },
+        "else": {
+          "required": [
+            "graphId",
+            "message"
+          ]
+        }
       }
     },
     {
@@ -2748,7 +2911,7 @@
     {
       "name": "mijia_graph_draft_commit",
       "title": "校验并提交复杂规则草稿",
-      "description": "仅传 draftId，校验并创建规则。成功后保留规则 ID，校验失败可编辑。提交结果未知时保留原 ID，再次提交只回读核对，不重复创建。",
+      "description": "仅传 draftId，校验并创建规则。成功后保留规则 ID，校验失败可编辑。提交结果未知时保留原 ID，再次提交只回读核对，不重复创建。 传 dryRun=true 先检查预览，不提交网关或草稿。预览中的新规则 ID 仅供本次校验。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2756,6 +2919,10 @@
             "type": "string",
             "format": "uuid",
             "description": "草稿 ID"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "仅预览，未保存"
           }
         },
         "required": [
@@ -2798,14 +2965,137 @@
           },
           "note": {
             "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "layoutHash": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noteChanged": {
+            "type": "boolean"
+          },
+          "createdVariables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "overlaps": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "possibleOverlaps": {
+                "type": "number"
+              },
+              "edgesThroughCards": {
+                "type": "number"
+              },
+              "crossings": {
+                "type": "number"
+              },
+              "regions": {
+                "type": "number"
+              },
+              "savedPositionsVerified": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "overlaps",
+              "possibleOverlaps",
+              "edgesThroughCards",
+              "crossings",
+              "regions",
+              "note"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
-        "required": [
-          "graphId",
-          "message"
-        ],
         "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "if": {
+          "required": [
+            "dryRun"
+          ],
+          "properties": {
+            "dryRun": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "message",
+            "dryRun",
+            "graphId"
+          ]
+        },
+        "else": {
+          "required": [
+            "graphId",
+            "message"
+          ]
+        }
       }
     },
     {
@@ -2857,7 +3147,7 @@
     {
       "name": "mijia_update_graph",
       "title": "更新自动化规则",
-      "description": "更新现有自动化规则。先读 mijia_get_graph，必须传 baseHash，移动已有卡片还需 baseLayoutHash。修改节点请优先使用 mijia_patch_graph；本工具的 nodes 必须是完整节点列表，会整体替换。\n\n注意：如果更新 nodes 节点列表，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。只更新名称或启用状态时无需加载 Skill。\n\n参数：\n  - id (string): 规则ID\n  - name (string, optional): 新规则名称\n  - nodes (array, optional): 完整的新节点列表（必须符合 mijia-automation Skill 中的模板规范）\n  - enable (boolean, optional): 是否启用\n\n更新 nodes 时会自动进行节点布局（保留原有位置信息）、连接完整性校验与设备能力校验。",
+      "description": "更新现有自动化规则。先读 mijia_get_graph，必须传 baseHash，移动已有卡片还需 baseLayoutHash。修改节点请优先使用 mijia_patch_graph；本工具的 nodes 必须是完整节点列表，会整体替换。\n\n注意：如果更新 nodes 节点列表，你必须先阅读并理解 mijia-automation Skill 中的规则创建指南（使用 Skill 工具加载）。只更新名称或启用状态时无需加载 Skill。\n\n参数：\n  - id (string): 规则ID\n  - name (string, optional): 新规则名称\n  - nodes (array, optional): 完整的新节点列表（必须符合 mijia-automation Skill 中的模板规范）\n  - enable (boolean, optional): 是否启用\n\n更新 nodes 时会自动进行节点布局（保留原有位置信息）、连接完整性校验与设备能力校验。 传 dryRun=true 先检查预览，不提交网关或草稿。预览中的新规则 ID 仅供本次校验。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2890,6 +3180,10 @@
           "enable": {
             "type": "boolean",
             "description": "是否启用"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "仅预览，未保存"
           }
         },
         "required": [
@@ -2914,19 +3208,162 @@
           "success": {
             "type": "boolean",
             "const": true
+          },
+          "truncated": {
+            "type": "boolean",
+            "const": true,
+            "description": "结果过大，请先查询状态，不要重复提交"
+          },
+          "graphId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "layoutHash": {
+            "type": "string"
+          },
+          "nodeCount": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noteChanged": {
+            "type": "boolean"
+          },
+          "createdVariables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "overlaps": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "possibleOverlaps": {
+                "type": "number"
+              },
+              "edgesThroughCards": {
+                "type": "number"
+              },
+              "crossings": {
+                "type": "number"
+              },
+              "regions": {
+                "type": "number"
+              },
+              "savedPositionsVerified": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "overlaps",
+              "possibleOverlaps",
+              "edgesThroughCards",
+              "crossings",
+              "regions",
+              "note"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
-        "required": [
-          "success"
-        ],
         "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "if": {
+          "required": [
+            "dryRun"
+          ],
+          "properties": {
+            "dryRun": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "message",
+            "dryRun",
+            "graphId"
+          ]
+        },
+        "else": {
+          "required": [
+            "success"
+          ]
+        }
       }
     },
     {
       "name": "mijia_delete_graph",
       "title": "删除自动化规则",
-      "description": "删除指定的自动化规则，并清理对应的本规则变量作用域。必须传读取规则时的 baseHash。\n\n此操作不可恢复，请确认后再执行。\n\n参数：\n  - id (string): 规则ID",
+      "description": "删除指定的自动化规则，并清理对应的本规则变量作用域。必须传读取规则时的 baseHash。\n\n此操作不可恢复，请确认后再执行。\n\n参数：\n  - id (string): 规则ID 传 dryRun=true 先检查预览，不提交网关或草稿。预览中的新规则 ID 仅供本次校验。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2943,6 +3380,10 @@
             "type": "string",
             "pattern": "^[0-9a-f]{16}$",
             "description": "挪动已有卡片或全图重排还须传入读取时的 layoutHash"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "仅预览，未保存"
           }
         },
         "required": [
@@ -2975,19 +3416,157 @@
           },
           "id": {
             "type": "string"
+          },
+          "graphId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "layoutHash": {
+            "type": "string"
+          },
+          "nodeCount": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noteChanged": {
+            "type": "boolean"
+          },
+          "createdVariables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "overlaps": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "possibleOverlaps": {
+                "type": "number"
+              },
+              "edgesThroughCards": {
+                "type": "number"
+              },
+              "crossings": {
+                "type": "number"
+              },
+              "regions": {
+                "type": "number"
+              },
+              "savedPositionsVerified": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "overlaps",
+              "possibleOverlaps",
+              "edgesThroughCards",
+              "crossings",
+              "regions",
+              "note"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
-        "required": [
-          "success"
-        ],
         "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "if": {
+          "required": [
+            "dryRun"
+          ],
+          "properties": {
+            "dryRun": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "message",
+            "dryRun",
+            "id"
+          ]
+        },
+        "else": {
+          "required": [
+            "success"
+          ]
+        }
       }
     },
     {
       "name": "mijia_toggle_graph",
       "title": "切换规则状态",
-      "description": "启用或禁用指定的自动化规则。必须传读取规则时的 baseHash。\n\n参数：\n  - id (string): 规则ID\n  - enable (boolean): 是否启用",
+      "description": "启用或禁用指定的自动化规则。必须传读取规则时的 baseHash。\n\n参数：\n  - id (string): 规则ID\n  - enable (boolean): 是否启用 传 dryRun=true 先检查预览，不提交网关或草稿。预览中的新规则 ID 仅供本次校验。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3008,6 +3587,10 @@
           "enable": {
             "type": "boolean",
             "description": "是否启用"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "仅预览，未保存"
           }
         },
         "required": [
@@ -3044,14 +3627,149 @@
           },
           "enable": {
             "type": "boolean"
+          },
+          "graphId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "layoutHash": {
+            "type": "string"
+          },
+          "nodeCount": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noteChanged": {
+            "type": "boolean"
+          },
+          "createdVariables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "overlaps": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "possibleOverlaps": {
+                "type": "number"
+              },
+              "edgesThroughCards": {
+                "type": "number"
+              },
+              "crossings": {
+                "type": "number"
+              },
+              "regions": {
+                "type": "number"
+              },
+              "savedPositionsVerified": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "overlaps",
+              "possibleOverlaps",
+              "edgesThroughCards",
+              "crossings",
+              "regions",
+              "note"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "wouldCreateVariables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
-        "required": [
-          "success",
-          "enable"
-        ],
         "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "if": {
+          "required": [
+            "dryRun"
+          ],
+          "properties": {
+            "dryRun": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "message",
+            "dryRun",
+            "graphId"
+          ]
+        },
+        "else": {
+          "required": [
+            "success",
+            "enable"
+          ]
+        }
       }
     },
     {
@@ -5674,6 +6392,15 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 500
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "hour",
+              "day",
+              "month"
+            ],
+            "description": "按北京时间汇总全部可用样本，返回 buckets。超出留存不补值。"
           }
         },
         "additionalProperties": false,
@@ -5856,7 +6583,7 @@
     {
       "name": "mijia_control",
       "title": "预览或执行本地控制",
-      "description": "可选 items、bridge（极客图内刷新或授权灯控）或 automation（单条暂停、恢复和确认）。三者互斥。items 每项给出 device 和 property/value 或 action/in。未指定场景的单项 4 变焦版控制可能在预览中列出 zoomSync，表示先同步已确认的归位倍率。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
+      "description": "可选 items、bridge（极客图内刷新、授权开关或固定数值档位）或 automation（单条暂停、恢复和确认）。三者互斥。items 每项给出 device 和 property/value 或 action/in。未指定场景的单项 4 变焦版控制可能在预览中列出 zoomSync，表示先同步已确认的归位倍率。缺省只预览。execute=true 执行后检查每项结果，结果不明切勿重发。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5876,7 +6603,16 @@
                 ]
               },
               "value": {
-                "type": "boolean"
+                "oneOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 15000
+                  }
+                ]
               }
             },
             "required": [
@@ -6007,9 +6743,31 @@
         },
         "additionalProperties": false,
         "oneOf": [
-          {"required":["items"]},
-          {"required":["bridge"],"not":{"required":["scene"]}},
-          {"required":["automation"],"not":{"required":["scene"]}}
+          {
+            "required": [
+              "items"
+            ]
+          },
+          {
+            "required": [
+              "bridge"
+            ],
+            "not": {
+              "required": [
+                "scene"
+              ]
+            }
+          },
+          {
+            "required": [
+              "automation"
+            ],
+            "not": {
+              "required": [
+                "scene"
+              ]
+            }
+          }
         ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       },

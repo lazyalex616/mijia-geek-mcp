@@ -29,7 +29,7 @@ impl Binding {
 
     /// Only device addresses from the private binding, never any tool inputs,
     /// enter this fixed grammar.
-    pub(super) fn template(&self, ctx: &Context) -> Result<Vec<Value>> {
+    fn grammar(&self) -> Result<String> {
         let did = &self.did;
         let s = self.siid;
         let mut body = match self.kind {
@@ -47,17 +47,24 @@ readDone vset $R.readAck = "{{{{$R.readReq}}}}""#,
         };
         if self.writable {
             let p = self.piid.ok_or(PORT)?;
+            let [high, low] = self
+                .levels
+                .map(|v| v.map(|n| n.to_string()))
+                .unwrap_or(["true".into(), "false".into()]);
             body.push_str(&format!(
                 r#"
 onTrigger vchange $R.onReq > 0 -> onSet
-onSet set {did} {s}/{p} = true -> onDone
+onSet set {did} {s}/{p} = {high} -> onDone
 onDone vset $R.onAck = "{{{{$R.onReq}}}}"
 offTrigger vchange $R.offReq > 0 -> offSet
-offSet set {did} {s}/{p} = false -> offDone
+offSet set {did} {s}/{p} = {low} -> offDone
 offDone vset $R.offAck = "{{{{$R.offReq}}}}""#
             ));
         }
-        Ok(text::parse(&body, ctx, &[])?.nodes)
+        Ok(body)
+    }
+    pub(super) fn template(&self, ctx: &Context) -> Result<Vec<Value>> {
+        Ok(text::parse(&self.grammar()?, ctx, &[])?.nodes)
     }
 
     fn contract(&self, ctx: &Context, g: &Graph, vars: &[Value]) -> Result<()> {
@@ -116,17 +123,65 @@ offDone vset $R.offAck = "{{{{$R.offReq}}}}""#
                 })
             })
             .ok_or(PORT)?;
-        if self.kind == Kind::Light {
-            if p["serviceName"] != "light" || p["name"] != "on" || p["dtype"] != "bool" {
-                return Err(PORT);
+        let service = p["serviceName"].as_str().unwrap_or("");
+        let prop = p["name"].as_str().unwrap_or("");
+        let permitted = match self.kind {
+            Kind::Light => service == "light" && prop == "on",
+            Kind::Switch => matches!(service, "switch" | "wall-switch") && prop == "on",
+            Kind::Mute | Kind::Volume => {
+                service == "speaker"
+                    && prop
+                        == if self.kind == Kind::Mute {
+                            "mute"
+                        } else {
+                            "volume"
+                        }
             }
-        } else if p["name"] != "temperature"
-            || !matches!(
+            Kind::Contact => matches!(
+                prop,
+                "contact-state" | "contact" | "open-state" | "door-state"
+            ),
+            Kind::Occupancy => matches!(prop, "occupancy-status" | "occupancy" | "someone-moving"),
+            Kind::Motion => matches!(prop, "motion-state" | "motion-detected" | "motion"),
+            Kind::Humidity => prop == "relative-humidity",
+            Kind::Battery => prop == "battery-level",
+            Kind::Brightness => service == "light" && prop == "brightness",
+            Kind::ColorTemperature => service == "light" && prop == "color-temperature",
+            Kind::Temperature => prop == "temperature",
+            Kind::Event => false,
+        };
+        let access = |v: &str| {
+            p["access"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|a| a == v))
+        };
+        let typed = match self.kind {
+            Kind::Light | Kind::Switch | Kind::Mute => p["dtype"] == "bool",
+            Kind::Contact | Kind::Motion | Kind::Occupancy => {
+                matches!(p["dtype"].as_str(), Some("bool" | "uint8" | "int8"))
+            }
+            _ => matches!(
                 p["dtype"].as_str(),
                 Some("float" | "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32")
-            )
-        {
+            ),
+        };
+        if !permitted || !typed || !access("read") || (self.writable && !access("write")) {
             return Err(PORT);
+        }
+        if let Some(values) = self.levels {
+            let r = &p["range"];
+            let (lo, hi, step) = (
+                r["min"].as_u64().ok_or(PORT)?,
+                r["max"].as_u64().ok_or(PORT)?,
+                r["step"].as_u64().filter(|s| *s > 0).ok_or(PORT)?,
+            );
+            if !values
+                .into_iter()
+                .map(u64::from)
+                .all(|v| (lo..=hi).contains(&v) && (v - lo).is_multiple_of(step))
+            {
+                return Err(PORT);
+            }
         }
         Ok(())
     }
@@ -198,5 +253,18 @@ impl Operations {
         )?;
         b.contract(&ctx, &graph, &vars)?;
         self.check_bridge_session(active)
+    }
+}
+impl Binding {
+    pub(super) fn draft(&self, d: &Value, ctx: &Context) -> Result<String> {
+        self.check_model(d)?;
+        let cards = self.template(ctx)?;
+        if validation::capabilities(&cards, &ctx.devices)
+            .iter()
+            .any(|i| !i.warning)
+        {
+            return Err(PORT);
+        }
+        self.grammar()
     }
 }

@@ -12,6 +12,7 @@ mod profile;
 mod quiet;
 mod relay_guard;
 mod returns;
+mod setup;
 mod viewers;
 mod vision;
 mod wifi_guard;
@@ -70,6 +71,31 @@ fn main() -> ExitCode {
     if args.is_empty() && profile::is_alias() {
         args.push("--help".into());
     }
+
+    if !args.iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
+        && (args.first().is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "setup"
+                    | "discover"
+                    | "login"
+                    | "upgrade"
+                    | "rollback"
+                    | "agent"
+                    | "skill"
+                    | "demo"
+            )
+        }) || (args.first().is_some_and(|v| v == "doctor")
+            && args.iter().any(|v| v == "--local")))
+    {
+        return match setup::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(s) => {
+                eprintln!("{s}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [verb, rest @ ..] = args.as_slice()
         && verb == "enroll"
     {
@@ -85,6 +111,18 @@ fn main() -> ExitCode {
         return local_check::run();
     }
     let json = args.iter().any(|a| a == "--json");
+    if cli::workbench::handles(&args) {
+        return match tokio::runtime::Runtime::new().and_then(|r| {
+            r.block_on(cli::workbench::run(&args))
+                .map_err(std::io::Error::other)
+        }) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(json, "", Some(&e)),
+        };
+    }
     match config::parse(&args, |key| std::env::var(key).ok()) {
         Err(reason) => return report_error(json, reason, None),
         Ok(Command::Version) if json => println!(

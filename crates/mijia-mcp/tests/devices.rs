@@ -177,3 +177,53 @@ async fn unverified_hub_cannot_persist_or_enumerate_another_hubs_preferences() {
     );
     assert!(peer.writes().is_empty());
 }
+#[tokio::test]
+async fn previews_never_commit_or_consume_drafts() {
+    let (ops, peer) = support::isolated(true);
+    let ops = ops.as_ref();
+    invoke(ops, "mijia_auth", json!({"passcode":"0".repeat(6)})).await;
+    let data = invoke(ops, "mijia_get_graphs", json!({"response_format":"json"})).await;
+    let id = &data["graphs"][0]["id"];
+    let g = invoke(
+        ops,
+        "mijia_get_graph",
+        json!({"id":id,"detail":"full","format":"json"}),
+    )
+    .await;
+    let draft = invoke(ops, "mijia_graph_draft_begin", json!({"name":"draft"})).await;
+    let draft = &draft["draftId"];
+    let nodes = json!([mijia_rules::nodes::lookup("onLoad")
+        .unwrap()
+        .template("init")]);
+    invoke(
+        ops,
+        "mijia_graph_draft_append",
+        json!({"draftId":draft,"nodes":nodes}),
+    )
+    .await;
+    for (tool, mut arg) in [
+        (
+            "mijia_create_graph",
+            json!({"name":"preview","nodes":nodes}),
+        ),
+        (
+            "mijia_update_graph",
+            json!({"id":id,"baseHash":g["hash"],"name":"renamed"}),
+        ),
+        (
+            "mijia_toggle_graph",
+            json!({"id":id,"baseHash":g["hash"],"enable":false}),
+        ),
+        ("mijia_delete_graph", json!({"id":id,"baseHash":g["hash"]})),
+        ("mijia_graph_draft_commit", json!({"draftId":draft})),
+    ] {
+        arg["dryRun"] = json!(true);
+        let out = invoke(ops, tool, arg).await;
+        assert_eq!(out["dryRun"], true);
+        assert!(peer.writes().is_empty());
+    }
+    assert_eq!(
+        invoke(ops, "mijia_graph_draft_status", json!({"draftId":draft})).await["nodeCount"],
+        1
+    );
+}

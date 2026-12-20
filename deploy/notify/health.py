@@ -26,6 +26,7 @@ LABELS = {
     "temperature_stale": "温度数据过期",
     "cooling_weak": "制冷效果需核对",
     "device_offline": "设备持续离线",
+    "low_battery": "设备电量低于 20%",
     "archive": "历史记录异常",
     "automation": "本地自动化异常",
     "other": "其他检查异常",
@@ -35,8 +36,53 @@ STATE = "health.json"
 TEST = ("米家通知测试", "已提交一条健康检查测试通知，未执行设备操作。", "fnos-ok")
 
 
-def issues(raw, now):
-    """Return bounded local issue codes and the urgent certificate flag."""
+def count(value):
+    # In particular, neither JSON booleans nor user-provided text are counts.
+    return type(value) is int and 0 <= value <= 100000
+
+
+def evidence(report, codes):
+    """Extract bounded counts. Positive evidence can survive incomplete coverage."""
+    unknown = set()
+    notes = {}
+    battery = report.get("battery")
+    unknown.add("low_battery")
+    if isinstance(battery, dict) and battery.get("belowPercent") == 20:
+        expected, observed, low = (battery.get(k) for k in ("expected", "observed", "low"))
+        if all(map(count, (expected, observed, low))) and low <= observed <= expected:
+            if low:
+                codes.add("low_battery")
+                notes["low_battery"] = f"检测到 {low} 台低电量设备"
+            if (expected == observed and observed > 0 and battery.get("complete") is True
+                    and "hub_offline" not in codes):
+                unknown.discard("low_battery")
+
+    offline = report.get("offline")
+    if "offline" in report or "geekConnected" in report or "hub_offline" in codes:
+        unknown.add("device_offline")
+    if isinstance(offline, dict):
+        n = offline.get("count")
+        if count(n):
+            if n:
+                codes.add("device_offline")
+                affected = offline.get("affectedEnabledRules")
+                text = f"检测到 {n} 台设备离线"
+                if count(affected) and (affected or offline.get("rulesComplete") is True):
+                    prefix = "" if offline.get("rulesComplete") is True else "至少"
+                    text += f"，涉及{prefix} {affected} 条已启用规则"
+                notes["device_offline"] = text
+            if (offline.get("complete") is True and "hub_offline" not in codes
+                    and report.get("geekConnected") is True):
+                unknown.discard("device_offline")
+    if "hub_offline" in codes or report.get("thermometers", []) is None:
+        unknown.add("temperature_stale")
+    if "vrf_unavailable" in codes or not report.get("vrf"):
+        unknown.update(("vrf_fault", "cooling_weak"))
+    return unknown - codes, notes
+
+
+def sample(raw, now):
+    """Return issue codes, escalation flag, unknown categories and safe notes."""
     try:
         if not raw or len(raw) > MAX_BYTES:
             raise ValueError()
@@ -58,16 +104,23 @@ def issues(raw, now):
                 result.add("cert_due")
         if urgent:
             result.add("certificate")
-        return result, urgent
+        unknown, notes = evidence(report, result)
+        if type(remaining) is not int:
+            unknown.update({"certificate", "cert_week", "cert_due"} - result)
+        return result, urgent, unknown, notes
     except (KeyError, ValueError, RecursionError):
-        return {"unreadable"}, False
+        return {"unreadable"}, False, set(), {}
+
+
+def issues(raw, now):
+    return sample(raw, now)[:2]
 
 
 def empty():
     return {"version": 1, "at": 0, "lastPush": 0, "streaks": {}, "reported": [], "escalated": False}
 
 
-def advance(state, current, urgent, now):
+def advance(state, current, urgent, now, unknown=(), notes=None):
     """Calculate one tick. Commit success only after the local sender accepts."""
     prior = set(state["reported"])
     elapsed = now - state["at"]
@@ -79,7 +132,7 @@ def advance(state, current, urgent, now):
     state["at"] = now
     for code in LABELS:
         # No data cannot prove an existing alarm recovered.
-        if "unreadable" in current and code != "unreadable":
+        if code in unknown or ("unreadable" in current and code != "unreadable"):
             streaks.pop(code, None)
             continue
         previous = streaks.get(code, 0)
@@ -106,6 +159,8 @@ def advance(state, current, urgent, now):
     if new:
         shown = new - ({"cert_week"} if "cert_due" in new else set())
         body.append("、".join(LABELS[k] for k in LABELS if k in shown))
+        if notes:
+            body.extend(notes[k] for k in LABELS if k in shown and k in notes)
     if recovered:
         body.append("已解除的告警 " + "、".join(LABELS[k] for k in LABELS if k in recovered))
     if reported:
@@ -136,8 +191,8 @@ def send(sender, notice):
 
 
 def tick(state, raw, now, sender, dry_run=False):
-    current, urgent = issues(raw, now)
-    action = advance(state, current, urgent, now)
+    current, urgent, unknown, notes = sample(raw, now)
+    action = advance(state, current, urgent, now, unknown, notes)
     if not action:
         return "quiet"
     if dry_run:

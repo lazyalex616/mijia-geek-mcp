@@ -36,6 +36,7 @@ fn policy(kind: Kind) -> Value {
         }
         Kind::Temperature => row["piid"] = json!(1001),
         Kind::Event => row["eiid"] = json!(1012),
+        _ => unreachable!(),
     }
     json!({"hub_did":"42","bindings":[row]})
 }
@@ -584,4 +585,25 @@ async fn zero_after_interruption_must_not_accept_a_stale_ack() {
     assert_eq!(res["items"][0]["status"], "uncertain");
     assert!(!f.peer.current.load(Relaxed));
     assert_eq!(*f.peer.writes.lock().unwrap(), ["readReq"]);
+}
+#[test]
+fn fixed_numeric_presets_cannot_be_extended_by_clients() {
+    let mut raw = definition();
+    raw["services"][0]["properties"][0] = json!({"iid":1,"type":"urn:miot-spec-v2:property:brightness:123","format":"uint8","access":["read","write"],"value-range":[1,100,1]});
+    let mut d = Value::Object(mijia_service::inventory::normalize(&raw).unwrap());
+    d["did"] = json!("fixture1");
+    d["urn"] = json!(URN);
+    let mut out = bridge_template(&d, "brightness", 2, 1, true, Some([60, 15])).unwrap();
+    assert!(out["template"].as_str().unwrap().contains("= 60 ->"));
+    assert!(bridge_template(&d, "brightness", 2, 1, true, Some([101, 15])).is_err());
+    assert!(bridge_template(&d, "volume", 2, 1, true, Some([30, 15])).is_err());
+    out["binding"]["hash"] = json!("0123456789abcdef");
+    out["binding"]["graph"] = json!("demo");
+    let cfg = parse(&json!({"hub_did":"42","bindings":[out["binding"]]}));
+    let b = &cfg.bindings[0];
+    assert_eq!(b.command(&json!(60)).unwrap(), "on");
+    assert_eq!(b.command(&json!(15)).unwrap(), "off");
+    for attempt in [json!(true), json!(35), json!("60")] {
+        assert!(b.command(&attempt).is_err());
+    }
 }

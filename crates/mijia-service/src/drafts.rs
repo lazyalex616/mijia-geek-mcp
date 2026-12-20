@@ -242,6 +242,15 @@ impl Drafts {
         Ok(id)
     }
 
+    pub async fn preview(&self, id: Uuid) -> Result<Draft> {
+        let state = self.state.read(Document::Drafts).await?;
+        let draft = load(&state, &id.to_string(), self.clock.millis())?;
+        if draft.status != Status::Building || draft.confirm_only || draft.graph_id.is_some() {
+            return Err(Error::Conflict("draft already reserved or committed"));
+        }
+        Ok(draft)
+    }
+
     pub async fn status(&self, id: Uuid) -> Result<Value> {
         let state = self.state.read(Document::Drafts).await?;
         Ok(load(&state, &id.to_string(), self.clock.millis())?.summary(id))

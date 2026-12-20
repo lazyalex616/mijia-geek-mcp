@@ -39,6 +39,52 @@ class Notifications(unittest.TestCase):
             data["nativeHub"]["certificateWarning"] = level
             self.assertEqual(health.issues(json.dumps(data).encode(), DAY), (expected, False))
 
+    def report(self, offset, battery=None, offline=None, connected=True, codes=()):
+        now = DAY + offset
+        report = json.loads(sample(now, codes))
+        report.update(battery=battery, offline=offline, geekConnected=connected)
+        return health.tick(self.state, json.dumps(report).encode(), now, Path("/synthetic"))
+
+    def test_partial_battery_data_warns_but_never_clears(self):
+        partial = dict(expected=5, observed=3, low=1, belowPercent=20, complete=False)
+        for offset in [0, 300, 600]:
+            observed = self.report(offset, partial)
+        self.assertEqual(observed, "pushed")
+        self.assertIn("1 台低电量设备", str(self.runner.call_args))
+        self.assertEqual(self.state["reported"], ["low_battery"])
+        for idx, b in enumerate([None, {}, dict(partial, low=0),
+                                 dict(partial, observed=False, low=0, complete=True),
+                                 dict(partial, observed=0, expected=0, low=0, complete=True)]):
+            self.assertEqual(self.report(900 + idx*300, b), "quiet")
+        good = dict(partial, observed=5, low=0, complete=True)
+        self.assertEqual(self.report(2400, good), "quiet")
+        self.assertEqual(self.report(2700, good), "pushed")
+        self.assertEqual(self.state["reported"], [])
+
+    def test_offline_impact_and_unknown_are_redacted(self):
+        lost = dict(count=2, complete=True, affectedEnabledRules=4, rulesComplete=True)
+        for offset in [0, 300, 600]:
+            result = self.report(offset, offline=lost)
+        self.assertEqual(result, "pushed")
+        self.assertIn("涉及 4 条已启用规则", str(self.runner.call_args))
+        self.assertNotIn("DO_NOT_SHARE", str(self.runner.call_args))
+        self.assertNotIn("DO_NOT_SHARE", str(self.state))
+        ok = dict(lost, count=0, affectedEnabledRules=0)
+        for offset in [900, 1200, 1500]:
+            self.assertEqual(self.report(offset, offline=ok, connected=False), "quiet")
+        self.assertEqual(self.report(1800, offline=ok), "quiet")
+        self.assertEqual(self.report(2100, offline=dict(ok, complete=False)), "quiet")
+        self.assertEqual(self.report(2400, offline=ok), "quiet")
+        self.assertEqual(self.report(2700, offline=ok), "pushed")
+        self.assertEqual(self.state["reported"], [])
+
+    def test_bad_counts_are_not_forwarded(self):
+        for offset in [0, 300, 600]:
+            result = self.report(offset, offline=dict(count=1, affectedEnabledRules="DO_NOT_SHARE"))
+        self.assertEqual(result, "pushed")
+        self.assertNotIn("DO_NOT_SHARE", str(self.runner.call_args))
+        self.assertNotIn("涉及", str(self.runner.call_args))
+
     def test_aggregate_debounce_and_recovery(self):
         bad = ("hub_offline", "device_offline", "automation")
         self.assertEqual(self.step(DAY, *bad), "quiet")

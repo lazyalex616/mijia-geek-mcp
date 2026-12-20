@@ -1,6 +1,7 @@
 //! A short-lived client of the existing server. Never start a gateway session here.
 mod analyze;
 mod climate;
+mod conflict;
 mod control;
 pub(crate) mod discover;
 mod display;
@@ -8,6 +9,7 @@ mod home;
 mod scenario;
 #[cfg(test)]
 mod tests;
+pub(crate) mod workbench;
 
 use mijia_mcp::client::{Client, Tools};
 use mijia_service::{Error, Result};
@@ -183,10 +185,35 @@ impl Command {
                         )?),
                     )
                 }
+                "--expired-cert" if verb == "diagnose" => ("expiredCert", json!(true)),
+                "--evidence"
+                    if verb == "automation" && rest.first().is_some_and(|v| v == "conflicts") =>
+                {
+                    ("evidence", json!(true))
+                }
+                "--days" if verb == "room" && rest.first().is_some_and(|v| v == "environment") => {
+                    let days = number(next()?, 90)?;
+                    if !matches!(days, 7 | 30 | 90) {
+                        return Err("expected 7, 30 or 90 days");
+                    }
+                    ("minutes", json!(days * 1440))
+                }
                 "--days" if ac_history || matches!(verb, "history" | "stats") => {
                     ("minutes", json!(number(next()?, 365)? * 1440))
                 }
-                "--limit" if ac_history || matches!(verb, "history" | "trace" | "watch") => {
+                "--bucket" if verb == "history" => {
+                    let unit = next()?;
+                    if !matches!(unit, "hour" | "day" | "month") {
+                        return Err("expected hour/day/month");
+                    }
+                    ("bucket", json!(unit))
+                }
+                "--limit"
+                    if ac_history
+                        || matches!(verb, "history" | "trace" | "watch")
+                        || (verb == "automation"
+                            && rest.first().is_some_and(|v| v == "replay")) =>
+                {
                     ("limit", json!(number(next()?, 500)?))
                 }
                 "--issues" if verb == "snapshot" => ("onlyIssues", json!(true)),
@@ -248,7 +275,9 @@ impl Command {
                 args["did"] = json!(device);
                 Task::History(props.first().map(|v| v.to_string()))
             }
-            ("trace", [rule]) => Task::Trace(rule.to_string()),
+            ("trace", [rule]) | ("automation", ["replay", rule]) if execute.is_none() => {
+                Task::Trace(rule.to_string())
+            }
             ("ac", ["history" | "stats", device]) if ac_history && execute.is_none() => {
                 args["device"] = json!(device);
                 args["section"] = json!("acHistory");
@@ -287,7 +316,10 @@ impl Command {
                     cmd["value"] = match *v {
                         "开" | "on" | "true" => json!(true),
                         "关" | "off" | "false" => json!(false),
-                        _ => return Err("expected on/off"),
+                        _ => json!(
+                            v.parse::<u32>()
+                                .map_err(|_| "expected on/off or an authorized numeric preset")?
+                        ),
                     };
                 }
                 args = json!({"bridge":cmd,"execute":execute.unwrap_or(false)});
@@ -324,8 +356,9 @@ impl Command {
                 Task::Mixed
             }
             ("ac", ["comfort"] | ["comfort", _])
-            | ("room", ["status"] | ["status", _])
-            | ("automation", ["conflicts"] | ["replay", _])
+            | ("room", ["status" | "environment"] | ["status" | "environment", _])
+            | ("health", ["report"])
+            | ("automation", ["conflicts"])
             | ("routes", [] | [_])
             | ("diagnose", [])
             | ("backup", [_])

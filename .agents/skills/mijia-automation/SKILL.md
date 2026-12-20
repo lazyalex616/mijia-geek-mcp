@@ -3,7 +3,7 @@ name: mijia-automation
 description: 米家、海尔中央空调、VRF、多联机、中枢、智能家居、设备控制、房间灯光、历史状态、极客版自动化、场景、变量、故障与摄像机。优先使用本机 mijia CLI，复用现有服务。
 metadata:
   author: oh-my-sage
-  version: "0.8.4"
+  version: "0.9.0"
 ---
 
 # 米家
@@ -17,6 +17,7 @@ metadata:
 
 | 任务 | 按需读取 |
 |---|---|
+| 模拟、排障、批量修改、设备迁移、模板、历史版本 | [0.9 工作流](references/operations-09.md) |
 | 自然语言编辑、预检、备用通道、场景 | [本地工具](references/operations-08.md) |
 | 断网、续签、联动、事件、告警 | [本地运行](references/local-operations.md) |
 | 空调、调温、模式、风速、VRF | [中央空调](references/climate.md) |

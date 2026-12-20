@@ -37,7 +37,7 @@ readDone vset $R.readAck = "{{$R.readReq}}"
 ```
 
 A writable light requires the same three cards and exactly six more, below.
-Only a boolean `light/on` property is eligible. Grant `writable` explicitly
+This example uses a boolean `light/on` property. Grant `writable` explicitly
 in the private policy only after verifying the physical target.
 
 ```text
@@ -133,3 +133,12 @@ review and re-enroll separately.
 For rollback remove the optional policy setting and mount, then restore
 the prior image. Keep previously active rules and the credential mounts
 unchanged. Review any new bridge rule before retiring it.
+## Additional port templates in 0.9
+
+Use `mijia bridge template KIND DEVICE SIID IID` with a verified local model. The result contains a rule body, required variables and a deliberately incomplete policy entry. No graph is created, device command sent or permission granted. An event uses EIId. Other kinds use PIId.
+
+- light, switch and mute accept `--writable` for their corresponding boolean properties. Verify each wall channel separately. A socket does not inherit a switch permission.
+- brightness, color_temperature and volume accept `--levels HIGH LOW`, for example `mijia bridge template brightness Desk 2 2 --levels 60 15`. Both literals must match the model range and step. Volume is bounded to 40. The two existing request and acknowledgement pairs select only these two constants. The private policy keeps the ordered pair in levels. Clients use `mijia bridge set NAME 15` to preview the lower level. A boolean command does not authorize an arbitrary number.
+- temperature, humidity, battery, contact, motion and occupancy are read-only. An event template records a timestamp. Check enum meanings on the actual model. Do not infer occupancy from a stale contact, or treat missing events as proof of inactivity.
+
+Confirm the graph ID, hash and all ports before provisioning. Inspect with `bridge status`. Review any drift before making changes. Never send a second control because the first route timed out.

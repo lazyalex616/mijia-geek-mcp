@@ -3,6 +3,7 @@ pub mod alignment;
 mod automation;
 pub use automation::lint_automation;
 mod bridge;
+pub use bridge::bridge_template;
 mod climate_stats;
 mod display;
 mod local;
@@ -82,6 +83,17 @@ pub fn gateway_url(input: &str) -> Result<String> {
     mijia_service::gateway_url::parse(input).map(|(address, _)| address)
 }
 
+fn bind_hub(value: &mut Value, hub: &dyn mijia_service::ports::Hub) {
+    if let Some(key) = hub.identity() {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(64);
+        for byte in key.0 {
+            let _ = write!(s, "{byte:02x}");
+        }
+        value["hubKey"] = json!(s);
+    }
+}
+
 async fn status(connections: &dyn Connections, verify: bool) -> Value {
     let lease = connections.active().filter(|l| l.hub.is_connected());
     if !verify {
@@ -100,6 +112,9 @@ async fn status(connections: &dyn Connections, verify: bool) -> Value {
         )
         .await;
     let mut value = json!({"connected":lease.hub.is_connected(),"responsive":result.is_ok(),"latencyMs":now.elapsed().as_millis()});
+    if result.is_ok() && lease.hub.is_connected() {
+        bind_hub(&mut value, lease.hub.as_ref());
+    }
     if let Err(error) = result {
         value["error"] = json!(error.to_string());
     }

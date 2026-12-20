@@ -16,6 +16,16 @@ pub(super) struct Policy {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Light,
+    Switch,
+    Mute,
+    Contact,
+    Occupancy,
+    Motion,
+    Humidity,
+    Battery,
+    Brightness,
+    ColorTemperature,
+    Volume,
     Temperature,
     Event,
 }
@@ -33,6 +43,8 @@ pub(super) struct Binding {
     pub eiid: Option<u32>,
     #[serde(default)]
     pub writable: bool,
+    #[serde(default)]
+    pub levels: Option<[u32; 2]>,
 }
 
 const LIMIT: u64 = 65536;
@@ -70,7 +82,7 @@ impl Policy {
                         .all(|c| c.is_ascii_alphanumeric() || b".:-_".contains(&c))
                     && b.siid != 0
                     && ports.insert((&b.did, b.siid, b.piid, b.eiid))
-                    && (!b.writable || b.kind == Kind::Light)
+                    && b.valid_grant()
                     && match b.kind {
                         Kind::Event => b.piid.is_none() && b.eiid.is_some_and(|n| n > 0),
                         _ => b.eiid.is_none() && b.piid.is_some_and(|n| n > 0),

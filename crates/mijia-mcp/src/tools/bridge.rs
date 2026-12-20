@@ -59,12 +59,25 @@ fn number(raw: &Value) -> Result<u64> {
 
 fn scalar(kind: Kind, raw: Value) -> Result<Value> {
     match kind {
-        Kind::Light => match (raw.as_bool(), raw.as_f64()) {
+        Kind::Light | Kind::Switch | Kind::Mute => match (raw.as_bool(), raw.as_f64()) {
             (Some(b), _) => Ok(json!(b)),
             (_, Some(1.)) => Ok(json!(true)),
             (_, Some(0.)) => Ok(json!(false)),
             _ => Err(PROTOCOL),
         },
+        Kind::Contact | Kind::Motion | Kind::Occupancy
+            if raw.is_boolean() || raw.as_u64().is_some_and(|n| n <= 255) =>
+        {
+            Ok(raw)
+        }
+        Kind::Battery | Kind::Humidity | Kind::Brightness | Kind::Volume
+            if raw.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)) =>
+        {
+            Ok(raw)
+        }
+        Kind::ColorTemperature if raw.as_u64().is_some_and(|n| (1000..=15000).contains(&n)) => {
+            Ok(raw)
+        }
         Kind::Temperature if raw.as_f64().is_some_and(|t| (-100.0..=150.0).contains(&t)) => Ok(raw),
         _ => Err(PROTOCOL),
     }
@@ -161,7 +174,7 @@ impl Binding {
         Ok(value)
     }
     fn summary(&self) -> Value {
-        json!({"name":self.name,"kind":self.kind,"writable":self.writable,"transport":VIA,"localOnly":true})
+        json!({"name":self.name,"kind":self.kind,"levels":self.levels,"writable":self.writable,"transport":VIA,"localOnly":true})
     }
     async fn inspect(&self, ops: &Operations, session: &Arc<Connected>) -> Result<Value> {
         ops.check_bridge_binding(session, self).await?;
@@ -268,7 +281,7 @@ impl Binding {
         &self,
         ops: &Operations,
         session: &Arc<Connected>,
-        target: Option<bool>,
+        target: Option<&Value>,
         row: &mut Value,
     ) -> Result<&'static str> {
         let (t, actual) = self.refresh(ops, session).await?;
@@ -279,14 +292,14 @@ impl Binding {
             return Ok("sampled");
         };
         row["before"] = actual.clone();
-        if actual == set {
+        if mijia_rules::same_value(&actual, set) {
             return Ok("unchanged");
         }
         // The preflight sample is never evidence of a sent command's outcome.
         row["actual"] = Value::Null;
         row["readbackTransport"] = Value::Null;
         row["observedAt"] = Value::Null;
-        let cmd = if set { "on" } else { "off" };
+        let cmd = self.command(set)?;
         let stamp = self.pulse(ops, session, cmd).await?;
         row["acknowledgedAt"] = json!(stamp);
         sleep(Duration::from_millis(350)).await;
@@ -298,7 +311,7 @@ impl Binding {
         row["observedAt"] = json!(at);
         row["actual"] = readback.clone();
         row["readbackTransport"] = json!(VIA);
-        Ok(if readback == set {
+        Ok(if mijia_rules::same_value(&readback, set) {
             "verified"
         } else {
             "mismatch"
@@ -386,7 +399,7 @@ impl Operations {
         };
         let target = match (request["op"].as_str(), request.get("value")) {
             (Some("refresh" | "reset"), None) => None,
-            (Some("set"), Some(Value::Bool(v))) => Some(*v),
+            (Some("set"), Some(v)) if v.is_boolean() || v.is_u64() => Some(v),
             _ => return Err(BAD),
         };
         let _guard = self
@@ -407,6 +420,9 @@ impl Operations {
             .ok_or(BAD)?;
         if b.kind == Kind::Event || target.is_some() && !b.writable {
             return Err(Error::NotSent("no Geek bridge grant"));
+        }
+        if let Some(v) = target {
+            b.command(v)?;
         }
         let session = self.connected()?;
         self.check_bridge_binding(&session, b).await?;
@@ -454,4 +470,66 @@ impl Operations {
             json!({"transport":VIA,"localOnly":true,"execute":execute,"count":1,"items":[row],"complete":complete}),
         )
     }
+}
+impl Binding {
+    fn valid_grant(&self) -> bool {
+        if !self.writable {
+            return self.levels.is_none();
+        }
+        match self.kind {
+            Kind::Light | Kind::Switch | Kind::Mute => self.levels.is_none(),
+            Kind::Brightness | Kind::ColorTemperature | Kind::Volume => {
+                self.levels.is_some_and(|[a, b]| {
+                    let bounds = match self.kind {
+                        Kind::Brightness => 1..=100,
+                        Kind::ColorTemperature => 1000..=15000,
+                        _ => 0..=40,
+                    };
+                    a > b && bounds.contains(&a) && bounds.contains(&b)
+                })
+            }
+            _ => false,
+        }
+    }
+    fn command(&self, v: &Value) -> Result<&'static str> {
+        if self.writable && self.valid_grant() {
+            if let Some([hi, lo]) = self.levels {
+                if *v == hi {
+                    return Ok("on");
+                }
+                if *v == lo {
+                    return Ok("off");
+                }
+            } else if let Some(b) = v.as_bool() {
+                return Ok(if b { "on" } else { "off" });
+            }
+        }
+        Err(Error::NotSent("not an authorized Geek preset"))
+    }
+}
+/// Explicit offline plan. Does not generate a valid grant for an existing graph.
+pub fn bridge_template(
+    device: &Value,
+    kind: &str,
+    siid: u32,
+    iid: u32,
+    write: bool,
+    levels: Option<[u32; 2]>,
+) -> Result<Value> {
+    let did = device["did"].as_str().ok_or(BAD)?;
+    let mut proposal = json!({"name":"Preview","kind":kind,"siid":siid,"did":did,"writable":write,"levels":levels,
+        "graph":"preview","hash":"0000000000000000"});
+    proposal[if kind == "event" { "eiid" } else { "piid" }] = json!(iid);
+    let data = json!({"hub_did":"0","bindings":[proposal]}).to_string();
+    let policy = Policy::parse(data.as_bytes(), "0")?;
+    let b = &policy.bindings[0];
+    let mut ctx = mijia_rules::text::Context::empty(b.graph.scope());
+    ctx.devices.insert(did.into(), device.clone());
+    let text = b.draft(device, &ctx)?;
+    proposal["graph"] = Value::Null;
+    proposal["hash"] = Value::Null;
+    Ok(
+        json!({"template":text,"binding":proposal,"execute":false,"localOnly":true,"variables":b.variables().map(|id|json!({"id":id,"scope":"$R","type":"number","initial":0})).collect::<Vec<_>>(),
+        "next":"Review the dedicated graph. Pin its real ID and verified content hash in the private policy. Never retry a missing receipt."}),
+    )
 }

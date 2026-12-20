@@ -444,6 +444,12 @@ impl Plan {
     pub fn preview(&self) -> Value {
         let mut value = self.receipt.clone();
         value["message"] = json!("预览，未写入");
+        value["wouldCreateVariables"] = json!(
+            self.create
+                .iter()
+                .map(|v| json!({"id":v["id"],"scope":v["scope"],"type":v["type"]}))
+                .collect::<Vec<_>>()
+        );
         value["createdVariables"] = json!([]);
         if let Some(map) = value.as_object_mut() {
             map.shift_remove("text");

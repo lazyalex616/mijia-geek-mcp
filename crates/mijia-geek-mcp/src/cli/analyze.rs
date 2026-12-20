@@ -1,5 +1,7 @@
 //! Restore material stays on the invoking machine and never contains a gateway
 //! credential, the private policy, or a command to apply changes.
+mod evidence;
+use super::conflict::inspect;
 use super::{Error, Result, Tools, Value, home, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +11,7 @@ use std::{
 const BAD: Error = Error::Protocol("incomplete rule export");
 const FILE: Error = Error::Storage("private snapshot file, use an unused filename");
 const MAX: usize = 32 * 1024 * 1024;
-async fn graphs(client: &dyn Tools) -> Result<Value> {
+pub(super) async fn graphs(client: &dyn Tools) -> Result<Value> {
     let listing = client
         .call("mijia_get_graphs", json!({"response_format":"json"}))
         .await?;
@@ -18,6 +20,7 @@ async fn graphs(client: &dyn Tools) -> Result<Value> {
         return Err(BAD);
     }
     let mut out = json!({});
+    let mut hub = None;
     for d in entries {
         let name = d["name"].as_str().ok_or(BAD)?.trim();
         if name.to_ascii_uppercase().ends_with("BAK") || name.ends_with("备份") {
@@ -33,13 +36,20 @@ async fn graphs(client: &dyn Tools) -> Result<Value> {
                 json!({"id":id,"detail":"full","format":"json"}),
             )
             .await?;
-        if v["graph"]["id"] != id
+        if v["truncated"] == true
+            || v["graph"]["id"] != id
             || v["graph"]["cfg"]["enable"] != d["enable"]
             || !v["graph"]["nodes"].is_array()
             || !v["hash"].is_string()
             || !v["layoutHash"].is_string()
         {
             return Err(BAD);
+        }
+        if let Some(key) = v.get("hubKey") {
+            if hub.as_ref().is_some_and(|prev| prev != key) {
+                return Err(Error::Replaced);
+            }
+            hub = Some(key.clone());
         }
         v["name"] = json!(name);
         out[id] = v;
@@ -54,25 +64,46 @@ fn var_defs(input: &Value) -> Result<Value> {
     let mut result = json!({});
     for r in rows {
         let id = r["id"].as_str().ok_or(BAD)?;
-        result[id] = json!({"type":r["type"],"name":r["name"],"scope":r["scope"]});
+        if result.get(id).is_some() {
+            return Err(BAD);
+        }
+        result[id] = json!({"type":r["type"],"name":r["userData"]["name"].as_str().or_else(||r["name"].as_str()),"scope":r["scope"]});
     }
     Ok(result)
 }
-pub(super) async fn backup(client: &dyn Tools, path: &Path) -> Result<Value> {
-    if path.try_exists().map_err(|_| FILE)? {
-        return Err(FILE);
+fn valid_hub(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+async fn verified_hub(client: &dyn Tools) -> Result<String> {
+    let status = client.call("mijia_status", json!({"verify":true})).await?;
+    if status["responsive"] != true || status["connected"] != true {
+        return Err(Error::Disconnected);
     }
-    let rules = graphs(client).await?;
+    status["hubKey"]
+        .as_str()
+        .filter(|k| valid_hub(k))
+        .map(str::to_owned)
+        .ok_or(BAD)
+}
+async fn definitions(client: &dyn Tools, rules: &Value) -> Result<Value> {
     let scopes = client
         .call(
             "mijia_call_api",
             json!({"method":"getVarScopeList","params":{}}),
         )
         .await?;
-    let available = scopes["result"]["scopes"]
+    let available = scopes["result"]
+        .get("scopes")
+        .unwrap_or(&scopes["result"])
         .as_array()
         .filter(|_| scopes["truncated"] != true)
         .ok_or(BAD)?;
+    if available
+        .iter()
+        .any(|s| s.as_str().is_none_or(|k| k.trim().is_empty()))
+    {
+        return Err(BAD);
+    }
     let mut defs = json!({});
     for scope in std::iter::once("global".to_owned()).chain(
         rules
@@ -92,7 +123,34 @@ pub(super) async fn backup(client: &dyn Tools, path: &Path) -> Result<Value> {
             .await?;
         defs[scope] = var_defs(&data)?;
     }
-    let mut out = json!({"format":"mijia-rules-v1","rules":rules,"variables":defs});
+    Ok(defs)
+}
+pub(super) async fn backup(client: &dyn Tools, path: &Path) -> Result<Value> {
+    if path.try_exists().map_err(|_| FILE)? {
+        return Err(FILE);
+    }
+    let hub = verified_hub(client).await?;
+    let rules = graphs(client).await?;
+    if !rules
+        .as_object()
+        .ok_or(BAD)?
+        .values()
+        .all(|g| g["hubKey"] == hub)
+    {
+        return Err(BAD);
+    }
+    let defs = definitions(client, &rules).await?;
+    let again = graphs(client).await?;
+    if !mijia_rules::same_value(&rules, &again)
+        || verified_hub(client).await? != hub
+        || !mijia_rules::same_value(&defs, &definitions(client, &again).await?)
+        || verified_hub(client).await? != hub
+    {
+        return Err(Error::Conflict(
+            "rules, variable definitions or hub changed during backup",
+        ));
+    }
+    let mut out = json!({"format":"mijia-rules-v1","hubKey":hub,"rules":rules,"variables":defs});
     let encoded = serde_json::to_vec(&out).map_err(|_| FILE)?;
     if encoded.len() > MAX {
         return Err(FILE);
@@ -124,7 +182,13 @@ fn open(p: &Value) -> Result<Value> {
         .read_to_end(&mut raw)
         .map_err(|_| FILE)?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| FILE)?;
-    if v["format"] != "mijia-rules-v1" || !v["variables"].is_object() || !v["rules"].is_object() {
+    if raw.len() > MAX
+        || v.get("hubKey")
+            .is_some_and(|k| k.as_str().is_none_or(|s| !valid_hub(s)))
+        || v["format"] != "mijia-rules-v1"
+        || !v["variables"].is_object()
+        || !v["rules"].is_object()
+    {
         return Err(FILE);
     }
     Ok(v)
@@ -132,163 +196,120 @@ fn open(p: &Value) -> Result<Value> {
 pub(super) fn diff(w: &Value) -> Result<Value> {
     let left = open(&w[1])?;
     let right = open(&w[2])?;
+    if left["hubKey"].is_string()
+        && right["hubKey"].is_string()
+        && left["hubKey"] != right["hubKey"]
+    {
+        return Err(Error::Conflict("backups from different hubs"));
+    }
     let a = left["rules"].as_object().ok_or(FILE)?;
     let b = right["rules"].as_object().ok_or(FILE)?;
     let mut items = vec![];
     for k in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
         let (l, r) = (&left["rules"][k], &right["rules"][k]);
-        if l != r {
-            items.push(json!({"id":k,"added":l.is_null(),"removed":r.is_null(),"logic":l["hash"]!=r["hash"],"layout":l["layoutHash"]!=r["layoutHash"],"renamed":l["name"]!=r["name"],"enabledChanged":l["graph"]["cfg"]["enable"]!=r["graph"]["cfg"]["enable"]}));
+        // 0.8 snapshots predate hubKey. An envelope change, output formatting
+        // or a last-opened timestamp does not constitute an automation edit.
+        let old = l["graph"]["nodes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let new = r["graph"]["nodes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if (!l.is_null() && !l["graph"]["nodes"].is_array())
+            || (!r.is_null() && !r["graph"]["nodes"].is_array())
+        {
+            return Err(FILE);
         }
-    }
-    Ok(json!({"changes":items,"variablesChanged":left["variables"]!=right["variables"]}))
-}
-fn inspect(rules: &Value) -> Value {
-    let mut writers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut revisions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut clocks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (id, r) in rules.as_object().into_iter().flatten() {
-        if r["graph"]["cfg"]["enable"] != true {
+        let changes = mijia_rules::diff::Changes::between(old, new).map_err(|_| BAD)?;
+        let renamed = l["name"] != r["name"];
+        let enabled = l["graph"]["cfg"]["enable"] != r["graph"]["cfg"]["enable"];
+        let logic = l["hash"] != r["hash"];
+        let layout = l["layoutHash"] != r["layoutHash"];
+        if !(changes.any() || renamed || enabled || logic || layout || l.is_null() != r.is_null()) {
             continue;
         }
-        let name = r["name"].as_str().unwrap_or(id);
-        if let Some(h) = r["hash"].as_str() {
-            revisions
-                .entry(h.into())
-                .or_default()
-                .push(name.to_string());
-        }
-        for n in r["graph"]["nodes"].as_array().into_iter().flatten() {
-            let p = &n["props"];
-            let var = || {
-                format!(
-                    "variable/{}/{}",
-                    p["scope"].as_str().unwrap_or(id),
-                    p["id"].as_str().unwrap_or("")
-                )
-            };
-            let key = match n["type"].as_str() {
-                Some("deviceOutput") if p.get("piid").is_some() => {
-                    format!("device/{}/{}/{}", p["did"], p["siid"], p["piid"])
-                }
-                Some("varSetNumber" | "varSetString" | "deviceInputSetVar" | "deviceGetSetVar") => {
-                    var()
-                }
-                Some("varChange") => {
-                    readers.entry(var()).or_default().insert(name.into());
-                    continue;
-                }
-                Some("alarmClock") => {
-                    clocks
-                        .entry(p.to_string())
-                        .or_default()
-                        .insert(name.to_string());
-                    continue;
-                }
-                _ => continue,
-            };
-            let constant = p["value"]
-                .as_bool()
-                .map(Value::Bool)
-                .or_else(|| p["value"].as_f64().map(|v| json!(v)));
-            writers
-                .entry(key)
-                .or_default()
-                .push(json!({"rule":name,"node":n["id"],"constant":constant}));
-        }
-    }
-    let mut alerts = vec![];
-    for r in rules
-        .as_object()
-        .into_iter()
-        .flat_map(|v| v.values())
-        .filter(|v| v["graph"]["cfg"]["enable"] == true)
-    {
-        for n in r["graph"]["nodes"].as_array().into_iter().flatten() {
-            let p = &n["props"];
-            if matches!(
-                n["type"].as_str(),
-                Some("deviceGet" | "varGet" | "varChange" | "deviceInput")
-            ) && p["operator"] == "between"
-                && p["v1"]
-                    .as_f64()
-                    .zip(p["v2"].as_f64())
-                    .is_some_and(|(lo, hi)| lo > hi)
-            {
-                alerts.push(json!({"type":"inverted_range","rule":r["name"],"node":n["id"]}));
-            }
-        }
-    }
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (address, rows) in writers {
-        let names = rows
+        let prior: BTreeMap<_, _> = old
             .iter()
-            .filter_map(|r| r["rule"].as_str())
+            .filter_map(|n| Some((n["id"].as_str()?, n)))
+            .collect();
+        let changed = changes
+            .changed
+            .iter()
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        if let Some(dest) = readers.get(&address) {
-            for n in &names {
-                edges
-                    .entry(n.to_string())
-                    .or_default()
-                    .extend(dest.iter().cloned());
+        let mut edits = vec![];
+        for card in new {
+            let id = card["id"].as_str().ok_or(BAD)?;
+            if !changed.contains(id) {
+                continue;
+            }
+            let previous = prior.get(id).ok_or(BAD)?;
+            let mut fields = json!({});
+            let keys = previous
+                .as_object()
+                .ok_or(BAD)?
+                .keys()
+                .chain(card.as_object().ok_or(BAD)?.keys())
+                .collect::<BTreeSet<_>>();
+            for field in keys {
+                let (mut a, mut b) = (previous[field].clone(), card[field].clone());
+                if field == "cfg" {
+                    for cfg in [&mut a, &mut b] {
+                        if let Some(obj) = cfg.as_object_mut() {
+                            obj.shift_remove("pos");
+                        }
+                    }
+                }
+                if !mijia_rules::same_value(&a, &b)
+                    || previous.get(field).is_none() != card.get(field).is_none()
+                {
+                    fields[field] = json!({"before":a,"after":b});
+                }
+            }
+            edits.push(json!({"id":id,"fields":fields}));
+        }
+        items.push(json!({"id":k,"cards":changes,"edits":edits,"added":l.is_null(),"removed":r.is_null(),"logic":logic,"layout":layout,"renamed":renamed,"enabledChanged":enabled}));
+    }
+    let mut variables = vec![];
+    let (l, r) = (&left["variables"], &right["variables"]);
+    for scope in l
+        .as_object()
+        .ok_or(FILE)?
+        .keys()
+        .chain(r.as_object().ok_or(FILE)?.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let defs = |d: &Value| {
+            d[scope]
+                .as_object()
+                .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        for key in defs(l).into_iter().chain(defs(r)).collect::<BTreeSet<_>>() {
+            if l[scope][&key] != r[scope][&key] {
+                variables.push(
+                    json!({"scope":scope,"id":key,"before":l[scope][&key],"after":r[scope][&key]}),
+                )
             }
         }
-        if names.len() > 1 {
-            let opposing = rows
-                .iter()
-                .filter(|i| !i["constant"].is_null())
-                .map(|i| i["constant"].to_string())
-                .collect::<BTreeSet<_>>()
-                .len()
-                > 1;
-            alerts.push(json!({"type":if opposing{"different_values"}else{"shared_target"},"target":address,"writers":rows}))
-        }
     }
-    for (from, next) in &edges {
-        for to in next {
-            if from <= to && edges.get(to).is_some_and(|e| e.contains(from)) {
-                alerts.push(json!({"type":"potential_feedback","rules":[from,to]}))
-            }
-        }
-    }
-    for names in revisions.values().filter(|v| v.len() > 1) {
-        alerts.push(json!({"type":"same_revision","rules":names}))
-    }
-    for names in clocks.values().filter(|v| v.len() > 1) {
-        alerts.push(json!({"type":"same_clock","rules":names}))
-    }
-    json!({"count":alerts.len(),"candidates":alerts,"staticOnly":true,"note":"Shared targets and possible cycles need review. Guard conditions can be exclusive."})
+    Ok(
+        json!({"changes":items,"variables":variables,"hubVerified":left["hubKey"].is_string()&&right["hubKey"]==left["hubKey"],"variablesChanged":left["variables"]!=right["variables"]}),
+    )
 }
-pub(super) async fn conflicts(client: &dyn Tools) -> Result<Value> {
+pub(super) async fn conflicts(client: &dyn Tools, evidence: bool) -> Result<Value> {
     let raw = graphs(client).await?;
     let mut out = inspect(&raw);
     out["scanned"] = json!(raw.as_object().ok_or(BAD)?.len());
+    if evidence {
+        evidence::annotate(client, &raw, &mut out).await?;
+    }
     out["local"] = home::status(client, json!({"section":"inspect","op":"conflicts"}))
         .await
         .unwrap_or(json!({"available":false}));
     Ok(out)
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn graph_analysis_is_static_and_ignores_disabled() {
-        let node = |v: bool, enabled: bool| json!({"graph":{"cfg":{"enable":enabled},"nodes":[{"type":"deviceOutput","props":{"did":"lamp","siid":2,"piid":1,"value":v}}]}});
-        let r = inspect(&json!({"a":node(true,true),"b":node(false,true),"c":node(false,false)}));
-        assert_eq!(r["count"], 1);
-        assert_eq!(r["candidates"][0]["type"], "different_values");
-        assert_eq!(r["candidates"][0]["writers"].as_array().unwrap().len(), 2);
-    }
-    #[test]
-    fn exported_definitions_have_no_live_values() {
-        assert!(
-            !var_defs(
-                &json!({"count":1,"variables":[{"id":"x","type":"string","value":"private"}]})
-            )
-            .unwrap()
-            .to_string()
-            .contains("private")
-        )
-    }
-}
+mod tests;

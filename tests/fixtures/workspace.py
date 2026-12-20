@@ -9,7 +9,7 @@ allowed = {
     "mijia-gateway": {"mijia-service"},
     "mijia-state": {"mijia-service", "mijia-rules"},
     "mijia-mcp": {"mijia-service", "mijia-rules"},
-    "mijia-geek-mcp": {"mijia-service", "mijia-state", "mijia-mcp", "mijia-gateway"},
+    "mijia-geek-mcp": {"mijia-rules", "mijia-service", "mijia-state", "mijia-mcp", "mijia-gateway"},
 }
 data = json.load(sys.stdin.buffer)
 packages = {p["name"]: p for p in data["packages"]}

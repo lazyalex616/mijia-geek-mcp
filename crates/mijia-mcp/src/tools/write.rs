@@ -107,6 +107,10 @@ impl Operations {
             "mijia_graph_draft_discard" => {
                 Ok(json!({"draftId":id,"discarded":self.drafts.discard(id).await?}))
             }
+            "mijia_graph_draft_commit" if args["dryRun"] == true => {
+                let d = self.drafts.preview(id).await?;
+                self.write("mijia_create_graph",json!({"name":d.name,"nodes":d.nodes,"enable":d.enable,"variables":d.variables,"dryRun":true})).await
+            }
             "mijia_graph_draft_commit" => {
                 self.connected()?
                     .writer
@@ -165,7 +169,14 @@ impl Operations {
             existing(name, id.clone(), args)?
         };
         let mut result = active.writer.execute(&intent, &ctx, preview).await?;
-        if !preview && verify && result["layout"].is_object() {
+        if name == "mijia_put_graph_text" {
+            super::bind_hub(&mut result, active.inventory.lease().hub.as_ref());
+        }
+        if preview {
+            result["dryRun"] = json!(true);
+            return Ok(result);
+        }
+        if verify && result["layout"].is_object() {
             let saved = query::graph(active.inventory.lease().hub.as_ref(), &id).await;
             if let Some(rev) = saved.ok().and_then(|g| g.revisions().ok()) {
                 result["layout"]["savedPositionsVerified"] =

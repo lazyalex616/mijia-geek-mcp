@@ -7,6 +7,7 @@ pub mod model;
 pub mod nodes;
 pub mod notes;
 pub mod revision;
+pub mod simulation;
 pub mod text;
 pub mod validation;
 pub use ids::{

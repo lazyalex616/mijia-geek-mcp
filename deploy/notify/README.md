@@ -2,7 +2,7 @@
 
 Run `health.py` on the Linux host with Python 3.9+ and the host's existing
 `homelab-notify` sender. The Rust service and image do not need Python or
-any notification credentials. The script reads one `mijia health --json`
+any notification credentials. The script reads one `mijia health report --json`
 report from standard input and exits. It never controls a device.
 
 ## Installation example
@@ -25,9 +25,11 @@ only stdout to the helper. A supervisor should log the exit status of each
 command without dumping the raw report.
 
 ```sh
-timeout 45s mijia health --json |
+timeout 45s mijia health report --json |
   python3 -I /usr/local/sbin/mijia-health.py --state-dir /var/lib/mijia-alerts
 ```
+
+Alternatively, keep `health.py` and `check.sh` together and schedule `bash /absolute/path/check.sh /absolute/path/mijia --state-dir /var/lib/mijia-alerts`. It feeds an empty CLI result to the helper on failure and reports both exit codes.
 
 - `--sender /absolute/path` defaults to `/usr/local/bin/homelab-notify`.
   The helper uses the sender's configured site, source `mijia-health`,
@@ -52,6 +54,16 @@ two clear samples. A sample less than three minutes after the last processed
 one is ignored and a gap over twelve minutes breaks the streak. A missing,
 malformed, oversized or stale report counts as an unavailable health check.
 Missing reports cannot clear previously reported device incidents.
+
+The detailed report reads local battery percentages and checks the Geek
+device list and enabled rules, excluding backups. A fresh value below 20%
+counts as low. Missing values, failed probes, an empty battery selection
+or incomplete coverage cannot clear this alert. Confirmed offline devices
+count towards the offline category even after a service restart. The
+notification can include the number of affected enabled rules, counting
+each rule once across offline devices. A missing rule scan leaves that
+impact unknown. An unavailable device list cannot clear a previous offline
+alert. Counters track categories across samples, not individual devices.
 
 Ordinary changes are grouped into one notification, at most once in fifteen
 minutes. They are suppressed between 23:00 and 08:00 Asia/Shanghai. A

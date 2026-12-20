@@ -112,7 +112,9 @@ impl Operations {
                 let ctx = active
                     .context(&id, "", if text { graph.nodes() } else { &[] })
                     .await?;
-                query::inspect(graph, args.clone(), ctx).await
+                let mut info = query::inspect(graph, args.clone(), ctx).await?;
+                super::bind_hub(&mut info, hub);
+                Ok(info)
             }
             "mijia_health_check" => {
                 let mut report = health::check(inventory, args, self.clock.millis()).await?;

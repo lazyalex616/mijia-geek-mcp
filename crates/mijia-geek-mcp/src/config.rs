@@ -71,6 +71,15 @@ pub fn parse(
         let settings = service_settings(&input)?;
         return server(true, |key| settings.get(key).map(|v| v.to_string()));
     }
+    if args == ["--stdio"] {
+        return server(false, |key| {
+            if key == "MCP_TRANSPORT" {
+                None
+            } else {
+                env(key)
+            }
+        });
+    }
     if args.iter().any(|arg| arg != "--http") {
         return Err("unsupported argument; see --help");
     }
