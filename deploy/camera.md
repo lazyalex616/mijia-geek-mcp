@@ -30,6 +30,8 @@ Enable the external viewing hold only with a metering source. It never classifie
 - 先用 `mijia get 设备 2/3 --fresh` 读取当前值，再用 `mijia set 设备 2/3 2 --dry-run` 预览自动夜视。切勿跨型号套用开关值，前两款夜视 0 开、1 关，后两款正好相反。
 - 3 Pro 的两个 HDR 属性同名，需按数字地址选择。门铃与接收器的铃声也可用 `video-doorbell/ringtone` 和 `receiver/ringtone` 区分。仅允许音量 1–100，不开放静音、麦克风、隐私、摄像机电源、录像策略、指示灯及任何相机或门铃动作。
 - 变焦以 10 个刻度为一倍，两个变焦型号分别允许 10–90 和 10–120。已启用的静默归位可能随后恢复目标倍率。人形追踪会影响镜头朝向，必须独立授权，且不接受多项操作和命名场景。
+- 从 0.8.1 起，4 变焦版的 `camera-control/zoom-ratio` 和 `2/21` 使用同一校验流程。例如数值 `14` 对应 App 的 1.4 倍档位。只下发一次，收到肯定回执后，最多在原有的 4 秒预算内进行 5 次本地回读，连续两次匹配才标为 `verified`。结果提供 `firstReadback`、`actual` 和 `readbackCount`。这些值表示设备报告的档位。取景变化另用同一路画面的固定参照物核对。
+- 若从未读到目标值，查看 `zoom_not_applied`。短暂命中后又读到不同值时查看 `zoom_changed_back`。仅最后一次读到目标时返回 `uncertain` 和 `zoom_not_confirmed`。回执丢失或回读缺失时保留不确定状态。不要重发。可用 `mijia get 设备 2/21 --fresh` 和 `activity` 对照，再检查现有的倍率和归位时间戳。
 - 仅在获准执行并核对预览后使用 `--execute`。门铃休眠时读取可能失败。不要用呼叫、视频或自动重发来唤醒。回读与目标值相符仅代表设备报告的属性一致。
 
 ## 三款机型的独立静默归位

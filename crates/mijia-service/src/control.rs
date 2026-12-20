@@ -278,9 +278,15 @@ impl Item {
     }
 }
 
+struct Step {
+    index: usize,
+    command: Command,
+    confirm_zoom: bool,
+}
+
 struct Plan {
     rows: Vec<Value>,
-    commands: Vec<(usize, Command)>,
+    commands: Vec<Step>,
     seen: HashMap<Address, usize>,
     lights: HashSet<String>,
     group: bool,
@@ -338,12 +344,12 @@ impl Plan {
             row["value"] = input.clone();
         }
         if let Some(&prior) = self.seen.get(&address) {
-            let (source, earlier) = &self.commands[prior];
-            if !same_value(&earlier.input, &input) {
+            let earlier = &self.commands[prior];
+            if !same_value(&earlier.command.input, &input) {
                 return Err("conflicting_commands");
             }
             row["status"] = json!("duplicate");
-            row["duplicateOf"] = json!(source);
+            row["duplicateOf"] = json!(earlier.index);
             return Ok(());
         }
         if port["serviceName"] == "light" {
@@ -354,7 +360,24 @@ impl Plan {
             }
         }
         self.seen.insert(address.clone(), self.commands.len());
-        self.commands.push((idx, Command { address, input }));
+        // Only the exact zoom property that passed the model-specific
+        // policy above. Never infer the readback strategy from a CLI alias.
+        let confirm_zoom = model == "xiaomi.camera.083ac1"
+            && port["serviceName"] == "camera-control"
+            && port["name"] == "zoom-ratio"
+            && matches!(
+                address,
+                Address::Property {
+                    siid: 2,
+                    piid: 21,
+                    ..
+                }
+            );
+        self.commands.push(Step {
+            index: idx,
+            command: Command { address, input },
+            confirm_zoom,
+        });
         row["status"] = json!("preview");
         Ok(())
     }

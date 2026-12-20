@@ -9,6 +9,7 @@ use mijia_service::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,6 +17,7 @@ use std::{
 struct Peer {
     mode: &'static str,
     commands: Mutex<Vec<Value>>,
+    readings: Mutex<VecDeque<u8>>,
 }
 
 const DEVICES: &[(&str, &str)] = &[
@@ -42,6 +44,7 @@ impl Peer {
         Arc::new(Self {
             mode,
             commands: Mutex::default(),
+            readings: Mutex::default(),
         })
     }
     fn inventory(self: &Arc<Self>) -> Inventory {
@@ -349,7 +352,10 @@ impl Reader for Peer {
                     if self.mode == "wrong_readback" {
                         row["did"] = json!("other");
                     }
-                    row["value"] = if self.mode == "mismatch" {
+                    row["value"] = if self.mode == "via_scripted" {
+                        let next = self.readings.lock().unwrap().pop_front();
+                        json!(next.expect("unexpected extra readback"))
+                    } else if self.mode == "mismatch" {
                         json!(false)
                     } else {
                         last["value"].clone()
@@ -367,7 +373,10 @@ impl Reader for Peer {
         Box::pin(async move {
             match self.mode {
                 "rejected" => Ok(json!({"status":"rejected"})),
-                "lost" => Err(Error::Timeout("adapter")),
+                "lost" | "via_lost" => Err(Error::Timeout("adapter")),
+                "via_scripted" => {
+                    Ok(json!({"status":"accepted","code":0,"transport":"native_mips"}))
+                }
                 "via_mismatch" => Ok(json!({"status":"accepted","transport":"ha_adapter"})),
                 "via_changed" | "via_native" => {
                     Ok(json!({"status":"accepted","transport":"native_mips"}))
@@ -647,6 +656,62 @@ async fn local_imaging_candidates_are_model_specific_and_require_a_grant() {
         false
     );
     assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test]
+async fn only_the_zoom_camera_ratio_requires_two_consecutive_matches() {
+    async fn check(device: &str, port: &str, readings: &[u8], expected: &str) {
+        let peer = Peer::new("via_scripted");
+        peer.readings.lock().unwrap().extend(readings);
+        let result = peer
+            .run(json!({"execute":true,"items":[set(device,port,json!(14))]}))
+            .await;
+        assert_eq!(peer.sends(), 1, "{device} {port} {readings:?}");
+        assert_eq!(result["items"][0]["status"], expected, "{result}");
+        assert_eq!(result["complete"], expected == "verified", "{result}");
+        let item = &result["items"][0];
+        if device == "zoom" && port != "speaker/volume" {
+            assert_eq!(item["readbackCount"], readings.len());
+            assert_eq!(item["firstReadback"], readings[0]);
+            assert_eq!(item["actual"], *readings.last().unwrap());
+            match expected {
+                "mismatch" if readings.contains(&14) => {
+                    assert_eq!(item["reason"], "zoom_changed_back")
+                }
+                "mismatch" => assert_eq!(item["reason"], "zoom_not_applied"),
+                "uncertain" => assert_eq!(item["reason"], "zoom_not_confirmed"),
+                _ => assert!(item.get("reason").is_none()),
+            }
+        } else {
+            assert!(item.get("readbackCount").is_none());
+        }
+        assert!(peer.readings.lock().unwrap().is_empty(), "{readings:?}");
+    }
+    // Each peer has a separate synthetic hub. The queue asserts both early
+    // termination on a stable match and the maximum read-only probe count.
+    tokio::join!(
+        check("zoom", "2/21", &[10, 10, 14, 14], "verified"),
+        check("zoom", "2/21", &[14, 10, 10, 10, 10], "mismatch"),
+        check("zoom", "2/21", &[10, 10, 10, 10, 10], "mismatch"),
+        check("zoom", "2/21", &[10, 10, 10, 10, 14], "uncertain"),
+        check("zoom", "zoom-ratio", &[14, 10, 14, 10, 14], "uncertain"),
+        check("zoom", "zoom-ratio", &[14, 14], "verified"),
+        check("zoom", "speaker/volume", &[14], "verified"),
+        check("max", "2/20", &[14], "verified"),
+        check("max", "2/20", &[10, 10], "mismatch"),
+    );
+}
+
+#[tokio::test]
+async fn a_lost_zoom_ack_stays_uncertain_even_if_all_readbacks_match() {
+    // The normal peer read path echoes the requested value on every read.
+    let peer = Peer::new("via_lost");
+    let result = peer
+        .run(json!({"execute":true,"items":[set("zoom","2/21",json!(14))]}))
+        .await;
+    assert_eq!(peer.sends(), 1);
+    assert_eq!(result["items"][0]["status"], "uncertain");
+    assert_eq!(result["complete"], false);
 }
 
 #[tokio::test]

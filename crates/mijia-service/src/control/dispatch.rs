@@ -1,7 +1,7 @@
 //! Exactly one send attempt per authorized address. Never retry a mutation,
 //! including when a readback matches the desired value after a lost reply.
 
-use super::{Address, Command, Inventory, Reader, paired, same_value};
+use super::{Address, Inventory, Reader, Step, paired, same_value};
 use crate::{Error, samples::hub_transport};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep, timeout_at};
@@ -36,10 +36,15 @@ async fn readback(
 async fn attempt(
     inv: &Inventory,
     source: &dyn Reader,
-    command: Command,
+    step: Step,
     row: &mut Value,
     end: Instant,
 ) -> &'static str {
+    let Step {
+        command,
+        confirm_zoom,
+        ..
+    } = step;
     let address = command.address.clone();
     if !paired(inv, source) || !source.allows(&address) {
         row["reason"] = json!("no_local_route");
@@ -80,16 +85,40 @@ async fn attempt(
         return if accepted { "accepted" } else { "uncertain" };
     }
     let deadline = end.min(Instant::now() + Duration::from_secs(4));
-    // Some gateways acknowledge before the actuator's state propagates.
-    for delay in [100, 350] {
+    // A hub acknowledgement and a change of lens state are independent.
+    // The 4 Zoom can report the old ratio first. Require two fresh matching
+    // reads on that property only. Never send the command a second time.
+    let zoom = confirm_zoom && accepted;
+    let delays: &[u64] = if zoom {
+        &[100, 450, 600, 850, 900]
+    } else {
+        &[100, 350]
+    };
+    let mut matched = false;
+    let mut saw_target = false;
+    for (index, &delay) in delays.iter().enumerate() {
         let wait = Duration::from_millis(delay);
         if Instant::now() + wait >= deadline {
             break;
         }
         sleep(wait).await;
         let Some((value, via)) = readback(inv, source, &address, deadline).await else {
+            if zoom {
+                row["reason"] = json!("readback_unavailable");
+                return "uncertain";
+            }
             break;
         };
+        if zoom {
+            if !value.as_u64().is_some_and(|v| (10..=90).contains(&v)) {
+                row["reason"] = json!("invalid_zoom_readback");
+                return "uncertain";
+            }
+            if hub_transport(&row["transport"]).is_some() && via.is_none() {
+                row["reason"] = json!("readback_transport_mismatch");
+                return "uncertain";
+            }
+        }
         if let Some(actual) = via {
             row["readbackTransport"] = json!(actual);
             if hub_transport(&row["transport"]).is_some_and(|t| t != actual) {
@@ -97,14 +126,33 @@ async fn attempt(
                 return "uncertain";
             }
         }
+        if zoom {
+            row["readbackCount"] = json!(index + 1);
+            if index == 0 {
+                row["firstReadback"] = value.clone();
+            }
+        }
         let matches = same_value(&value, &row["value"]);
         row["actual"] = value;
         if !accepted {
             break;
         }
-        if matches {
+        if matches && (!zoom || matched) {
             return "verified";
         }
+        matched = matches;
+        saw_target |= matches;
+    }
+    if zoom && matched {
+        row["reason"] = json!("zoom_not_confirmed");
+        return "uncertain";
+    }
+    if zoom && row.get("actual").is_some() {
+        row["reason"] = if saw_target {
+            json!("zoom_changed_back")
+        } else {
+            json!("zoom_not_applied")
+        };
     }
     if !accepted {
         "uncertain"
@@ -119,15 +167,15 @@ async fn attempt(
 pub(super) async fn run(
     inv: &Inventory,
     source: &dyn Reader,
-    commands: Vec<(usize, Command)>,
+    commands: Vec<Step>,
     rows: &mut [Value],
 ) {
     // Preserve scene order. Do not dispatch later steps if any dependency
     // fails or the response budget can no longer accommodate a full attempt.
     let end = Instant::now() + Duration::from_secs(55);
     let mut stop = None;
-    for (idx, command) in commands {
-        let row = &mut rows[idx];
+    for step in commands {
+        let row = &mut rows[step.index];
         if Instant::now() + Duration::from_secs(12) > end {
             stop.get_or_insert("batch_deadline");
         }
@@ -136,7 +184,7 @@ pub(super) async fn run(
             row["reason"] = json!(reason);
             continue;
         }
-        let status = attempt(inv, source, command, row, end).await;
+        let status = attempt(inv, source, step, row, end).await;
         row["status"] = json!(status);
         if !matches!(status, "verified" | "accepted") {
             stop = Some("previous_step_failed");
