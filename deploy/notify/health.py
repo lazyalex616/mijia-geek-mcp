@@ -144,8 +144,8 @@ def sample(raw, now):
                 or not isinstance(codes, list) or not all(isinstance(c, str) for c in codes)):
             raise ValueError()
         result = {c if c in LABELS and c != "unreadable" else "other" for c in codes}
-        scheduler=report.get("scheduler")
-        if isinstance(scheduler,dict):
+        scheduler = report.get("scheduler")
+        if isinstance(scheduler, dict):
             if scheduler.get("lowSpace") is True:
                 result.add("storage_space")
             if scheduler.get("ok") is not True:
@@ -162,8 +162,13 @@ def sample(raw, now):
         if urgent:
             result.add("certificate")
         unknown, notes = evidence(report, result)
-        if not isinstance(scheduler,dict):
-            unknown.update({"storage_space","maintenance","grants_due"} - result)
+        if not isinstance(scheduler, dict):
+            unknown.update({"storage_space", "maintenance", "grants_due"} - result)
+        else:
+            if type(scheduler.get("lowSpace")) is not bool:
+                unknown.update({"storage_space"} - result)
+            if not count(scheduler.get("expiring")):
+                unknown.update({"grants_due"} - result)
         if type(remaining) is not int:
             unknown.update({"certificate", "cert_week", "cert_due"} - result)
         return result, urgent, unknown, notes
@@ -324,6 +329,26 @@ def process(directory, sender, raw, dry_run):
         os.close(lock)
 
 
+def scheduled_report(raw, checkpoint, now):
+    """Only a current checkpoint can establish that a previous warning cleared."""
+    try:
+        service = json.loads(raw.decode("utf-8"))
+        if not isinstance(service, dict):
+            return raw
+    except (ValueError, RecursionError):
+        return raw
+    service["scheduler"] = {"ok": False}
+    try:
+        if checkpoint.is_file() and not checkpoint.is_symlink() and checkpoint.stat().st_size <= 4096:
+            ready = json.loads(checkpoint.read_bytes())
+            if (isinstance(ready, dict) and type(ready.get("at")) is int
+                    and 0 <= now - ready["at"] < 1050):
+                service["scheduler"] = ready
+    except (OSError, ValueError, RecursionError):
+        pass
+    return json.dumps(service, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path)
@@ -340,19 +365,8 @@ def main():
             result = "would-notify" if args.dry_run else send(args.sender, TEST)
         else:
             raw = sys.stdin.buffer.read(MAX_BYTES + 1)
-            if args.scheduled and len(raw)<=MAX_BYTES:
-                try:
-                    service=json.loads(raw)
-                    info={"ok":False}
-                    checkpoint=args.state_dir / "last.json"
-                    if checkpoint.is_file() and not checkpoint.is_symlink() and checkpoint.stat().st_size<=4096:
-                        ready=json.loads(checkpoint.read_bytes())
-                        if 0<=int(time.time())-ready["at"]<1050:
-                            info=ready
-                    service["scheduler"]=info
-                    raw=json.dumps(service).encode()
-                except (OSError,ValueError,TypeError,KeyError):
-                    pass
+            if args.scheduled and len(raw) <= MAX_BYTES:
+                raw = scheduled_report(raw, args.state_dir / "last.json", int(time.time()))
             result = process(args.state_dir, args.sender, raw, args.dry_run)
     except (OSError, ValueError, TypeError, RecursionError, ImportError):
         result = "state-error"

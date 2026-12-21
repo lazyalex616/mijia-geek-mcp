@@ -33,6 +33,34 @@ class Notifications(unittest.TestCase):
     def step(self, now, *codes, left=300000):
         return health.tick(self.state, sample(now, codes, left), now, Path("/synthetic"))
 
+    def test_broken_heartbeat_keeps_active_alerts_and_reports_maintenance(self):
+        self.state["reported"] = ["grants_due", "storage_space"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "last.json"
+            for i, data in enumerate((None, b"{", b"[]", b'{"at":false}', b'{"at":1}')):
+                if data is not None:
+                    path.write_bytes(data)
+                now = DAY + i * 300
+                raw = health.scheduled_report(sample(now), path, now)
+                current, _, unknown, _ = health.sample(raw, now)
+                self.assertIn("maintenance", current)
+                self.assertTrue({"grants_due", "storage_space"} <= unknown)
+                health.tick(self.state, raw, now, Path("/synthetic"))
+            self.assertEqual(self.state["reported"], ["grants_due", "maintenance", "storage_space"])
+            for i in (5, 6):
+                now = DAY + i * 300
+                path.write_text(json.dumps(dict(at=now, ok=True, lowSpace=False, expiring=0)))
+                raw = health.scheduled_report(sample(now), path, now)
+                health.tick(self.state, raw, now, Path("/synthetic"))
+            self.assertEqual(self.state["reported"], [])
+
+    def test_partial_heartbeat_checks_independent_evidence(self):
+        for field, expected in ((dict(expiring=0, lowSpace=0), {"storage_space"}),
+                                (dict(expiring=False, lowSpace=False), {"grants_due"})):
+            raw = json.dumps(dict(json.loads(sample(DAY)), scheduler=dict(ok=True, **field))).encode()
+            _, _, unknown, _ = health.sample(raw, DAY)
+            self.assertEqual(unknown & {"grants_due", "storage_space", "maintenance"}, expected)
+
     def test_chatter_unknown_never_clears(self):
         body = json.loads(sample(DAY))
         body["activity"] = {"rapidSwitches": 1, "complete": False}
