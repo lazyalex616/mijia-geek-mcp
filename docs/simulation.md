@@ -126,7 +126,7 @@ A comparison contains both runs in `before` and `after`. `intentsChanged` compar
 
 At time zero initialization precedes queued events. At the same millisecond the simulator updates range boundaries together, then fires alarms, supplied events in list order and finally timers. Synchronous signals use a FIFO queue. This gives repeatable results. Real gateway scheduling, radio delivery, device acknowledgements, independent rules and firmware-specific behavior may differ.
 
-The engine rejects ambiguous wiring, state cycles, invalid scenarios and oversized runs. Limits include 2048 cards, 16384 wires, 4096 input events, 100000 scheduled events, 10000 synchronous steps per chain and 2048 intents or 2 MiB of intent data. A separate work budget bounds repeated graph evaluation. Only the first 4096 timeline records are retained. `timelineTruncated` marks a shortened log independently of action comparison.
+The engine rejects ambiguous wiring, state cycles, invalid scenarios and oversized runs. For synthetic scenarios the limits include 2048 cards, 16384 wires, 4096 input events, 100000 scheduled events, 10000 synchronous steps per chain and 2048 intents or 2 MiB of intent data. A separate work budget bounds repeated graph evaluation. Only the first 4096 timeline records are retained. `timelineTruncated` marks a shortened log independently of action comparison.
 
 ## Checking interactions across rules
 
@@ -186,7 +186,7 @@ inclusive `fromMs` and `toMs`, exact final values such as
 `{"variable":"global/night","value":1}`, and signal branches such as
 `{"branch":["gate","met"]}`. Check the JSON `passed` value, not only process
 exit status. Disabled rules are skipped. For a disabled candidate use
-`--assume-enabled` on test, replay or shadow. That override changes only the
+`--assume-enabled` on test, replay, shadow or observe create. That override changes only the
 candidate in memory.
 
 ### Replaying and observing
@@ -207,8 +207,27 @@ preload pulses unless `onLoad` is explicitly enabled in the optional
 `--seed` file. The seed can supply `initial`, `calendar`, `onLoad` and `expect`.
 Private logs may lack event parameters and historical variable values. Supply
 only known inputs. Additional gaps, empty data, retention limits and truncation
-prevent a conclusive comparison. Input is limited to 31 days, 4096 events and
-a 32 MiB file. Narrow the export for busy periods.
+prevent a conclusive comparison. The CLI accepts an export of up to 32 MiB,
+90 days and 100,000 relevant inputs. These bounds are independent from the
+journal's own retention and export limits. Look at the export's truncation
+flags first. A smaller date range can help with busy periods.
+
+Replay schedules 4096 inputs at a time on one continuous simulation clock.
+The next page enters before any timer due at its first timestamp. Counters,
+registers, outstanding timers, initial baselines and variable state carry over.
+`recording.pages` counts the input pages. Only the first 4096 trace messages
+are shown. The full intent comparison is bounded to 8192 intents or 2 MiB
+of intent data per graph. Rejecting an over-budget run avoids comparing
+a silently shortened window.
+
+The recording reports `missingProperties`, `ignoredGaps`, `gaps` and
+`retentionLimited`. A missing log receipt does not invalidate observed device
+inputs. A signal feed gap affects only graphs that consume discrete events.
+A gap of unknown scope or marked `all` invalidates the window. Separate
+sample and event retention and truncation flags are honored when present.
+Legacy undifferentiated losses remain inconclusive. Simultaneous inputs are
+processed in file order within each channel, readings before signals.
+`timestampTies` records possible ordering ambiguity.
 
 Shadow runs freeze both graphs and compare rolling windows using the existing
 verified hub's history and native event feed. Defaults are one 60-minute window,
@@ -216,7 +235,10 @@ a 60-second interval and one sample. Set `--samples` up to 1440, `--interval`
 between 10 and 3600 seconds and `--minutes` up to 10080. Windows may overlap.
 The observer reads at most 32 distinct properties and 128 event bindings.
 It does not send a device command. A signal ring cannot guarantee complete
-coverage. Review the final comparison and the per-window counts at exit.
+coverage. If a property history reports `complete: false` or
+`archiveUnavailable`, the rolling result cannot establish equivalence even
+when the in-memory samples seem to agree. Review the final comparison and
+the per-window counts at exit.
 
 ### Reading replay and shadow comparisons
 
@@ -244,6 +266,82 @@ Overlapping windows can include the same inputs, so never sum their counts.
   retention prevent an equivalence verdict. Even a complete replay describes
   only the supplied inputs. Check the rule's other branches with additional
   `rules cases` and `rules test` scenarios.
+
+### Keeping an observation on the NAS
+
+Use a dedicated private directory on a persistent local disk, outside the
+repository. On Unix set its permissions to 0700. On Windows restrict the
+directory ACL to the scheduler account. The commands use the existing CLI
+profile. They never upload candidates, enable rules, write device properties
+or contact a notification provider. A running authenticated local service and
+the local observation journal are required for creation and collection.
+
+```sh
+mijia rules observe create DIR RULE_ID candidate.json --duration 1h --json
+mijia rules observe create DIR --batch pairs.json --duration 7d --json
+mijia rules observe tick DIR --json
+mijia rules observe list DIR --json
+mijia rules observe result DIR JOB --json
+mijia rules observe stop DIR JOB --json
+```
+
+Use the returned 32-character `job` in place of JOB. A candidate is a
+local JSON graph, an array of cards or an export containing a graph. The
+baseline is always the live rule identified by RULE_ID. Optional
+`--assume-enabled` enables only the in-memory candidate. Use `--seed FILE`
+for shared initial conditions and calendar data. Assertions are evaluated
+at the end. A batch compares each pair independently against the same
+recording. For example, in pairs.json use paths relative to that file.
+
+```json
+{
+  "pairs": [
+    {"id": "hall", "candidate": "hall.json"},
+    {"id": "study", "candidate": "study.json"}
+  ]
+}
+```
+
+Schedule `mijia rules observe tick DIR --json` every five minutes on the
+NAS. Add a JOB argument after DIR to run a single task. Ticks are finite,
+so no process has to survive a restart. Durations are `1h`, `1d`, `7d`
+and `30d`. After the initial collection, hourly jobs update on each tick,
+one-day jobs approximately every 15 minutes and longer jobs hourly.
+Collection holds back the newest minute and reads the last two minutes of
+the previous checkpoint again. The overlapping suffix is replaced, preserving
+distinct simultaneous events. Each comparison replays the accumulated inputs
+from the beginning. Never add the per-tick totals together.
+
+A tick catches up by at most six hours. An interruption may therefore need
+several ticks. Late arrivals older than the overlap cannot be guaranteed.
+If a read fails the checkpoint stays unchanged. A tick across all jobs
+reports `ok` and `failed` separately so another job can still progress.
+A hub change blocks collection. If the live rule's logic, layout or enabled
+state has drifted when sampled, the job ends with `drifted`. This check
+cannot detect a change that was reverted between samples.
+
+Check `status`, `complete` and each row of `comparisons`. `completed` means
+the observation period ended. It may still lack decisive evidence.
+`firstDifferenceAt` is the earliest added or removed command in Unix
+milliseconds, when available. Output during collection is provisional.
+The optional `notices` array contains only the job ID, status, changed and
+complete flags on newly persisted terminal transitions. A local scheduler
+can forward these flags to Bark. It should check stored results if it misses
+a response. Reading a result again does not automatically repeat a notice.
+
+Files are checksum-checked and replaced atomically under an OS lock. While
+running, the private checkpoint contains frozen graph pairs, the seed, and
+relevant numeric, boolean and parameter-free event inputs. It omits raw
+rule logs. Terminal checkpoints discard those inputs and graph copies.
+Stopping is local and leaves the active automations untouched.
+
+Limit each job to 16 unique baseline IDs, 128 input properties and 256
+signal bindings. Graphs and seed share 8 MiB. Collected records have an
+18 MiB or 100,000-row budget and summaries have 4 MiB. A capacity or
+simulation budget failure ends with `limit`. Split the batch or shorten
+the observation in that case. Use `rules rehearse` for interactions
+between rules, since these comparisons do not inject one graph's predicted
+outputs into another.
 
 ### Guarding a private batch
 

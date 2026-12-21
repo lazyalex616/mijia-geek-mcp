@@ -17,11 +17,13 @@ import re
 import stat
 import sys
 import time
+import threading
 
 LIMIT = 65536
 FE95 = "0000fe95-0000-1000-8000-00805f9b34fb"
-MODELS = {"MJWSD05MMC": "temperature_humidity", "MCCGQ02HL": "contact",
-          "RTCGQ02LM": "motion"}
+MODELS = {"MJWSD05MMC": "temperature_humidity", "MJWSD06MMC": "temperature_humidity",
+          "LYWSD02MMC": "temperature_humidity", "LYWSD03MMC": "temperature_humidity",
+          "MCCGQ02HL": "contact", "RTCGQ02LM": "motion"}
 EXPECTED = {"temperature_humidity": ("temperature", "humidity"),
             "motion": ("motion",), "contact": ("contact",)}
 NAMES = {"opening": "contact", "motion": "motion", "temperature": "temperature",
@@ -45,14 +47,27 @@ def parse(raw, limit=LIMIT):
 
 def private_windows(file):
     import msvcrt
-    import win32api
     import win32security as security
-    import win32con
 
     info = security.GetSecurityInfo(msvcrt.get_osfhandle(file.fileno()),
                                     security.SE_FILE_OBJECT,
                                     security.OWNER_SECURITY_INFORMATION |
                                     security.DACL_SECURITY_INFORMATION)
+    check_acl(info)
+
+
+def private_windows_directory(path):
+    import win32security as security
+    info = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT,
+                                        security.OWNER_SECURITY_INFORMATION |
+                                        security.DACL_SECURITY_INFORMATION)
+    check_acl(info)
+
+
+def check_acl(info):
+    import win32api
+    import win32security as security
+    import win32con
     token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
     owner = security.GetTokenInformation(token, security.TokenUser)[0]
     dacl = info.GetSecurityDescriptorDacl()
@@ -155,20 +170,57 @@ def normalize(devices, samples, mode, now):
                 hardware=mode == "listen", readOnly=True, generatedAt=now)
 
 
+# Product numbers are little-endian in the FE95 service data. Backfill
+# documented IDs temporarily for old xiaomi-ble releases, never override a
+# conflicting library identification. All advertised readings still go through
+# the library's authenticated MiBeacon decoder.
+KNOWN_IDS = {0x2832: "MJWSD05MMC", 0x4C47: "MJWSD05MMC",
+             0x55B5: "MJWSD06MMC", 0x5BEA: "MJWSD06MMC",
+             0x2542: "LYWSD02MMC", 0x16E4: "LYWSD02MMC", 0x055B: "LYWSD03MMC",
+             0x098B: "MCCGQ02HL", 0x0A8D: "RTCGQ02LM"}
+_PARSER_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def product_entry(model, product):
+    from xiaomi_ble.devices import DEVICE_TYPES, DeviceEntry
+    with _PARSER_LOCK:
+        entry = DEVICE_TYPES.get(product)
+        if entry is not None:
+            yield entry.model == model
+        elif KNOWN_IDS.get(product) == model and MODELS.get(model) == "temperature_humidity":
+            entry = DeviceEntry(name="Temperature/Humidity Sensor", model=model)
+            DEVICE_TYPES[product] = entry
+            try:
+                yield True
+            finally:
+                if DEVICE_TYPES.get(product) is entry:
+                    del DEVICE_TYPES[product]
+        else:
+            yield False
+
+
 def decode(label, model, address, key, payload, rssi, at):
     from home_assistant_bluetooth import BluetoothServiceInfo
     from xiaomi_ble import XiaomiBluetoothDeviceData
 
+    if (len(payload) < 14 or len(key) != 16 or payload[1] >> 4 not in (4, 5)
+            or payload[0] & 0xC8 != 0x48):
+        return []
+    product = int.from_bytes(payload[2:4], "little")
+    if model not in MODELS or KNOWN_IDS.get(product) != model:
+        return []
     # Use a fresh object for each frame: neither old values nor proof of a
     # previous packet's authentication may make a bad packet look current.
     parser = XiaomiBluetoothDeviceData(bindkey=key)
     packet = BluetoothServiceInfo(name="local", address=address, rssi=rssi,
                                   manufacturer_data={}, service_data={FE95: payload},
                                   service_uuids=[FE95], source="local")
-    if not parser.supported(packet):
-        return []
-    data = parser.update(packet)
-    if not parser.bindkey_verified or parser.decryption_failed:
+    with product_entry(model, product) as supported:
+        if not supported or not parser.supported(packet):
+            return []
+        data = parser.update(packet)
+    if parser.bindkey_verified is not True or getattr(parser, "decryption_failed", False):
         return []
     if getattr(data.devices.get(None), "model", None) != model:
         return []
@@ -179,6 +231,16 @@ def decode(label, model, address, key, payload, rssi, at):
             if prop and (prop in EXPECTED[MODELS[model]] or prop == "battery"):
                 rows.append(dict(device=label, property=prop, value=item.native_value, observedAt=at))
     return rows
+
+
+def scanner_options():
+    if sys.platform == "linux":
+        return {"scanning_mode": "passive", "bluez": {"or_patterns": [(0, 0x16, b"\x95\xfe")]}}
+    if sys.platform == "win32":
+        # MiBeacon may only advertise service data, with no service UUID list.
+        # The callback checks both the exact allowlisted MAC and FE95.
+        return {"scanning_mode": "passive"}
+    raise ValueError()
 
 
 async def listen(devices, secrets, seconds):
@@ -208,12 +270,7 @@ async def listen(devices, secrets, seconds):
             # Never log an address, the raw payload or a parser error.
             return
 
-    kwargs = {}
-    if sys.platform == "linux":
-        kwargs["bluez"] = {"or_patterns": [(0, 0x16, b"\x95\xfe")]}
-    else:
-        kwargs["service_uuids"] = [FE95]
-    async with BleakScanner(detection_callback=receive, scanning_mode="passive", **kwargs):
+    async with BleakScanner(detection_callback=receive, **scanner_options()):
         await asyncio.sleep(seconds)
     return list(rows.values())
 

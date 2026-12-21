@@ -7,7 +7,7 @@ use std::{
 };
 
 const PACKAGE: &str = "Invalid package, platform, version, or SHA-256. No update applied.";
-const FETCH: &str = "Unable to retrieve the versioned release. Download the archive and checksum together and retry with --archive.";
+const FETCH: &str = "Unable to retrieve the versioned release. Download the archive, checksum and signature together and retry with --archive.";
 const BINARY: usize = 180 * 1024 * 1024;
 const ARCHIVE: usize = 96 * 1024 * 1024;
 const EXE: &str = if cfg!(windows) {
@@ -108,6 +108,45 @@ fn verify(data: &[u8], checksum: &[u8], name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+const RELEASE_KEY: &str = "87224677c0b7540634396f27bce3f0f9f20db3fee8495d1635ed80732b8442a7";
+#[cfg(test)]
+pub(super) fn fixture_key() -> &'static ring::signature::Ed25519KeyPair {
+    static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use ring::signature::Ed25519KeyPair;
+        let rng = ring::rand::SystemRandom::new();
+        let material = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        Ed25519KeyPair::from_pkcs8(material.as_ref()).unwrap()
+    })
+}
+fn signature(checksum: &[u8], sig: &[u8]) -> Result<()> {
+    #[cfg(not(test))]
+    let key = hex::decode(RELEASE_KEY).map_err(|_| PACKAGE)?;
+    #[cfg(test)]
+    let key = ring::signature::KeyPair::public_key(fixture_key()).as_ref();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(checksum, sig)
+        .map_err(|_| "Invalid release signature. No files were installed.".into())
+}
+fn local_signature(path: &Path, name: &str, checksum: &[u8]) -> Result<()> {
+    let sig=regular(&path.with_file_name(format!("{name}.sha256.sig")),64)
+      .map_err(|_|"Missing release signature. Keep the .sha256 and .sha256.sig files next to the archive.")?;
+    signature(checksum, &sig)
+}
+pub(super) fn verify_archive(a: &Args) -> Result<Value> {
+    a.allow(&["--archive"])?;
+    let path = Path::new(a.get("--archive").ok_or(BAD)?);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| s.ends_with(".tar.gz"))
+        .ok_or(PACKAGE)?;
+    let checksum = regular(&path.with_file_name(format!("{name}.sha256")), 1024)?;
+    local_signature(path, name, &checksum)?;
+    verify(&regular(path, ARCHIVE)?, &checksum, name)?;
+    Ok(json!({"asset":name,"verified":true,"algorithm":"Ed25519","applied":false}))
+}
 pub(super) fn load(a: &Args, v: &str, name: &str) -> Result<Vec<u8>> {
     version(v)?;
     let (digest, archive) = if let Some(f) = a.get("--archive") {
@@ -116,18 +155,23 @@ pub(super) fn load(a: &Args, v: &str, name: &str) -> Result<Vec<u8>> {
             return Err(PACKAGE.into());
         }
         let sum = regular(&path.with_file_name(format!("{name}.sha256")), 1024)?;
+        local_signature(path, name, &sum)?;
         (sum, regular(path, ARCHIVE)?)
     } else {
         if env::var("MIJIA_STRICT_LOCAL").is_ok_and(|v| v == "1") {
             return Err(
-                "Strict local mode. Supply an offline archive and its SHA-256 file.".into(),
+                "Strict local mode. Supply an offline archive with SHA-256 and signature.".into(),
             );
         }
         let url =
             format!("https://github.com/lazyalex616/mijia-geek-mcp/releases/download/v{v}/{name}");
         let checksum_url = format!("{url}.sha256");
         runtime()?.block_on(async {
-            tokio::try_join!(fetch(&checksum_url, 1024), fetch(&url, ARCHIVE))
+            let signature_url = format!("{checksum_url}.sig");
+            let (sum, sig) =
+                tokio::try_join!(fetch(&checksum_url, 1024), fetch(&signature_url, 64))?;
+            signature(&sum, &sig)?;
+            Ok::<_, String>((sum, fetch(&url, ARCHIVE).await?))
         })?
     };
     verify(&archive, &digest, name)?;

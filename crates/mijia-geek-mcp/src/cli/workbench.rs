@@ -3,6 +3,7 @@ mod diagram;
 mod diagram_notes;
 mod guard;
 mod helpers;
+mod observe;
 mod relations;
 mod trials;
 use super::{Client, Error, Result, Tools, Value, analyze, json};
@@ -14,7 +15,7 @@ pub(crate) fn handles(args: &[String]) -> bool {
     if args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
         return false;
     }
-    matches!(args,[v,k,..] if (v=="rules"&&matches!(k.as_str(),"guard"|"cases"|"test"|"replay"|"shadow"|"audit"|"simulate"|"suggest"|"archive"|"rehearse"|"compare"|"render"|"map"|"investigate"))||(v=="bridge"&&k=="template"))
+    matches!(args,[v,k,..] if (v=="rules"&&matches!(k.as_str(),"observe"|"guard"|"cases"|"test"|"replay"|"shadow"|"audit"|"simulate"|"suggest"|"archive"|"rehearse"|"compare"|"render"|"map"|"investigate"))||(v=="bridge"&&k=="template"))
 }
 fn read(path: &str) -> Result<Value> {
     let path = Path::new(path);
@@ -128,6 +129,7 @@ impl Source {
                 verb @ ("cases" | "test" | "replay" | "shadow" | "audit"),
                 tail @ ..,
             ] => trials::run(self, verb, tail).await,
+            ["rules", "observe", tail @ ..] => observe::run(self, tail).await,
             ["rules", "guard", batch, suite] => {
                 let tests = read(suite)?;
                 guard::check(self.service().await?, Path::new(batch), &tests).await

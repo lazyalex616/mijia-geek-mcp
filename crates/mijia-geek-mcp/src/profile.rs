@@ -146,6 +146,22 @@ pub(crate) fn homes() -> Result<serde_json::Value> {
 }
 
 pub async fn connect() -> Result<Client> {
+    let reason = env::var_os("MIJIA_CHANGE_REASON")
+        .map(|s| {
+            s.into_string()
+                .ok()
+                .filter(|word| mijia_mcp::http::access::reason_code(word))
+                .ok_or(Error::Invalid("MIJIA_CHANGE_REASON"))
+        })
+        .transpose()?;
+    let client = open_client().await?;
+    match reason {
+        Some(code) => client.with_reason(code),
+        None => Ok(client),
+    }
+}
+
+async fn open_client() -> Result<Client> {
     let selected = env::var_os("MIJIA_HOME");
     let explicit =
         env::var_os("OH_MY_SAGE_URL").is_some() || env::var_os("OH_MY_SAGE_TOKEN").is_some();

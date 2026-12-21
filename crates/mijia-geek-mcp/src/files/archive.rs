@@ -1,6 +1,12 @@
 //! Compare a verified rule archive with a new read-only export. Pruning is
 //! opt-in and restricted to intact, indexed daily directories owned by this hub.
 use super::*;
+mod bundle;
+mod maintenance;
+mod recovery;
+mod selection;
+pub(crate) use bundle::daily_archive;
+pub use selection::Command;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
@@ -118,6 +124,9 @@ struct Daily {
     versions: BTreeSet<String>,
 }
 fn check(dir: &Path, day: u64) -> Result<Daily> {
+    inspect(dir, &format!("day-{day}"))
+}
+fn inspect(dir: &Path, name: &str) -> Result<Daily> {
     let hist = ".mijia-history";
     if entries(dir)?
         != BTreeSet::from(["backup.json".to_string(), "index.json".into(), hist.into()])
@@ -134,18 +143,15 @@ fn check(dir: &Path, day: u64) -> Result<Daily> {
     let backup = read_snapshot(&archive)?;
     let rules = backup["rules"].as_object().ok_or(BAD)?;
     let versions = data["versions"].as_object().ok_or(BAD)?;
-    if data["day"] != day
-        || data["timezone"] != "UTC+08:00"
-        || backup["hubKey"] != hub
-        || rules.len() != versions.len()
-    {
+    bundle::check_pair(&data, &backup, name)?;
+    if data["timezone"] != "UTC+08:00" || backup["hubKey"] != hub || rules.len() != versions.len() {
         return Err(BAD);
     }
     let mut names = BTreeSet::from([".gitignore".to_owned()]);
     let mut size = 0;
     for (id, relative) in versions {
         check_id(id)?;
-        let rel = Path::new(relative.as_str().ok_or(BAD)?);
+        let rel = bundle::relative(relative)?;
         if rel.parent() != Some(Path::new(hist)) {
             return Err(BAD);
         }
@@ -158,7 +164,7 @@ fn check(dir: &Path, day: u64) -> Result<Daily> {
         return Err(BAD);
     }
     for (id, relative) in versions {
-        let file = dir.join(relative.as_str().ok_or(BAD)?);
+        let file = dir.join(bundle::relative(relative)?);
         let v = history::load(&file)?;
         if v["graph"]["id"] != *id
             || v["hubKey"] != hub

@@ -52,6 +52,39 @@ mijia rules prune PRIVATE --keep-days 90 --max-mib 1024 --execute --plan REVIEWE
 
 Drift compares a verified backup with a new temporary export from the same hub, including rule changes, variable definitions, card references and type mismatches. It cannot identify the editor. The backup excludes live values and backup rules. Use the actual day path from rules archive. Pruning checks hub identity, each index and every version file against its graph. Older days are selected first. The newest daily set is protected even if it exceeds the size budget. Unrecognized files inside daily directories block cleanup. Pruning does not remove ordinary working files or CLI batch history. An executed prune permanently removes the selected daily files, so inspect the exact list and maintain a separate recovery copy.
 
+## Named snapshots and selective recovery in 1.1
+
+Use one existing private directory per verified hub (0700 on Unix). Schedule the first command once a day with the existing account and service environment. It computes the Shanghai calendar day and rechecks every file on subsequent runs that day. A missing or damaged member stops the command. A new snapshot never replaces a prior name.
+
+```console
+mijia rules archive PRIVATE
+mijia rules snapshot PRIVATE evening
+mijia rules snapshot PRIVATE study --room Study
+mijia rules snapshot PRIVATE lights --rule morning --rule evening
+mijia rules snapshots PRIVATE
+mijia rules verify PRIVATE
+mijia rules changes PRIVATE/snap-evening PRIVATE/snap-study --room Study
+mijia rules changes PRIVATE/snap-evening --device lampDID
+mijia rules recover PRIVATE/snap-evening --rule morning
+mijia rules recover PRIVATE/snap-evening --rule morning --execute --plan DIGEST
+```
+
+Names may contain letters, numbers, hyphens and underscores. Use the returned directory path for daily and named snapshots. Select one room, one exact device ID or repeated rule IDs. A room or device selects **whole rules**, including cross-room actions and their other device references. Inspect the affected devices before applying. The selection uses the saved roster. A room move can block room-based recovery. Named captures read a full stable export before retaining the selection, its referenced definitions and selected local scopes. All captures exclude BAK and 备份 rules, credentials and current variable values.
+
+Two paths compare offline. One path compares against a fresh export. A limited snapshot only establishes what was captured. A missing entry outside the selection is not evidence of deletion. Recovery only updates existing non-backup graphs on the same hub. It never creates or removes rules, rolls back a variable definition or value, or changes today's enable flag or name. A missing dependency, differing referenced definition or changed device model blocks the selected operation. Preview again after any change. A plan covers the source, selection and live revisions and metadata. Each changed graph is archived before sending the first update. Each accepted update is read back. Changes are sequential. Saving a graph can restart its timers.
+
+```console
+mijia rules repair PRIVATE
+mijia rules repair PRIVATE --execute --plan DIGEST
+mijia rules reconcile BATCH
+mijia rules reconcile BATCH --execute --plan DIGEST
+mijia rules undo BATCH
+```
+
+Verification and repair run offline. Verification returns a nonzero exit code for an empty, damaged or mixed-hub archive. New indexes and backups carry independent SHA-256 checksums for accidental corruption. A valid backup can regenerate the index and versions. A valid index plus every verified graph version can regenerate the backup. Repair checks a staged copy and moves the original to a private `.quarantine-*` directory. Retain it until separately reviewed. If both copies are damaged, they disagree, or unrelated files are present, the originals stay untouched. Older 1.0 daily archives can be checked against their graph versions, but lack independent variable checksums and saved rooms. A checksum cannot establish authorship. Keep a separate trusted copy. Pruning only applies to daily directories.
+
+Use reconcile only after the original writer has stopped. It checks current hub state and adds local evidence for exact original or expected revisions after repeated reads. It leaves unresolved variable side effects, metadata drift and intervening edits blocked. Readback cannot prove who caused a change. This command never resends a request, clears a server recovery journal or undoes a physical device action. Group undo requires its own reviewed plan.
+
 ## Compare and restore
 
 ```console

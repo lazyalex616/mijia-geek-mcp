@@ -150,6 +150,21 @@ async fn status(client: &dyn Tools, hub: &str, batch: &Batch) -> Result<Value> {
         } else {
             None
         };
+        let reviewed = batch.marker(i, "reviewed");
+        let observed = if reviewed.try_exists().map_err(|_| INVALID)? {
+            let v: Value = serde_json::from_str(&read(&reviewed)?).map_err(|_| INVALID)?;
+            if !sent
+                || confirmed
+                || v["id"] != id
+                || v["file"] != item["file"]
+                || (v["revision"] != item["before"] && v["revision"] != item["after"])
+            {
+                return Err(INVALID);
+            }
+            Some(v)
+        } else {
+            None
+        };
         let state = if undo_started && restored.is_none() {
             "inspect"
         } else if let Some(undo) = restored {
@@ -160,9 +175,9 @@ async fn status(client: &dyn Tools, hub: &str, batch: &Batch) -> Result<Value> {
             }
         } else if !sent {
             "notSent"
-        } else if !confirmed {
+        } else if !confirmed && observed.is_none() {
             "inspect"
-        } else if !same {
+        } else if !same || observed.as_ref().is_some_and(|v| v["revision"] != version) {
             "changed"
         } else if before {
             "atOriginal"
@@ -173,7 +188,8 @@ async fn status(client: &dyn Tools, hub: &str, batch: &Batch) -> Result<Value> {
         };
         can_undo &= !matches!(state, "inspect" | "changed");
         report.push(json!({"id":id,"state":state,"matchesBefore":before,"matchesExpected":after,"metadataChanged":!same,
-            "file":item["file"],"current":version,"createdDefinitions":item["createdDefinitions"]}));
+            "file":item["file"],"current":version,"createdDefinitions":item["createdDefinitions"],
+            "receiptConfirmed":confirmed,"reviewedReadback":observed.is_some(),"undoStarted":undo_started}));
     }
     workflow::recheck(client, hub).await?;
     Ok(
@@ -243,6 +259,94 @@ pub(super) async fn undo(
             receipts.push(receipt);
         }
         result["receipts"] = json!(receipts);
+        result["executed"] = json!(true);
+    }
+    Ok(result)
+}
+
+/// Classify a lost receipt only by explicit review of two fresh matching
+/// observations. No gateway writes, no claim about who produced the current
+/// contents and no retries of either the original operation or an undo.
+pub(super) async fn reconcile(
+    client: &dyn Tools,
+    hub: &str,
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let batch = Batch::open(path, hub)?;
+    let mut result = status(client, hub, &batch).await?;
+    result["gatewayWrites"] = json!(0);
+    result["executed"] = json!(false);
+    result["evidence"] =
+        json!("current graph only; delivery and variable effects are not inferred");
+    let mut actions = vec![];
+    let mut markers = vec![];
+    let mut blocked = vec![];
+    for (i, item) in batch.rows.iter().enumerate() {
+        let current = &result["items"][i];
+        if current["state"] == "changed" {
+            blocked.push(item["id"].clone());
+            continue;
+        }
+        if current["state"] != "inspect" {
+            continue;
+        }
+        let before = current["matchesBefore"] == true;
+        let undo = current["undoStarted"] == true;
+        if current["metadataChanged"] == true
+            || (!before && (undo || current["matchesExpected"] != true))
+            || (!undo
+                && item["createdDefinitions"]
+                    .as_array()
+                    .is_none_or(|v| !v.is_empty()))
+        {
+            blocked.push(item["id"].clone());
+            continue;
+        }
+        let (target, evidence) = if undo {
+            (batch.marker(i, "restored"), item["before"].clone())
+        } else {
+            (
+                batch.marker(i, "reviewed"),
+                json!({"id":item["id"],"file":item["file"],"revision":current["current"]}),
+            )
+        };
+        actions.push(json!({"id":item["id"],"observed":if before {"atOriginal"}else{"atExpected"},"isUndo":undo}));
+        markers.push((target, evidence));
+    }
+    result["blocked"] = json!(blocked);
+    result["observations"] = json!(actions);
+    if markers.is_empty() || !blocked.is_empty() {
+        if expected.is_some() {
+            return Err(DRIFT);
+        }
+        return Ok(result);
+    }
+    let digest = workflow::approval(
+        hub,
+        "reconcile",
+        &json!([
+            path.canonicalize().map_err(|_| INVALID)?,
+            name_of(path)?,
+            result["items"],
+            actions
+        ]),
+        expected,
+    )?;
+    result["plan"] = json!(digest);
+    if expected.is_some() {
+        let again = Batch::open(path, hub)?;
+        if again.rows != batch.rows
+            || status(client, hub, &again).await?["items"] != result["items"]
+        {
+            return Err(DRIFT);
+        }
+        for (target, evidence) in markers {
+            history::persist(&target, evidence.to_string().as_bytes(), false)?;
+        }
+        let after = status(client, hub, &batch).await?;
+        result["items"] = after["items"].clone();
+        result["canUndo"] = after["canUndo"].clone();
         result["executed"] = json!(true);
     }
     Ok(result)

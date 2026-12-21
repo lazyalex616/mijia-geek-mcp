@@ -4,7 +4,7 @@ mod cases;
 mod clock;
 mod playback;
 pub use cases::{generate_cases, test_suite};
-pub use playback::replay_input;
+pub use playback::{replay_input, replay_recording};
 mod expressions;
 mod net;
 
@@ -66,11 +66,15 @@ fn address(p: &Value, key: &str) -> Option<Address> {
 }
 
 fn bounded(root: &Value, limit: usize) -> Result<()> {
+    bounded_tree(root, limit, 250_000, 16_384)
+}
+
+fn bounded_tree(root: &Value, limit: usize, nodes: usize, items_limit: usize) -> Result<()> {
     let mut stack = vec![(root, 0)];
     let mut bytes = 0;
     let mut seen = 0;
     while let Some((v, depth)) = stack.pop() {
-        if depth > 48 || seen > 250_000 || bytes > limit {
+        if depth > 48 || seen > nodes || bytes > limit {
             return Err("simulation input exceeds limits".into());
         }
         seen += 1;
@@ -85,7 +89,7 @@ fn bounded(root: &Value, limit: usize) -> Result<()> {
                 }
             }
             Value::Array(items) => {
-                if items.len() > 16_384 {
+                if items.len() > items_limit {
                     return Err("oversized array".into());
                 }
                 stack.extend(items.iter().map(|x| (x, depth + 1)));
@@ -138,6 +142,7 @@ struct Engine<'a> {
     log_count: usize,
     action_bytes: usize,
     budget: usize,
+    extended: bool,
     touched: BTreeSet<usize>,
     pending_count: usize,
     fired: BTreeSet<(usize, String)>,
@@ -145,6 +150,9 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(graph: &'a Value, scenario: &'a Value) -> Result<Self> {
+        Self::new_mode(graph, scenario, false)
+    }
+    fn new_mode(graph: &'a Value, scenario: &'a Value, extended: bool) -> Result<Self> {
         if !scenario.is_object() {
             return Err("expected a scenario object".into());
         }
@@ -166,9 +174,13 @@ impl<'a> Engine<'a> {
             }
         }
         bounded(graph, 8 * 1024 * 1024)?;
-        bounded(scenario, 2 * 1024 * 1024)?;
+        if extended {
+            playback::check_recording_size(scenario)?;
+        } else {
+            bounded(scenario, 2 * 1024 * 1024)?;
+        }
         let net = Net::new(graph)?;
-        let clock = Clock::parse(scenario)?;
+        let clock = Clock::parse(scenario, extended)?;
         let enable = scenario
             .get("onLoad")
             .map_or(Some(true), Value::as_bool)
@@ -176,8 +188,15 @@ impl<'a> Engine<'a> {
         let events = match scenario.get("events") {
             Some(x) => x
                 .as_array()
-                .filter(|v| v.len() <= LIMIT_EVENTS)
-                .ok_or("expected at most 4096 events")?
+                .filter(|v| {
+                    v.len()
+                        <= if extended {
+                            playback::MAX_RECORDS
+                        } else {
+                            LIMIT_EVENTS
+                        }
+                })
+                .ok_or("too many events for this simulation mode")?
                 .as_slice(),
             None => &[],
         };
@@ -253,7 +272,8 @@ impl<'a> Engine<'a> {
             actions: vec![],
             log_count: 0,
             action_bytes: 0,
-            budget: WORK,
+            budget: if extended { 4 * WORK } else { WORK },
+            extended,
             touched: BTreeSet::new(),
             pending_count: 0,
             fired: BTreeSet::new(),
@@ -263,7 +283,9 @@ impl<'a> Engine<'a> {
             let t = unsigned(&event["at"])
                 .filter(|&t| t >= last && t <= engine.clock.until)
                 .ok_or("events must be ordered within untilMs")?;
-            engine.schedule(t, 2, Source::Event(i))?;
+            if i < LIMIT_EVENTS {
+                engine.schedule(t, 2, Source::Event(i))?;
+            }
             last = t;
         }
         Ok(engine)
@@ -277,7 +299,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     fn schedule(&mut self, t: u64, priority: u8, source: Source) -> Result<Tick> {
-        if self.serial >= LIMIT_QUEUE {
+        if self.serial >= LIMIT_QUEUE + if self.extended { self.events.len() } else { 0 } {
             return Err("too many scheduled events".into());
         }
         self.serial += 1;
@@ -729,7 +751,7 @@ impl<'a> Engine<'a> {
     }
 
     fn output(&mut self, i: usize, p: &Value) -> Result<bool> {
-        if self.actions.len() >= LIMIT_ACTIONS {
+        if self.actions.len() >= if self.extended { 8192 } else { LIMIT_ACTIONS } {
             return Err("action limit exceeded".into());
         }
         let mut row =
@@ -949,7 +971,20 @@ impl<'a> Engine<'a> {
             self.at = at;
             self.charge(1)?;
             match job {
-                Source::Event(k) => self.input(&self.events[k])?,
+                Source::Event(k) => {
+                    self.input(&self.events[k])?;
+                    // Pull the next page into the SAME scheduler before timers
+                    // run at this timestamp. Timers, variables, counters and
+                    // baselines survive a page break, even on equal timestamps.
+                    let next = k + 1;
+                    if next.is_multiple_of(LIMIT_EVENTS) {
+                        for i in next..(next + LIMIT_EVENTS).min(self.events.len()) {
+                            let at =
+                                unsigned(&self.events[i]["at"]).ok_or("invalid replay time")?;
+                            self.schedule(at, 2, Source::Event(i))?;
+                        }
+                    }
+                }
                 Source::Range(i) => {
                     let state = self.clock.range(&self.net.cards[i]["props"], at);
                     if state.is_none() {
@@ -1007,9 +1042,12 @@ impl<'a> Engine<'a> {
 /// Simulate a single graph against a supplied scenario. No real devices,
 /// account, system clock, filesystem, network or live state participate.
 pub fn simulate(graph: &Value, scenario: &Value) -> Result<Value> {
+    simulate_mode(graph, scenario, false)
+}
+fn simulate_mode(graph: &Value, scenario: &Value, extended: bool) -> Result<Value> {
     let graph = graph.get("graph").unwrap_or(graph);
     let disabled = graph["cfg"]["enable"] == false;
-    let mut out = Engine::new(graph, scenario)?.run(disabled)?;
+    let mut out = Engine::new_mode(graph, scenario, extended)?.run(disabled)?;
     out["rule"] = graph["id"].clone();
     out["hash"] = revision(graph);
     out["assertions"] = assessment::assertions(&out, scenario.get("expect"))?;
@@ -1069,8 +1107,12 @@ fn extra(a: &[Value], b: &[Value]) -> Vec<Value> {
 /// Compare action intents including their time, ordering and multiplicity.
 /// Renaming only a card does not change the action comparison.
 pub fn compare(before: &Value, after: &Value, scenario: &Value) -> Result<Value> {
-    let left = simulate(before, scenario)?;
-    let right = simulate(after, scenario)?;
+    compare_mode(before, after, scenario, false)
+}
+
+fn compare_mode(before: &Value, after: &Value, scenario: &Value, extended: bool) -> Result<Value> {
+    let left = simulate_mode(before, scenario, extended)?;
+    let right = simulate_mode(after, scenario, extended)?;
     let a = left["actions"].as_array().expect("generated action list");
     let b = right["actions"].as_array().expect("generated action list");
     let added = extra(b, a);

@@ -237,14 +237,30 @@ pub(super) async fn card(c: &dyn Tools, name: &str) -> Result<Value> {
             "fault" => "故障",
             "occupancy-status" => "有人状态",
             "contact-state" => "门磁状态",
-            "electric-power" => "功率",
+            "electric-power" | "active-power" => "功率",
+            "power-consumption" | "electric-energy" => "累计电量",
+            "target-humidity" => "目标湿度",
+            "water-level" => "水位",
+            "water-shortage" => "缺水",
+            "filter-life-level" => "滤芯剩余寿命",
+            "filter-left-time" => "滤芯剩余时间",
+            "illumination" => "照度",
+            "motion-state" => "移动状态",
+            "off-delay-time" => "延迟关闭时间",
+            "heat-level" => "加热档位",
+            "wind-reverse" => "反向送风",
+            "swing" => "摆风",
+            "dry" => "干燥",
+            "blow" => "吹风",
+            "fan-speed" => "转速",
+            "child-lock" => "童锁",
             _ => p["desc"].as_str().unwrap_or(field),
         };
         props.push(json!({"label":label,"service":p["serviceName"],"name":field,"port":[p["siid"],p["piid"]],"type":p["dtype"],"unit":p["unit"],"range":p["range"],"values":p["list"],"readable":permits(p,"read"),"notify":permits(p,"notify"),"writableByModel":permits(p,"write"),"authorized":allowed.map(|g|g["allowed"]==true),"limits":allowed.map(|g|&g["limits"])}));
     }
     let actions=d["actions"].as_array().into_iter().flatten().map(|p|json!({"label":p["desc"],"service":p["serviceName"],"name":p["name"],"port":[p["siid"],p["aiid"]],"authorized":grant.map(|g|g["actions"].as_array().into_iter().flatten().any(|a|a["siid"]==p["siid"]&&a["aiid"]==p["aiid"]&&a["allowed"]==true))})).collect::<Vec<_>>();
     Ok(
-        json!({"device":d["name"],"room":d["roomName"],"category":d["category"],"model":d["model"],"online":d["online"],"properties":props,"actions":actions,"readOnly":true,"note":"按服务与端口区分多路设备。授权不代表设备在线，执行前仍需预览。"}),
+        json!({"did":d["did"],"device":d["name"],"room":d["roomName"],"category":d["category"],"model":d["model"],"online":d["online"],"properties":props,"actions":actions,"readOnly":true,"note":"按服务与端口区分多路设备。授权不代表设备在线，执行前仍需预览。"}),
     )
 }
 pub(super) async fn bridge(c: &dyn Tools, name: &str) -> Result<Value> {
@@ -366,4 +382,77 @@ fn scenes_never_remove_conditions_or_allow_cloud_actions() {
             .unwrap();
     assert_eq!(v["plan"]["steps"][0]["devices"][0]["device"], "did:d");
     assert_eq!(v["plan"]["steps"][1]["wait_ms"], 100);
+}
+
+pub(super) async fn live_card(c: &dyn Tools, name: &str) -> Result<Value> {
+    let mut out = card(c, name).await?;
+    let addr = out["did"].clone();
+    let skip = out["online"] != true || out["model"] == "yeelink.remote.contrl";
+    let mut wanted = vec![];
+    for p in out["properties"].as_array().ok_or(BAD)? {
+        if p["readable"] == true
+            && p["type"] != "string"
+            && p["service"] != "device-information"
+            && wanted.len() < 24
+        {
+            wanted.push(format!("{}/{}", p["port"][0], p["port"][1]))
+        }
+    }
+    if skip || wanted.is_empty() {
+        out["liveStatus"] = json!(if out["model"] == "yeelink.remote.contrl" {
+            "event_only"
+        } else {
+            "unavailable"
+        });
+        return Ok(out);
+    }
+    let r = c
+        .call(
+            "mijia_get_properties",
+            json!({"device":addr,"properties":wanted,"allowHa":false,"maxAgeSeconds":0}),
+        )
+        .await?;
+    let Some([d]) = r["devices"].as_array().map(Vec::as_slice) else {
+        return Err(BAD);
+    };
+    if d["did"] != addr || d["model"] != out["model"] {
+        return Err(Error::Replaced);
+    }
+    let mut n = 0;
+    for p in out["properties"].as_array_mut().ok_or(BAD)? {
+        if let Some(v) = d["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| v["siid"] == p["port"][0] && v["piid"] == p["port"][1])
+        {
+            if v["transport"] == "native_mips"
+                && v["stale"] == false
+                && v["source"] == "hub"
+                && v["cached"] != true
+                && v["error"].is_null()
+                && (v["value"].is_number() || v["value"].is_boolean())
+            {
+                n += 1;
+                let label = p["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["value"] == v["value"])
+                    .map(|s| s.get("comment").unwrap_or(&s["description"]).clone())
+                    .unwrap_or_else(|| v["label"].clone());
+                p["current"] = json!({"value":v["value"],"label":label,"at":v["readAt"],"transport":"native_mips"});
+            } else {
+                p["unavailable"] = json!(true)
+            }
+        }
+    }
+    out["liveStatus"] = json!(if n == wanted.len() {
+        "complete_requested"
+    } else {
+        "partial"
+    });
+    out["readCount"] = json!(n);
+    out["requested"] = json!(wanted.len());
+    Ok(out)
 }

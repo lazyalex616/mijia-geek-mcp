@@ -104,6 +104,9 @@ fn open(root: &Path) -> Result<Connection> {
         PRAGMA temp_store=MEMORY;
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
+        PRAGMA journal_size_limit=16777216;
+        PRAGMA wal_autocheckpoint=512;
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS samples(
             seq INTEGER PRIMARY KEY, hub BLOB NOT NULL, did TEXT NOT NULL,
             siid INTEGER NOT NULL, piid INTEGER NOT NULL,
@@ -119,10 +122,22 @@ fn open(root: &Path) -> Result<Connection> {
             body TEXT NOT NULL, UNIQUE(hub,stamp,body)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS activity_time ON activity(stamp);
+        CREATE INDEX IF NOT EXISTS hub_activity_time ON activity(hub,stamp);
         CREATE INDEX IF NOT EXISTS sample_time ON samples(hub,stamp);
         CREATE TABLE IF NOT EXISTS cutoffs(
             hub BLOB PRIMARY KEY, evicted INTEGER NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS activity_cutoffs(
+            hub BLOB PRIMARY KEY, evicted INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS gap_details(
+            hub BLOB NOT NULL, stamp INTEGER NOT NULL, start INTEGER NOT NULL,
+            source TEXT NOT NULL, PRIMARY KEY(hub,stamp)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS archive_migrations(version INTEGER PRIMARY KEY) STRICT;
+        INSERT OR IGNORE INTO activity_cutoffs SELECT hub,evicted FROM cutoffs WHERE NOT EXISTS(SELECT 1 FROM archive_migrations WHERE version=11);
+        INSERT OR IGNORE INTO archive_migrations VALUES (11);
+        COMMIT;
     ",
     )
     .map_err(storage)?;

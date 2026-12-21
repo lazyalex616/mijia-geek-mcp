@@ -66,6 +66,7 @@ pub trait Tools: Send + Sync {
 }
 
 pub struct Client {
+    reason: Option<String>,
     service: RunningService<RoleClient, ClientConfig>,
 }
 
@@ -101,7 +102,18 @@ impl Client {
             .await
             .map_err(|_| Error::Timeout("MCP initialize"))?
             .map_err(|_| Error::Unavailable("MCP initialize"))?;
-        Ok(Self { service })
+        Ok(Self {
+            service,
+            reason: None,
+        })
+    }
+
+    pub fn with_reason(mut self, reason: String) -> Result<Self> {
+        if !crate::http::access::reason_code(&reason) {
+            return Err(Error::Invalid("MIJIA_CHANGE_REASON"));
+        }
+        self.reason = Some(reason);
+        Ok(self)
     }
 
     /// One explicit, interactive login. Never log, retry or return its payload.
@@ -174,7 +186,13 @@ impl Tools for Client {
             let Value::Object(args) = arguments else {
                 return Err(Error::Invalid("tool arguments"));
             };
-            let request = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+            let mut request = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+            if mutating && let Some(reason) = self.reason.as_ref() {
+                request.meta.get_or_insert_with(Default::default).insert(
+                    crate::http::access::REASON.to_owned(),
+                    Value::String(reason.clone()),
+                );
+            }
             let result = tokio::time::timeout(
                 Duration::from_secs(125),
                 self.service.call_tool_once(request),

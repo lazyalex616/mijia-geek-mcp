@@ -81,6 +81,7 @@ fn main() -> ExitCode {
                 "setup"
                     | "discover"
                     | "login"
+                    | "verify"
                     | "upgrade"
                     | "rollback"
                     | "agent"
@@ -124,7 +125,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if matches!(args.as_slice(),[a,b,..] if a=="camera"&&b=="streams")
+    if matches!(args.as_slice(),[a,b,..] if a=="camera"&&matches!(b.as_str(),"streams"|"probe"))
         && !args.iter().any(|x| matches!(x.as_str(), "-h" | "--help"))
     {
         return match peripheral::run(&args) {

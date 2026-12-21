@@ -91,3 +91,33 @@ labels and counts. It omits URLs, remote addresses and transport headers.
 on-demand camera. `upstream_reported` means the server reported a producer with
 media metadata or bytes. It does not establish fresh or decodable video. No
 stream is opened and no camera movement, viewer simulation or setting occurs.
+
+### Optional first-frame and delivery check
+
+`mijia camera probe Entry --json` checks the exact alias in the private file
+and previews the request locally. It makes no HTTP request. Only for an
+explicitly authorized active check use
+`mijia camera probe Entry --execute --json`. Pulling frames can wake a
+battery camera and start its configured upstream. Verify that upstream
+route before use. A local go2rtc endpoint alone cannot establish whether
+its producers use a vendor relay.
+
+The active check verifies registration on the local instance and requests
+up to three JPEG snapshots of the bound stream. It uses a 500 ms pause
+between successful samples. Each request has a five-second timeout and
+the entire check has a 16-second deadline. Each JPEG is limited to 4 MiB,
+4096 pixels per side and 10 million pixels in total. It is decoded to luma
+in memory. The CLI writes no frames to disk and does not return any pixels,
+fingerprints, stream keys, URLs or credentials. Redirects, proxy settings,
+automatic retries and arbitrary source arguments are disabled.
+
+- `firstFrameMs` measures the first snapshot request through successful
+  decode, excluding the metadata check. `deliveryIntervalsMs` includes
+  deliberate pauses between samples. `slow` indicates an individual
+  request and decode took more than three seconds.
+- `sameLumaPairs` counts adjacent samples with identical grayscale pixels.
+  `unchanged` can mean a motionless scene. These snapshots cannot establish
+  a frozen stream, continuous frame rate or the age of the source image.
+- `complete: false` means the requested sample did not finish. A missing
+  alias, unavailable JPEG source or decoder error does not prove camera
+  failure. No control, pan, tilt, recording or reconfiguration is attempted.

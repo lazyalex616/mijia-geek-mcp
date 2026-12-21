@@ -4729,7 +4729,7 @@
     {
       "name": "mijia_device_preferences",
       "title": "管理本地设备别名、分组和收藏",
-      "description": "仅修改私有服务端配置，按已核实中枢隔离，不修改米家设备或规则。list 列出设置。set_device 指定 did 和至少一个字段，别名数组整体替换，[] 清除、category 空串重置、favorite=false 取消收藏。set_group 以名称建立或替换分组，在 dids 与 filter 中二选一。delete_group 按 name 删除。用 mijia_get_devices 的 group 展开成员。",
+      "description": "仅修改私有服务端配置，按已核实中枢隔离，不修改米家设备或规则。list 列出设置。set_device 指定 did 和至少一个字段，别名数组整体替换，[] 清除、category 空串重置、favorite=false 取消收藏。set_group 以名称建立或替换分组，在 dids 与 filter 中二选一。delete_group 按 name 删除。用 mijia_get_devices 的 group 展开成员。 edit_group 需既有静态组名、did、add、hub_key 和 expected_dids，校验整组未变后增删单个成员。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4739,7 +4739,8 @@
               "list",
               "set_device",
               "set_group",
-              "delete_group"
+              "delete_group",
+              "edit_group"
             ],
             "default": "list"
           },
@@ -4815,6 +4816,23 @@
             },
             "additionalProperties": false,
             "minProperties": 1
+          },
+          "add": {
+            "type": "boolean"
+          },
+          "hub_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "expected_dids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "minItems": 1,
+            "maxItems": 512
           }
         },
         "additionalProperties": false,

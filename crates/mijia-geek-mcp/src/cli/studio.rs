@@ -1,8 +1,13 @@
 //! 1.0 local operations. Only the ordinary reviewed scene path can send commands.
+mod comfort;
+mod homes;
+mod investigation;
 pub(super) mod journal;
+mod migration;
 pub(crate) mod plans;
 mod power;
 mod recipes;
+mod reserve;
 use super::{Error, Result, Tools, Value, home, json};
 use std::{
     io::{Read, Write},
@@ -19,12 +24,16 @@ pub(crate) fn handles(a: &[String]) -> bool {
     let sub = a.get(1).map(String::as_str);
     matches!(
         k,
-        Some("journal" | "energy" | "card" | "recipes" | "commission")
+        Some("homes" | "journal" | "energy" | "card" | "recipes" | "commission")
     ) || matches!(
         (k, sub),
-        (Some("scene"), Some("convert" | "inspect"))
-            | (Some("bridge"), Some("plan" | "doctor"))
-            | (Some("group"), Some("plan"))
+        (
+            Some("scene"),
+            Some("convert" | "inspect" | "inventory" | "import")
+        ) | (Some("bridge"), Some("plan" | "doctor" | "enroll"))
+            | (Some("ac"), Some("review"))
+            | (Some("group"), Some("plan" | "add" | "remove"))
+            | (Some("rules"), Some("checkup" | "timeline"))
     )
 }
 fn save(file: &str, v: &Value) -> Result<()> {
@@ -76,11 +85,24 @@ fn history_file(s: &str) -> Result<Value> {
 }
 async fn online(c: &dyn Tools, args: &[&str]) -> Result<Value> {
     match args {
+        ["homes", tail @ ..] => homes::run(c, tail).await,
         ["journal", verb, options @ ..] if matches!(*verb, "report" | "export") => {
             journal::run(c, verb, options).await
         }
+        ["energy", "sample"] => power::sample(c).await,
         ["energy", args @ ..] => power::run(c, args).await,
         ["card", device] => plans::card(c, device).await,
+        ["card", device, "--live"] => plans::live_card(c, device).await,
+        ["ac", "review", tail @ ..] => comfort::review(c, tail).await,
+        ["group", verb @ ("add" | "remove"), name, did, tail @ ..] => {
+            migration::group(c, verb, name, did, tail).await
+        }
+        ["scene", "import", input, out, "--home", home, "--id", id] => {
+            migration::import(c, &history_file(input)?, home, id, out).await
+        }
+        ["bridge", "enroll", device, name, out, tail @ ..] => {
+            reserve::enroll(c, device, name, out, tail).await
+        }
         ["bridge", "plan", device] => plans::bridge(c, device).await,
         ["bridge", "doctor"] => plans::diagnose(c).await,
         ["scene", "convert", input, output] => plans::convert(c, &file(input)?, output).await,
@@ -88,6 +110,8 @@ async fn online(c: &dyn Tools, args: &[&str]) -> Result<Value> {
             plans::group(c, group, property, value, out).await
         }
         ["recipes", "preview", name, bindings] => recipes::preview(c, name, &file(bindings)?).await,
+        ["rules", "checkup", tail @ ..] => investigation::run(c, None, tail).await,
+        ["rules", "timeline", device, tail @ ..] => investigation::run(c, Some(device), tail).await,
         ["commission"] => plans::commission(c).await,
         _ => Err(BAD),
     }
@@ -99,9 +123,17 @@ pub(crate) async fn run(a: &[String]) -> Result<Value> {
         .filter(|s| *s != "--json")
         .collect::<Vec<_>>();
     match a.as_slice() {
+        ["homes", ..] if std::env::var_os("MIJIA_HOME").is_none() => {
+            Err(Error::Invalid("select MIJIA_HOME first"))
+        }
         ["recipes"] | ["recipes", "list"] => Ok(recipes::list()),
         ["recipes", "show", name] => recipes::show(name),
+        ["scene", "inventory", input] => migration::inventory(&history_file(input)?),
         ["scene", "inspect", input] => plans::inspect(&file(input)?),
+        ["energy", "estimate", input, profiles] => {
+            power::estimate(&history_file(input)?, &file(profiles)?)
+        }
+        ["energy", "estimate", ..] => Err(BAD),
         ["energy", "analyze", input, tail @ ..] => power::offline(&history_file(input)?, tail),
         _ => {
             let client = crate::profile::connect().await?;

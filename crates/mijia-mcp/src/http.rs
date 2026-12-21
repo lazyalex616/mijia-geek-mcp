@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::Handler;
 pub mod access;
 mod readonly;
+mod stream;
 
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 pub type Transport = StreamableHttpService<Handler, LocalSessionManager>;
@@ -262,6 +263,7 @@ impl Options {
 
 struct Shared {
     grants: access::Leases,
+    streams: stream::Registry,
     transports: std::collections::HashMap<&'static str, Transport>,
     options: Options,
     handler: Handler,
@@ -465,12 +467,18 @@ pub fn router(mut handler: Handler, options: Options, stop: CancellationToken) -
         routes = routes.route(path, any(dispatch));
     }
     if options.local_api {
-        for route in ["/api/v1/status", "/api/v1/devices", "/api/v1/events"] {
+        for route in [
+            "/api/v1/status",
+            "/api/v1/devices",
+            "/api/v1/events",
+            "/api/v1/events/stream",
+        ] {
             routes = routes.route(route, get(readonly::get_api));
         }
     }
     routes.with_state(Arc::new(Shared {
         grants: access::Leases::default(),
+        streams: stream::Registry::default(),
         transports,
         options,
         handler,

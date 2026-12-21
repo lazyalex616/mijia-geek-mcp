@@ -351,3 +351,268 @@ async fn delegated_calls_obey_grants_lite_rotations_and_revocation() {
     }
     task.abort()
 }
+
+#[tokio::test]
+async fn existing_editors_can_edit_but_need_explicit_deletion_and_reasons() {
+    let dir = Sandbox::new();
+    let editor = dir.grant(
+        "editor",
+        json!({"permissions":["read","rules"],"expiresInDays":5}),
+        false,
+    );
+    let delete = dir.grant(
+        "cleanup",
+        json!({"permissions":["read","rules","delete"],"expiresInDays":5,"requireReason":true}),
+        false,
+    );
+    let (ops, peer) = support::isolated(true);
+    assert_ne!(
+        ops.invoke("mijia_auth", json!({"passcode":"0".repeat(6)}))
+            .await
+            .is_error,
+        Some(true)
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Handler::with_operations(ops).unwrap(),
+        options(&dir.0, false),
+        CancellationToken::new(),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let e = Client::connect(&base, Some(editor)).await.unwrap();
+    let current = e
+        .call("mijia_get_graph", json!({"id":"demo"}))
+        .await
+        .unwrap();
+    let remove = json!({"id":"demo","baseHash":current["hash"]});
+    let mut dry = remove.clone();
+    dry["dryRun"] = json!(true);
+    assert_eq!(
+        e.call("mijia_delete_graph", dry).await.unwrap()["dryRun"],
+        true
+    );
+    assert!(e.call("mijia_delete_graph", remove.clone()).await.is_err());
+    assert!(peer.writes().is_empty());
+    let create = json!({"name":"private-title","enable":false,"nodes":[mijia_rules::nodes::lookup("onLoad").unwrap().template("init")]});
+    e.call("mijia_create_graph", create).await.unwrap();
+    e.close().await;
+    let prior = peer.writes().len();
+    assert!(prior > 0);
+    let d = Client::connect(&base, Some(delete)).await.unwrap();
+    assert!(d.call("mijia_delete_graph", remove.clone()).await.is_err());
+    assert_eq!(prior, peer.writes().len());
+    let d = d.with_reason("cleanup".into()).unwrap();
+    d.call("mijia_delete_graph", remove).await.unwrap();
+    d.close().await;
+    assert_eq!(peer.writes().len(), prior + 1);
+    let audit = access::client_audit(&dir.0, 2, Some("cleanup")).unwrap();
+    assert_eq!(audit[0]["reason"], "cleanup");
+    assert_eq!(audit[1]["status"], "started");
+    assert_eq!(audit[0]["operationId"], audit[1]["operationId"]);
+    assert_eq!(audit[0]["operationId"].as_str().unwrap().len(), 32);
+    assert!(!access::reason_code("raw private comment"));
+    assert!(
+        !fs::read_to_string(dir.0.join("audit.jsonl"))
+            .unwrap()
+            .contains("private-title")
+    );
+    task.abort();
+}
+
+struct Rings;
+impl mijia_service::telemetry::Reader for Rings {
+    fn identity(&self) -> mijia_service::ports::HubIdentity {
+        mijia_service::ports::HubIdentity([7; 32])
+    }
+    fn native_hub(&self) -> bool {
+        true
+    }
+    fn fetch(&self, request: Value) -> mijia_service::ports::Operation<'_, Value> {
+        Box::pin(async move {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let signal = request["op"] == "signals";
+            let items = if signal {
+                json!([{"source":"hub_signal","transport":"native_mips","observedAt":at,"did":"lamp","siid":2,"eiid":1,"arguments":["PRIVATE"]}])
+            } else {
+                json!([
+                    {"source":"hub_event","transport":"native_mips","observedAt":at,"did":"lamp","siid":2,"piid":1,"value":"PRIVATE"},
+                    {"source":"hub_event","transport":"native_mips","observedAt":at,"did":"lamp","siid":2,"piid":2,"value":123},
+                    {"source":"hub_event","transport":"native_mips","observedAt":at,"did":"foreign","siid":2,"piid":1},
+                    {"source":"ha_cache","transport":"native_mips","observedAt":at,"did":"lamp","siid":2,"piid":1,"value":1,"stale":true}
+                ])
+            };
+            let tag = if signal { "s123.1" } else { "123.1" };
+            Ok(json!({"items":items,"cursor":tag,"gap":request["cursor"]==tag}))
+        })
+    }
+}
+async fn frame(response: &mut reqwest::Response) -> (String, Value) {
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut bytes = vec![];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+            if bytes.windows(2).any(|s| s == b"\n\n") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let s = std::str::from_utf8(&bytes).unwrap();
+    for private in [
+        "lamp",
+        "卧室",
+        "PRIVATE",
+        "123.1",
+        "value",
+        "arguments",
+        "foreign",
+    ] {
+        assert!(!s.contains(private))
+    }
+    let key = |prefix: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .unwrap()
+            .trim()
+    };
+    assert_eq!(key("event:"), "changes");
+    (
+        key("id:").into(),
+        serde_json::from_str(key("data:")).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn native_sse_is_filtered_resumable_redacted_and_revocable() {
+    let dir = Sandbox::new();
+    let auth=dir.grant("events",json!({"permissions":["read","events"],"expiresInDays":3,"rooms":["卧室"],"properties":["2/1"],"devices":["lamp"]}),false);
+    let old = dir.grant(
+        "reader",
+        json!({"permissions":["read"],"expiresInDays":3}),
+        false,
+    );
+    let (ops, peer) = support::isolated(true);
+    let ops = std::sync::Arc::new(
+        std::sync::Arc::try_unwrap(ops)
+            .ok()
+            .unwrap()
+            .with_reader(Some(std::sync::Arc::new(Rings))),
+    );
+    assert_ne!(
+        ops.invoke("mijia_auth", json!({"passcode":"0".repeat(6)}))
+            .await
+            .is_error,
+        Some(true)
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/api/v1/events/stream",
+        listener.local_addr().unwrap()
+    );
+    let app = router(
+        Handler::with_operations(ops).unwrap(),
+        options(&dir.0, true),
+        CancellationToken::new(),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let device = &access::digest(b"lamp")[..16];
+    let room = &access::digest("room:卧室".as_bytes())[..16];
+    let url = format!("{base}?device={device}&room={room}&property=2%2F1");
+    let request = |token: &str| client.get(&url).bearer_auth(token);
+    assert_eq!(request(&old).send().await.unwrap().status(), 403);
+    assert_eq!(
+        request(&auth)
+            .header("origin", "http://example.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for param in [
+        "token=private",
+        "room=a",
+        "device=lamp",
+        "property=1/0",
+        "property=1/1&property=2/2",
+        "cursor=0",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}?{param}"))
+                .bearer_auth(&auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    let (id, first) = frame(&mut request(&auth).send().await.unwrap()).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["device"], device);
+    assert_eq!(first["gap"], false);
+    assert_eq!(
+        request("test-owner")
+            .header("last-event-id", &id)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let (_, continued) = frame(
+        &mut request(&auth)
+            .header("last-event-id", &id)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(continued["gap"], true);
+    let (_, unfiltered) = frame(
+        &mut client
+            .get(&base)
+            .bearer_auth("test-owner")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unfiltered["items"].as_array().unwrap().len(), 3);
+    let (_, scoped) = frame(&mut client.get(&base).bearer_auth(&auth).send().await.unwrap()).await;
+    assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
+    let (_, reset) = frame(
+        &mut client
+            .get(format!("{base}?cursor={}", "0".repeat(32)))
+            .bearer_auth(&auth)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reset["gap"], true);
+    peer.replace_devices(json!({"devList":{"lamp":{"roomName":"other","name":"lamp"}}}));
+    let mut ongoing = request(&auth).send().await.unwrap();
+    let (_, changed) = frame(&mut ongoing).await;
+    assert_eq!(changed["items"], json!([]));
+    fs::remove_file(dir.file("events")).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(6), ongoing.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(request(&auth).send().await.unwrap().status(), 401);
+    assert!(peer.writes().is_empty());
+    task.abort()
+}

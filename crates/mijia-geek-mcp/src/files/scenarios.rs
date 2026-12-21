@@ -48,6 +48,7 @@ struct Peer {
     graphs: Mutex<HashMap<String, Graph>>,
     calls: Mutex<Vec<(String, Value)>>,
     fail: Option<&'static str>,
+    definition: Mutex<String>,
 }
 
 impl Peer {
@@ -61,6 +62,7 @@ impl Peer {
             ),
             calls: Mutex::new(vec![]),
             fail: None,
+            definition: Mutex::new("Original".into()),
         }
     }
     fn writes(&self) -> usize {
@@ -158,8 +160,25 @@ impl Tools for Peer {
                     Ok(json!({"devices":[device(args["dids"][0].as_str().unwrap())]}))
                 }
                 "mijia_get_variables" => Ok(
-                    json!({"scope":"global","count":1,"variables":[{"scope":"global","id":"privateUser","type":"string","value":"private initial"}]}),
+                    json!({"scope":"global","count":1,"variables":[{"scope":"global","id":"privateUser","name":self.definition.lock().unwrap().as_str(),"type":"string","value":"private initial"}]}),
                 ),
+                "mijia_call_api" if args["method"] == "getVarScopeList" => {
+                    Ok(json!({"result":["global"]}))
+                }
+                "mijia_get_devices" => Ok(json!({"count":2,"devices":[
+                    {"did":"oldDevice","model":"test.light","roomName":"Studio"},
+                    {"did":"newDevice","model":"test.light","roomName":"Patio"}]})),
+                "mijia_get_graphs" => {
+                    let mut graphs = self
+                        .graphs
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|g| json!({"id":g.id(),"name":g.name(),"enable":g.enabled()}))
+                        .collect::<Vec<_>>();
+                    graphs.sort_by_key(|g| g["id"].to_string());
+                    Ok(json!({"count":graphs.len(),"graphs":graphs}))
+                }
                 "mijia_get_graph" => {
                     let graph = self.graphs.lock().unwrap()[args["id"].as_str().unwrap()].clone();
                     let revision = graph.revisions()?;
@@ -544,4 +563,259 @@ async fn partial_batch_never_replays_uncertain_or_unsent_steps() {
     assert_eq!(status["canUndo"], false);
     assert!(batch::undo(&peer, &hub(), &manifest, None).await.is_err());
     assert_eq!(peer.writes(), 2);
+    let preview = batch::reconcile(&peer, &hub(), &manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(preview["observations"][0]["observed"], "atOriginal");
+    let done = batch::reconcile(&peer, &hub(), &manifest, preview["plan"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(done["gatewayWrites"], 0);
+    assert_eq!(done["items"][1]["receiptConfirmed"], false);
+    assert_eq!(done["items"][1]["state"], "atOriginal");
+    assert_eq!(done["items"][2]["state"], "notSent");
+    assert_eq!(peer.writes(), 2);
+    let undo = batch::undo(&peer, &hub(), &manifest, None).await.unwrap();
+    assert_eq!(undo["previews"].as_array().unwrap().len(), 1);
+    batch::undo(&peer, &hub(), &manifest, undo["plan"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(peer.writes(), 3);
+}
+
+fn private_root() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+fn snapshot_command(words: &[&str]) -> archive::Command {
+    let args = words[1..].iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    archive::Command::parse(words[0], &args).unwrap().unwrap()
+}
+fn edited(peer: &Peer, id: &str, edit: impl FnOnce(&mut Value)) {
+    let mut graphs = peer.graphs.lock().unwrap();
+    let mut body = serde_json::to_value(&graphs[id]).unwrap();
+    edit(&mut body);
+    graphs.insert(id.into(), Graph::try_from(body).unwrap());
+}
+#[test]
+fn snapshot_flags_reject_ambiguous_selection_and_execution() {
+    for args in [
+        &["snapshot", "tmp", "../name"][..],
+        &["snapshot", "tmp", "x", "--device", "d", "--room", "r"],
+        &["recover", "a", "--execute"],
+        &["recover", "a", "--plan", &hub()],
+        &["recover", "a", "--rule", "a", "--rule", "a"],
+        &["recover", "a", "--device", "d", "--rule", "a"],
+        &["repair", "a", "--execute", "--plan", "bad"],
+        &["verify", "a", "--execute", "--plan", &hub()],
+        &["changes", "a", "b", "c"],
+        &["reconcile", "a", "--plan", &hub()],
+    ] {
+        assert!(Command::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err());
+    }
+}
+#[tokio::test]
+async fn archive_checks_both_copies_quarantines_and_rebuilds_without_hub_writes() {
+    let dir = private_root();
+    let peer = Peer::new();
+    let root = dir.path().to_str().unwrap();
+    let saved = daily_archive(&peer, dir.path()).await.unwrap();
+    let target = Path::new(saved["path"].as_str().unwrap());
+    assert_eq!(saved["alreadySaved"], false);
+    assert_eq!(
+        daily_archive(&peer, dir.path()).await.unwrap()["alreadySaved"],
+        true
+    );
+    let backup = target.join("backup.json");
+    let original = read(&backup).unwrap();
+    assert!(!original.contains("private initial"));
+    let check = || {
+        snapshot_command(&["verify", root])
+            .offline()
+            .unwrap()
+            .unwrap()
+    };
+    let preview = || {
+        snapshot_command(&["repair", root])
+            .offline()
+            .unwrap()
+            .unwrap()
+    };
+    let repair = |v: &Value| {
+        snapshot_command(&[
+            "repair",
+            root,
+            "--execute",
+            "--plan",
+            v["plan"].as_str().unwrap(),
+        ])
+        .offline()
+    };
+    assert_eq!(check()["complete"], true);
+    fs::write(&backup, original.replace("Original", "Damaged")).unwrap();
+    assert!(daily_archive(&peer, dir.path()).await.is_err());
+    let plan = preview();
+    assert_eq!(plan["items"][0]["source"], "versions");
+    fs::write(&backup, b"broken").unwrap();
+    assert!(repair(&plan).is_err());
+    let done = repair(&preview()).unwrap().unwrap();
+    let quarantine = Path::new(done["rebuilt"][0]["quarantined"].as_str().unwrap());
+    assert_eq!(read(&quarantine.join("backup.json")).unwrap(), "broken");
+    assert_eq!(original, read(&backup).unwrap());
+    let index: Value = serde_json::from_str(&read(&target.join("index.json")).unwrap()).unwrap();
+    let member = target.join(index["versions"]["first"].as_str().unwrap());
+    fs::write(&member, b"broken").unwrap();
+    assert_eq!(check()["damaged"], 1);
+    let plan = preview();
+    assert_eq!(plan["items"][0]["source"], "backup");
+    repair(&plan).unwrap();
+    assert_eq!(check()["complete"], true);
+    fs::write(target.join("index.json"), b"bad").unwrap();
+    fs::write(target.join("mine.txt"), "mine").unwrap();
+    assert_eq!(preview()["repairable"], 0);
+    fs::remove_file(target.join("mine.txt")).unwrap();
+    repair(&preview()).unwrap();
+    assert_eq!(check()["complete"], true);
+    assert_eq!(peer.writes(), 0);
+}
+#[tokio::test]
+async fn named_recovery_keeps_later_user_changes_and_blocks_changed_variables() {
+    let dir = private_root();
+    let peer = Peer::new();
+    let root = dir.path().to_str().unwrap();
+    let save = snapshot_command(&[
+        "snapshot", root, "晚间", "--rule", "first", "--rule", "second",
+    ]);
+    let initial = save.run(&peer, &hub()).await.unwrap();
+    let path = initial["path"].as_str().unwrap();
+    assert_eq!(initial["graphs"], 2);
+    assert!(save.run(&peer, &hub()).await.is_err());
+    let changed = |g: &mut Value| {
+        g["nodes"][1]["props"]["value"] = json!(false);
+        g["cfg"]["enable"] = json!(false);
+        g["cfg"]["userData"]["name"] = json!("Newest name");
+    };
+    for id in ["first", "second", "third"] {
+        edited(&peer, id, changed);
+    }
+    let b = snapshot_command(&["snapshot", root, "second", "--room", "Studio"])
+        .run(&peer, &hub())
+        .await
+        .unwrap();
+    assert_eq!(b["graphs"], 3);
+    let diff = snapshot_command(&[
+        "changes",
+        path,
+        b["path"].as_str().unwrap(),
+        "--device",
+        "oldDevice",
+    ])
+    .offline()
+    .unwrap()
+    .unwrap();
+    assert_eq!(diff["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        snapshot_command(&["changes", path, "--room", "Studio"])
+            .run(&peer, &hub())
+            .await
+            .unwrap()["changes"],
+        diff["changes"]
+    );
+    let preview = snapshot_command(&["recover", path, "--rule", "first"]);
+    let p = preview.run(&peer, &hub()).await.unwrap();
+    let apply = |v: &Value| {
+        snapshot_command(&[
+            "recover",
+            path,
+            "--rule",
+            "first",
+            "--execute",
+            "--plan",
+            v["plan"].as_str().unwrap(),
+        ])
+    };
+    *peer.definition.lock().unwrap() = "New variable name".into();
+    let blocked = preview.run(&peer, &hub()).await.unwrap();
+    assert_eq!(blocked["blocked"][0]["variables"][0]["id"], "privateUser");
+    assert!(!blocked.to_string().contains("private initial"));
+    assert!(apply(&p).run(&peer, &hub()).await.is_err());
+    *peer.definition.lock().unwrap() = "Original".into();
+    edited(&peer, "first", |g| {
+        g["cfg"]["userData"]["name"] = json!("Renamed again")
+    });
+    assert!(apply(&p).run(&peer, &hub()).await.is_err());
+    let ok = preview.run(&peer, &hub()).await.unwrap();
+    assert_eq!(peer.writes(), 0);
+    let done = apply(&ok).run(&peer, &hub()).await.unwrap();
+    assert_eq!(peer.writes(), 1);
+    assert_eq!(done["executed"], true);
+    assert!(apply(&ok).run(&peer, &hub()).await.is_err());
+    let now = history::fetch(&peer, "first", &hub()).await.unwrap();
+    assert_eq!(now["graph"]["cfg"]["enable"], false);
+    assert_eq!(now["graph"]["cfg"]["userData"]["name"], "Renamed again");
+    assert_eq!(now["graph"]["nodes"][1]["props"]["value"], true);
+    assert_eq!(
+        history::fetch(&peer, "second", &hub()).await.unwrap()["graph"]["nodes"][1]["props"]["value"],
+        false
+    );
+    assert_eq!(
+        snapshot_command(&["verify", root])
+            .offline()
+            .unwrap()
+            .unwrap()["complete"],
+        true
+    );
+    let manifest = Path::new(done["batch"].as_str().unwrap());
+    let undo = batch::undo(&peer, &hub(), manifest, None).await.unwrap();
+    batch::undo(&peer, &hub(), manifest, undo["plan"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(
+        history::fetch(&peer, "first", &hub()).await.unwrap()["graph"]["nodes"][1]["props"]["value"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn reviewed_after_state_is_not_a_delivery_receipt_or_permission_to_replay() {
+    let dir = private_root();
+    let peer = Peer::new();
+    let original = history::fetch(&peer, "first", &hub()).await.unwrap();
+    let path = history::archive(dir.path(), &original, "test", "before").unwrap();
+    edited(&peer, "first", |g| {
+        g["nodes"][1]["props"]["value"] = json!(false)
+    });
+    let mut proposal = history::fetch(&peer, "first", &hub()).await.unwrap();
+    proposal["graphId"] = json!("first");
+    proposal["wouldCreateVariables"] = json!([]);
+    let batch = batch::Batch::create(&hub(), "fixture", &[path], &[&proposal]).unwrap();
+    batch.dispatched(0).unwrap();
+    let r = batch::reconcile(&peer, &hub(), &batch.path, None)
+        .await
+        .unwrap();
+    assert_eq!(r["observations"][0]["observed"], "atExpected");
+    edited(&peer, "first", |g| g["cfg"]["enable"] = json!(false));
+    assert!(
+        batch::reconcile(&peer, &hub(), &batch.path, r["plan"].as_str())
+            .await
+            .is_err()
+    );
+    edited(&peer, "first", |g| g["cfg"]["enable"] = json!(true));
+    let a = batch::reconcile(&peer, &hub(), &batch.path, r["plan"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(a["items"][0]["reviewedReadback"], true);
+    assert_eq!(a["items"][0]["receiptConfirmed"], false);
+    assert_eq!(a["canUndo"], true);
+    assert_eq!(peer.writes(), 0);
+    assert!(
+        batch::reconcile(&peer, &hub(), &batch.path, r["plan"].as_str())
+            .await
+            .is_err()
+    );
 }

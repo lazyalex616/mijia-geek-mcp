@@ -98,21 +98,23 @@ pub(super) async fn run(c: &dyn Tools, verb: &str, args: &[&str]) -> Result<Valu
     if samples["hubKey"] != events["hubKey"] {
         return Err(Error::Replaced);
     }
-    let mut gaps = 0;
+    let mut detail = Vec::new();
     let mut signals = vec![];
     let mut activity = vec![];
     for e in events["items"].as_array_mut().ok_or(BAD)?.drain(..) {
         match e["kind"].as_str() {
-            Some("gap") => gaps += 1,
+            Some("gap") => detail.push(e),
             Some("signal") => signals.push(e),
             Some("link" | "input" | "receipt") => activity.push(e),
             _ => return Err(BAD),
         }
     }
+    let gaps = detail.len();
     let truncated = events["truncated"] == true || samples["truncated"] == true;
     let mut result = json!({"hubKey":samples["hubKey"],"from":samples["from"],"to":events["to"],"gaps":gaps,"truncated":truncated,
         "retentionLimited":samples["retentionLimited"]==true||events["retentionLimited"]==true,
-        "measurement":"observations_only","parametersStored":false,"localOnly":true,"execute":false});
+        "gapDetails":detail,"sampleRetentionLimited":samples["retentionLimited"],"eventRetentionLimited":events["retentionLimited"],
+        "samplesTruncated":samples["truncated"],"eventsTruncated":events["truncated"],"measurement":"observations_only","parametersStored":false,"localOnly":true,"execute":false});
     let rows = samples["items"].take();
     let counts = json!({"readings":rows.as_array().ok_or(BAD)?.len(),"events":signals.len(),"activity":activity.len()});
     result["counts"] = counts.clone();
@@ -157,7 +159,7 @@ pub(super) async fn run(c: &dyn Tools, verb: &str, args: &[&str]) -> Result<Valu
     Ok(result)
 }
 
-fn review(data: &Value, activity: &[Value]) -> Value {
+pub(super) fn review(data: &Value, activity: &[Value]) -> Value {
     let mut rules = BTreeMap::<&str, [usize; 3]>::new();
     let mut repeats = BTreeMap::<(&str, &str), u64>::new();
     let mut rapid = vec![];

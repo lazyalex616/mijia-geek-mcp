@@ -22,6 +22,9 @@ pub(super) async fn get_api(State(shared): State<Arc<Shared>>, req: Request) -> 
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let route = req.uri().path();
+    if route == "/api/v1/events/stream" {
+        return stream::open(shared, actor, req);
+    }
     if route != "/api/v1/events" && req.uri().query().is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -52,7 +55,9 @@ pub(super) async fn get_api(State(shared): State<Arc<Shared>>, req: Request) -> 
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let reply = if let Some(actor) = actor {
-        actor.call(&shared.handler.operations, name, args).await
+        actor
+            .call(&shared.handler.operations, name, args, None)
+            .await
     } else {
         shared.handler.operations.invoke(name, args).await
     };
@@ -70,7 +75,7 @@ pub(super) async fn get_api(State(shared): State<Arc<Shared>>, req: Request) -> 
                 .flatten()
                 .map(|d| {
                     json!({
-                        "device":id(d),"category":d["category"],"online":d["online"].as_bool()
+                        "device":id(d),"room":d["roomName"].as_str().map(room_id),"category":d["category"],"online":d["online"].as_bool()
                     })
                 })
                 .collect::<Vec<_>>();
@@ -86,6 +91,9 @@ pub(super) async fn get_api(State(shared): State<Arc<Shared>>, req: Request) -> 
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
-fn id(v: &Value) -> String {
+pub(super) fn room_id(room: &str) -> String {
+    access::digest(format!("room:{room}").as_bytes())[..16].into()
+}
+pub(super) fn id(v: &Value) -> String {
     access::digest(v["did"].as_str().unwrap_or("").as_bytes())[..16].into()
 }

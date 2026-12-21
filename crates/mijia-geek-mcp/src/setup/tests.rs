@@ -232,9 +232,29 @@ fn fixture(dir: &Path, asset: &str, data: &[u8]) -> PathBuf {
         format!("{}  {asset}\n", sha(data)),
     )
     .unwrap();
+    let sum = fs::read(dir.join(format!("{asset}.sha256"))).unwrap();
+    fs::write(
+        dir.join(format!("{asset}.sha256.sig")),
+        packages::fixture_key().sign(&sum).as_ref(),
+    )
+    .unwrap();
     path
 }
 
+#[test]
+fn verifies_detached_signatures_and_rejects_checksum_replacement() {
+    let (_dir, root) = sandbox();
+    let p = fixture(&root, "fixture.tar.gz", b"known");
+    let args = ["verify", "--archive", p.to_str().unwrap()];
+    assert_eq!(run_args(&args).unwrap()["verified"], true);
+    fs::write(&p, b"replaced").unwrap();
+    fs::write(
+        root.join("fixture.tar.gz.sha256"),
+        format!("{}  fixture.tar.gz\n", sha(b"replaced")),
+    )
+    .unwrap();
+    assert!(run_args(&args).is_err());
+}
 #[test]
 fn offline_release_archives_verify_outer_and_inner_digests_before_execution() {
     let (_dir, root) = sandbox();

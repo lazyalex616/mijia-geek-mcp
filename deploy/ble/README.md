@@ -41,7 +41,7 @@ Example policy for a synthetic address:
 ```
 
 Current candidate model names follow the [Xiaomi BLE model table](https://github.com/Bluetooth-Devices/xiaomi-ble/blob/main/src/xiaomi_ble/devices.py).
-MJWSD05MMC reports temperature in Celsius and humidity in percent. MCCGQ02HL
+MJWSD05MMC, MJWSD06MMC, LYWSD02MMC and LYWSD03MMC report temperature in Celsius and humidity in percent. These are candidates for authenticated MiBeacon firmware only. No compatibility claim is made for T9. For older releases such as xiaomi-ble 0.12.2, an authorized model and matching product number (including 0x2832 for MJWSD05MMC) may temporarily supply a missing device entry while decoding one frame. Existing entries are never replaced. Only encrypted MiBeacon v4/v5 objects with successful library verification are accepted. The optional synthetic frame test uses the installed library and pycryptodomex to check combined 0x100D, 0x4C01 temperature, 0x4C02/08 humidity and 0x4C03 battery data, as well as rejection of other keys and models. Actual firmware may use other objects. MCCGQ02HL
 contact true means open. RTCGQ02LM motion true means a motion event. Lack of a
 motion event cannot establish absence. Battery is optional. The receiver only
 accepts the model configured for each address and requires library-verified
@@ -52,9 +52,10 @@ generatedAt and items. Only the latest value per device and field is retained.
 Exit status 0 means all expected fields appeared for the configured sensors,
 2 means incomplete observation, 1 means an error. Neither completion nor
 a verified broadcast proves that an imported document remains trustworthy.
-## Continuous monitor for Linux
 
-The optional `watch.py` companion uses the same private sensor roster, keys, passive BlueZ driver and verified decoder. Run it as an ordinary account which already has passive scanning access. It does not enroll hardware, log in to Xiaomi or require a running HA instance. Keep the receiver files together. The shipped CLI and server never start the companion on their own.
+## Continuous monitor for Linux and Windows
+
+The optional `watch.py` companion uses the same private sensor roster, keys, passive receiver and verified decoder. Linux uses BlueZ. Windows uses [Bleak WinRT passive mode](https://bleak.readthedocs.io/en/latest/_modules/bleak/backends/winrt/scanner.html), requires pywin32 and owner-only inherited permissions for every file in a local private directory. Windows cannot execute scenes. Run it as an ordinary account which already has passive scanning access. It does not enroll hardware, log in to Xiaomi or require a running HA instance. Keep the receiver files together. The shipped CLI and server never start the companion on their own.
 
 Prepare a separate private state directory (mode 0700) per receiver, and an owner-only policy file (0400/0600). This sample monitors a humidity threshold without controlling anything.
 
@@ -83,9 +84,18 @@ python -IB deploy/ble/watch.py --monitor --state /private/ble-state \
 python -IB deploy/ble/watch.py --status --state /private/ble-state --limit 50
 ```
 
+The optional `--register` operation in place of `--monitor` initializes the state directory database and checks the supplied private configuration without starting a scanner. The directory must already exist. No bindkey is stored in SQLite. Use a new state directory after changing devices, addresses or policy. History accepts inclusive Unix milliseconds and a limit of 1–500. It returns the newest observations first. Example commands follow.
+
+```sh
+python -IB deploy/ble/watch.py --register --state /private/ble-state \
+  --config /private/watch.json --policy /private/sensors.json --keys /private/keys.json
+python -IB deploy/ble/watch.py --history --device study --property temperature \
+  --state /private/ble-state --since 1700000000000 --until 1700086400000 --limit 100
+```
+
 - Use an existing supervisor to run the monitor. Only one process can own a state directory. A changed roster, key or rule configuration stops an active process. Start a new, private state directory after reviewing changes to the roster or rules. Preserve unresolved receipts for investigation before changing any state.
 - SQLite retains observed values, receipt times in Unix milliseconds, RSSI, local alerts and the latest verified sighting. The oldest samples are pruned by age and count approximately every 30 seconds. The event log keeps at most 4096 entries. The normal deduplication window stores up to 250000 packet fingerprints for one day. No addresses, keys or raw frames go into the report. SQLite history is private and unencrypted.
-- `--status` only reads the local database. Review `generatedAt`, `lastSeen`, `quiet`, `events` and `unconfirmed`. A quiet stream raises a local `no_recent_frames` event once. New authenticated data records `frames_resumed`. A silent motion or contact sensor may simply be idle. A stopped monitor cannot alert on itself. There is no network notification recipient.
+- `--status` only reads the local database. Review `generatedAt`, `lastSeen`, `quiet`, `events` and `unconfirmed`. A quiet stream raises a local `no_recent_frames` event once. New authenticated data records `frames_resumed`. A silent motion or contact sensor may simply be idle. A stopped monitor cannot alert on itself. Only the optional notification command invokes a local sender.
 - Rules use `gt`, `lt` or `eq` and a 30–86400 second cooldown. The first sample after startup or a long gap only establishes a baseline. A transition from false to true creates a local threshold event. Repeated high samples do not keep triggering the same action. Imported observations and self-tests cannot trigger this service.
 
 ### Optional authorized local lighting
@@ -124,3 +134,32 @@ python -IB deploy/ble/compare.py --state /private/ble-state \
 The second command reads SQLite in read-only mode. No keys, radio, network or actions are used. It pairs the earliest compatible observations in time order, once each, inside the export window. Numeric bias is BLE minus hub in Celsius or percentage points. Contact and motion use boolean disagreement counts. Coverage is the fraction matched on each side, or null for an empty series. Duplicates count identical timestamp/value rows after packet deduplication. Conflicting rows are rejected. RSSI summarizes retained BLE samples in dBm.
 
 Quiet intervals include both window edges. Silence, clock drift, a change-only journal and retention limits can all reduce coverage. Check the export's gap count and truncation flags. These observations cannot establish packet loss or an outage. Keep bindings, clock settings and the state directory specific to one home.
+
+### Optional multi-receiver reporting and notifications
+
+Use a private state directory on each receiver and a different one for the collector. Start each receiver with `--monitor --forward` and its usual private files. Forwarding only queues freshly authenticated radio data. No pre-decoded import is available. The queue holds at most 4096 frames for up to five minutes. SQLite retains the usual local history even when forwarding is unavailable.
+
+Provision an existing strictly verified SSH profile per receiver with a dedicated restricted key and a forced command on the collector. Restrict it to the exact collect invocation for its own node. Disable forwarding, PTY and shell access. Keep these credentials separate from device bindkeys and MCP credentials. No SSH listener or configuration is installed by this project. Use unique random 32-byte secrets in hex for node authentication. Store them in owner-only files, never as command arguments. Example structures with placeholders follow.
+
+```json
+{"node":"west","profile":"ble-collector","key":"<node secret>"}
+```
+
+```json
+{"west":{"key":"<matching node secret>","devices":["study"]}}
+```
+
+Run push periodically on the receiver. The second command is the server-side forced command. Use absolute interpreter and script paths in the SSH deployment. The collector needs its own sensor allowlist and a notification-only policy with no actions, scenes or BLE keys.
+
+```sh
+python -IB deploy/ble/relay.py push --state /private/ble-state --credentials /private/node.json
+python -IB deploy/ble/relay.py collect --node west --state /private/aggregate \
+  --config /private/watch.json --policy /private/sensors.json --credentials /private/nodes.json
+python -IB deploy/ble/relay.py tick --state /private/aggregate \
+  --config /private/watch.json --policy /private/sensors.json
+python -IB deploy/ble/watch.py --notify --state /private/aggregate --sender /usr/local/bin/homelab-notify
+```
+
+Keep clocks synchronized. A push uses SSH and a separate HMAC-SHA256 per receiver, checks an authenticated receipt and acknowledges at most 64 queued frames. The collector checks node identity, permitted aliases, model and address binding, sample age and ranges. Repeated frame fingerprints are counted once across receivers within the bounded deduplication window. The collector trusts approved receivers for observations only. It cannot execute a scene. Run tick every 30 seconds to detect silent receivers even when nothing arrives. Use `--status`, `--history` or `compare.py` on the aggregate directory.
+
+Notifications are opt-in. Schedule the last command on Linux only when the existing local sender is authorized. It groups threshold, quiet and resumed events from the last ten minutes into a single notice, at most once per minute. No names, values or device identifiers are sent. An unconfirmed response exits with status 2 and is never automatically replayed. Keep the sender and its parent directories under trusted ownership.

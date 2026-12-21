@@ -16,7 +16,48 @@ use std::{
 mod scope;
 mod storage;
 pub(crate) use scope::DeviceGuard;
-pub use storage::{audit_tail, list, private, read_private, valid_name};
+pub use storage::{audit_tail, client_audit, list, private, read_private, valid_name};
+
+/// Deliberately closed vocabulary. Neither free-form client text nor a request
+/// header may become an audit field.
+pub fn reason_code(word: &str) -> bool {
+    matches!(
+        word,
+        "maintenance" | "fix" | "feature" | "rollback" | "cleanup" | "manual" | "test"
+    )
+}
+pub(crate) const REASON: &str = "mijia/reason";
+
+/// Host-local changes are indexed by their affected grant, never the key path.
+pub fn admin_audit(
+    dir: &Path,
+    client: &str,
+    op: &str,
+    id: Option<&str>,
+    reason: &str,
+) -> Option<String> {
+    if !valid_name(client)
+        || !matches!(op, "issue" | "rotate" | "revoke")
+        || !(reason.is_empty() || reason_code(reason))
+    {
+        return None;
+    }
+    let trace = match id {
+        Some(s) if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) => s.to_owned(),
+        Some(_) => return None,
+        None => uuid::Uuid::new_v4().simple().to_string(),
+    };
+    storage::record(
+        dir,
+        client,
+        &format!("access_{op}"),
+        if id.is_some() { "ok" } else { "started" },
+        "write",
+        "",
+        (reason, &trace),
+    )
+    .then_some(trace)
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -27,6 +68,8 @@ pub enum Permission {
     Control,
     Camera,
     Manage,
+    Delete,
+    Events,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -34,6 +77,8 @@ pub enum Permission {
 pub struct Policy {
     pub permissions: Vec<Permission>,
     pub expires_in_days: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_reason: bool,
     #[serde(default)]
     pub devices: Vec<String>,
     #[serde(default)]
@@ -111,7 +156,9 @@ impl Policy {
         };
         (1..=365).contains(&self.expires_in_days)
             && self.permissions.contains(&Permission::Read)
-            && self.permissions.len() <= 6
+            && self.permissions.len() <= 8
+            && (!self.permissions.contains(&Permission::Delete)
+                || self.permissions.contains(&Permission::Rules))
             && self
                 .permissions
                 .iter()
@@ -121,7 +168,10 @@ impl Policy {
                 || self.permissions.iter().all(|p| {
                     matches!(
                         p,
-                        Permission::Control | Permission::Preview | Permission::Read
+                        Permission::Control
+                            | Permission::Preview
+                            | Permission::Read
+                            | Permission::Events
                     )
                 }))
             && subs(&self.devices)
@@ -175,6 +225,9 @@ impl Policy {
             "get_devices" | "get_properties" | "get_history" | "status" => true,
             _ if self.scoped() => false,
             _ if !contract.write => true,
+            "delete_graph" if args["dryRun"] != true => {
+                self.permissions.contains(&Rules) && self.permissions.contains(&Delete)
+            }
             "patch_graph" | "put_graph_text" | "update_graph" | "create_graph" | "delete_graph"
             | "toggle_graph" | "graph_draft_commit" => {
                 self.permissions.contains(&Rules)
@@ -237,14 +290,44 @@ impl Principal {
             grant: Some(Arc::new(grant)),
         })
     }
+    pub(super) fn streaming(&self) -> bool {
+        self.live()
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|g| g.policy.permissions.contains(&Permission::Events))
+    }
+    pub(super) fn stream_scope(&self) -> Option<&Policy> {
+        self.grant.as_ref().map(|g| &g.policy)
+    }
+    pub(super) fn actor(&self) -> &str {
+        self.grant.as_deref().map_or("owner", |g| g.name.as_str())
+    }
+    pub(super) fn stream_audit(&self, status: &str) {
+        self.audit("event_stream", status, "read", "", ("", ""));
+    }
     fn live(&self) -> bool {
         self.grant
             .as_ref()
             .is_none_or(|g| g.active() && Grant::load(&self.dir, &g.name).as_ref() == Some(g))
     }
-    fn audit(&self, name: &str, outcome: &str, kind: &str, subject: &str) -> bool {
-        let actor = self.grant.as_deref().map_or("owner", |g| g.name.as_str());
-        storage::record(&self.dir, actor, name, outcome, kind, subject)
+    fn audit(
+        &self,
+        name: &str,
+        outcome: &str,
+        kind: &str,
+        subject: &str,
+        context: (&str, &str),
+    ) -> bool {
+        storage::record(
+            &self.dir,
+            self.actor(),
+            name,
+            outcome,
+            kind,
+            subject,
+            context,
+        )
     }
     pub(crate) fn denied(&self, name: &str) {
         self.audit(
@@ -256,6 +339,7 @@ impl Principal {
             "denied",
             "unknown",
             "",
+            ("", ""),
         );
     }
     pub(crate) async fn call(
@@ -263,6 +347,7 @@ impl Principal {
         ops: &Operations,
         name: &str,
         mut args: Value,
+        reason: Option<&Value>,
     ) -> CallToolResult {
         let guard = self
             .grant
@@ -290,6 +375,17 @@ impl Principal {
             return denied();
         }
         let mutating = contract.mutating(&args);
+        let reason = match reason {
+            Some(Value::String(code)) if reason_code(code) => code.as_str(),
+            None if !mutating || self.grant.as_ref().is_none_or(|g| !g.policy.require_reason) => "",
+            _ => return denied(),
+        };
+        let trace = if mutating {
+            uuid::Uuid::new_v4().simple().to_string()
+        } else {
+            String::new()
+        };
+        let context = (reason, trace.as_str());
         let kind = if mutating {
             "write"
         } else if contract.write {
@@ -301,7 +397,8 @@ impl Principal {
         if !self.live() {
             return denied();
         }
-        if mutating && !self.audit(name, "started", kind, &subject) && self.grant.is_some() {
+        if mutating && !self.audit(name, "started", kind, &subject, context) && self.grant.is_some()
+        {
             return result::error("Error: audit unavailable, write refused");
         }
         let mut reply = ops
@@ -318,7 +415,7 @@ impl Principal {
         } else {
             "ok"
         };
-        self.audit(name, outcome, kind, &subject);
+        self.audit(name, outcome, kind, &subject, context);
         if let Some(policy) = guard {
             reply = policy.filter(name, reply)
         }

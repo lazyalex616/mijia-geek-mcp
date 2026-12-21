@@ -35,6 +35,9 @@ LABELS = {
     "low_battery": "设备电量低于 20%",
     "chatter": "设备连续快速开关，请检查重复触发和相反动作",
     "archive": "历史记录异常",
+    "storage_space": "历史卷可用空间不足",
+    "maintenance": "后台观察或备份检查异常",
+    "grants_due": "本地客户端授权即将到期",
     "automation": "本地自动化异常",
     "other": "其他检查异常",
 }
@@ -141,6 +144,14 @@ def sample(raw, now):
                 or not isinstance(codes, list) or not all(isinstance(c, str) for c in codes)):
             raise ValueError()
         result = {c if c in LABELS and c != "unreadable" else "other" for c in codes}
+        scheduler=report.get("scheduler")
+        if isinstance(scheduler,dict):
+            if scheduler.get("lowSpace") is True:
+                result.add("storage_space")
+            if scheduler.get("ok") is not True:
+                result.add("maintenance")
+            if count(scheduler.get("expiring")) and scheduler["expiring"]:
+                result.add("grants_due")
         hub = report.get("nativeHub")
         remaining = hub.get("remainingSeconds") if isinstance(hub, dict) else None
         urgent = type(remaining) is int and 0 <= remaining <= 86400
@@ -151,6 +162,8 @@ def sample(raw, now):
         if urgent:
             result.add("certificate")
         unknown, notes = evidence(report, result)
+        if not isinstance(scheduler,dict):
+            unknown.update({"storage_space","maintenance","grants_due"} - result)
         if type(remaining) is not int:
             unknown.update({"certificate", "cert_week", "cert_due"} - result)
         return result, urgent, unknown, notes
@@ -316,6 +329,7 @@ def main():
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/homelab-notify"))
     parser.add_argument("--test", action="store_true", help="Send one synthetic notification only")
+    parser.add_argument("--scheduled", action="store_true",help="Check local maintenance heartbeat")
     parser.add_argument("--dry-run", action="store_true", help="No state writes and no sender call")
     args = parser.parse_args()
     if not args.sender.is_absolute() or not args.test and (
@@ -325,7 +339,21 @@ def main():
         if args.test:
             result = "would-notify" if args.dry_run else send(args.sender, TEST)
         else:
-            result = process(args.state_dir, args.sender, sys.stdin.buffer.read(MAX_BYTES + 1), args.dry_run)
+            raw = sys.stdin.buffer.read(MAX_BYTES + 1)
+            if args.scheduled and len(raw)<=MAX_BYTES:
+                try:
+                    service=json.loads(raw)
+                    info={"ok":False}
+                    checkpoint=args.state_dir / "last.json"
+                    if checkpoint.is_file() and not checkpoint.is_symlink() and checkpoint.stat().st_size<=4096:
+                        ready=json.loads(checkpoint.read_bytes())
+                        if 0<=int(time.time())-ready["at"]<1050:
+                            info=ready
+                    service["scheduler"]=info
+                    raw=json.dumps(service).encode()
+                except (OSError,ValueError,TypeError,KeyError):
+                    pass
+            result = process(args.state_dir, args.sender, raw, args.dry_run)
     except (OSError, ValueError, TypeError, RecursionError, ImportError):
         result = "state-error"
     print(result)

@@ -97,7 +97,7 @@ pub(super) struct Clock<'a> {
 }
 
 impl<'a> Clock<'a> {
-    pub fn parse(s: &'a Value) -> Result<Self> {
+    pub fn parse(s: &'a Value, extended: bool) -> Result<Self> {
         let weekday_hint = match s.get("weekday") {
             Some(v) => Some(
                 unsigned(v)
@@ -123,7 +123,7 @@ impl<'a> Clock<'a> {
         let until = s
             .get("untilMs")
             .map_or(Some(DAY - 1), unsigned)
-            .filter(|n| *n <= 31 * DAY)
+            .filter(|n| *n <= if extended { 90 * DAY } else { 31 * DAY })
             .ok_or("untilMs out of range")?;
         let calendar = s.get("calendar");
         if calendar.is_some_and(|c| !c.is_object()) {

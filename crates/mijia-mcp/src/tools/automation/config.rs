@@ -116,7 +116,34 @@ fn minimum() -> u64 {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Night {
+    pub start_minute: u16,
+    pub end_minute: u16,
+    pub target: u8,
+    #[serde(default)]
+    pub fan: Option<u8>,
+}
+impl Night {
+    pub fn active(&self, at: u64) -> bool {
+        let minute = ((at / 60000 + 480) % 1440) as u16;
+        if self.start_minute < self.end_minute {
+            (self.start_minute..self.end_minute).contains(&minute)
+        } else {
+            minute >= self.start_minute || minute < self.end_minute
+        }
+    }
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Comfort {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night: Option<Night>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy: Option<Address>,
+    #[serde(default)]
+    pub adaptive: bool,
+    #[serde(default)]
+    pub coordinate: bool,
     pub device: String,
     #[serde(rename = "deviceKey", skip_serializing)]
     pub key: String,
@@ -146,6 +173,17 @@ impl Comfort {
             && self.key.len() == 32
             && self.key.bytes().all(|c| c.is_ascii_hexdigit())
             && valid_sensor(&self.sensor)
+            && self.night.as_ref().is_none_or(|n| {
+                n.start_minute < 1440
+                    && n.end_minute < 1440
+                    && n.start_minute != n.end_minute
+                    && (16..=32).contains(&n.target)
+                    && n.fan.is_none_or(|f| f <= 3)
+            })
+            && self
+                .occupancy
+                .as_ref()
+                .is_none_or(|a| a != &self.sensor && valid_sensor(a))
             && self.mode <= 1
             && (16..=32).contains(&self.target)
             && (0.5..=5.0).contains(&self.hysteresis)
@@ -250,7 +288,12 @@ impl Policy {
         let mut vars = HashSet::new();
         let mut mapped = HashSet::new();
         let mut zones = HashSet::new();
-        let mut total = self.comfort.len();
+        let mut total = self.comfort.len()
+            + self
+                .comfort
+                .iter()
+                .filter(|c| c.occupancy.is_some())
+                .count();
         self.hub_did == trusted
             && !trusted.is_empty()
             && trusted.bytes().all(|c| c.is_ascii_digit())

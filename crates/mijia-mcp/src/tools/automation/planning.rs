@@ -67,6 +67,8 @@ impl Comfort {
             Some((row["power"].as_bool()?, row["mode"].as_u64()?, t))
         };
         let Some((power, mode, room)) = data() else {
+            record.baseline = None;
+            record.band_extra = 0.;
             record.power = None;
             return Err("no_fresh_data");
         };
@@ -82,12 +84,48 @@ impl Comfort {
         if power && mode != u64::from(self.mode) {
             return Err("different_mode");
         }
-        let offset = (room - f64::from(self.target)) * if self.mode == 0 { 1. } else { -1. };
-        if if power {
-            offset > -self.hysteresis
-        } else {
-            offset < self.hysteresis
-        } {
+        let night = self.night.as_ref().filter(|n| n.active(now));
+        let target = night.map_or(self.target, |n| n.target);
+        if self.adaptive {
+            if let Some((v, t)) = record.baseline
+                && (180000..=600000).contains(&now.saturating_sub(t))
+            {
+                record.band_extra = (((room - v).abs() - 0.3) * 0.5).clamp(0., 1.);
+                record.baseline = Some((room, now));
+            } else if record
+                .baseline
+                .is_none_or(|(_, t)| t > now || now - t > 600000)
+            {
+                record.baseline = Some((room, now));
+                record.band_extra = 0.;
+            }
+        }
+        if !power && let Some(p) = &self.occupancy {
+            match frame.sensors.get(p) {
+                Some(v) if v == true || v == 1 => (),
+                Some(v) if v == false || v == 0 => return Err("vacant_start_blocked"),
+                _ => return Err("no_fresh_presence"),
+            }
+        }
+        if !power && self.coordinate {
+            if frame.ac["complete"] != true {
+                return Err("coordination_incomplete");
+            }
+            for other in frame.ac["devices"]
+                .as_array()
+                .ok_or("coordination_incomplete")?
+            {
+                if other["online"] != true || !other["power"].is_boolean() {
+                    return Err("coordination_incomplete");
+                }
+                if other["power"] == true && other["mode"] != self.mode {
+                    return Err("opposing_vrf_mode");
+                }
+            }
+        }
+        let band = (self.hysteresis + record.band_extra).min(5.);
+        let offset = (room - f64::from(target)) * if self.mode == 0 { 1. } else { -1. };
+        if if power { offset > -band } else { offset < band } {
             return Err("deadband");
         }
         let minimum = if power {
@@ -99,6 +137,19 @@ impl Comfort {
             return Err("minimum_cycle");
         }
         let mut steps = base.steps.clone();
+        if !power && let Some(n) = night {
+            for s in &mut steps {
+                if s.property == "temperature" {
+                    s.value = json!(n.target)
+                }
+            }
+            if let Some(fan) = n.fan {
+                let mut s = steps.last().cloned().ok_or("invalid_policy")?;
+                s.property = "fan".into();
+                s.value = json!(fan);
+                steps.insert(steps.len() - 1, s);
+            }
+        }
         if power {
             steps.retain(|s| s.property == "power");
             steps.first_mut().ok_or("invalid_policy")?.value = json!(false)
@@ -202,6 +253,8 @@ impl Runtime {
             if reset > rec.last_reset || paused || book.needs_review(base) {
                 rec.gate.reset();
                 rec.power = None;
+                rec.baseline = None;
+                rec.band_extra = 0.;
                 rec.last_reset = reset;
             }
             let mut job = Proposal {
@@ -227,6 +280,8 @@ impl Runtime {
                     .last_sample
                     .is_some_and(|at| !within(now, at, policy.poll_seconds * 1000 + MAX_SAMPLE_MS))
                 {
+                    rec.baseline = None;
+                    rec.band_extra = 0.;
                     rec.power = None
                 }
                 rec.last_sample = Some(now);
@@ -291,7 +346,7 @@ impl Runtime {
             if let Decision::Wait(reason) = decision {
                 job.status = reason
             }
-            if invalid && job.stamp.is_some() {
+            if invalid && (job.stamp.is_some() || job.ready()) {
                 job.status = "invalid_parameters"
             }
             if job.ready() {
@@ -303,6 +358,28 @@ impl Runtime {
             jobs.push(job);
         }
         arbitrate(&mut jobs);
+        // Serialize opted-in starts. Simultaneous non-thermostat requests take precedence.
+        let mut starting = jobs.iter().any(|job| {
+            job.ready()
+                && !job.stop
+                && policy.rules[job.idx]
+                    .thermostat
+                    .is_none_or(|ci| !policy.comfort[ci].coordinate)
+        });
+        for job in &mut jobs {
+            if job.ready()
+                && !job.stop
+                && policy.rules[job.idx]
+                    .thermostat
+                    .is_some_and(|ci| policy.comfort[ci].coordinate)
+            {
+                if starting {
+                    job.status = "coordinated_wait";
+                    job.steps.clear();
+                }
+                starting = true;
+            }
+        }
         jobs
     }
 }

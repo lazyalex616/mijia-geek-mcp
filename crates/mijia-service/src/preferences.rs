@@ -51,6 +51,13 @@ enum Request {
         dids: Option<Vec<String>>,
         filter: Option<Map<String, Value>>,
     },
+    EditGroup {
+        name: String,
+        did: String,
+        add: bool,
+        expected_dids: Vec<String>,
+        hub_key: String,
+    },
     DeleteGroup {
         name: String,
     },
@@ -227,6 +234,32 @@ impl Preferences {
                 };
                 self.groups.insert(name, group);
             }
+            Request::EditGroup {
+                name,
+                did,
+                add,
+                expected_dids,
+                ..
+            } => {
+                group_name(&name)?;
+                let Some(Group::Static { dids }) = self.groups.get_mut(&name) else {
+                    return Err(Error::Invalid("仅支持已有的静态分组"));
+                };
+                if *dids != expected_dids {
+                    return Err(Error::Conflict("分组已有变化，请重新预览"));
+                }
+                if add {
+                    if !roster.contains_key(&did) || dids.contains(&did) {
+                        return Err(Error::Invalid("设备不存在或已在组内"));
+                    }
+                    dids.push(did);
+                } else {
+                    if !dids.contains(&did) || dids.len() == 1 {
+                        return Err(Error::Invalid("设备不在组内或是最后一个成员"));
+                    }
+                    dids.retain(|v| *v != did);
+                }
+            }
             Request::DeleteGroup { name } => {
                 group_name(&name)?;
                 if self.groups.remove(&name).is_none() {
@@ -277,13 +310,18 @@ pub async fn manage(state: &dyn State, inventory: &Inventory, args: &Value) -> R
         .ok_or(Error::Unavailable("请先绑定并核实中枢身份"))?;
     let roster = if matches!(
         request,
-        Request::SetDevice { .. } | Request::SetGroup { dids: Some(_), .. }
+        Request::SetDevice { .. }
+            | Request::SetGroup { dids: Some(_), .. }
+            | Request::EditGroup { add: true, .. }
     ) {
         inventory.refresh_devices().await?
     } else {
         Default::default()
     };
     let key = key(identity);
+    if matches!(&request,Request::EditGroup{hub_key,..} if hub_key!=&key) {
+        return Err(Error::Replaced);
+    }
     let hub = hub.clone();
     state
         .update(

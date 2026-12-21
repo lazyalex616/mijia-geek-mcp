@@ -31,6 +31,33 @@ PORTS = {
     "outlet": ("Outlet", "On", "outlet", "on"),
     "vrf": ("Thermostat", None, None, None),
     "scene": ("Switch", "On", None, None),
+    "bathLight": ("Lightbulb", "On", "bath-heater", "on"),
+    "bathBlower": ("Fan", "On", "bath-heater", "blow"),
+    "bathVentilation": ("Fan", "On", "bath-heater", "ventilation"),
+    "bathHeating": ("Switch", "On", "bath-heater", "heating"),
+    "speakerMute": ("Switch", "On", "speaker", "mute"),
+    "petQuiet": ("Switch", "On", "pet-drinking-fountain", "no-disturb"),
+    "illuminance": ("LightSensor", "CurrentAmbientLightLevel", "illumination-sensor", "illumination"),
+    "fan": ("Fan", "On", "fan", "on"),
+    "heater": ("Switch", "On", "heater", "on"),
+}
+# Only a reviewed device model and exact service can use these controls.
+BATH = "topwit.bhf_light.rz01"
+SPECIAL = {
+    "bathLight": (BATH, "light"),
+    "bathBlower": (BATH, "ptc-bath-heater"),
+    "bathVentilation": (BATH, "ptc-bath-heater"),
+    "bathHeating": (BATH, "ptc-bath-heater"),
+    "speakerMute": ("xiaomi.wifispeaker.oh2p", "speaker"),
+    "petQuiet": ("xiaomi.pet_waterer.70m2", "no-disturb"),
+}
+CATEGORIES = {
+    "temperature": {"temperature-sensor", "temperature-humidity-sensor"},
+    "humidity": {"humidity-sensor", "temperature-humidity-sensor"},
+    "illuminance": {"illumination-sensor", "motion-sensor", "occupancy-sensor"},
+    "switch": {"switch", "wall-switch"},
+    "outlet": {"outlet", "power-strip"},
+    "light": {"light", "ceiling-light", "downlight", "lamp", "light-strip", "ambient-light"},
 }
 OUTPUTS = {"switch", "light", "outlet"}
 FLAGS = {"contact", "motion", "occupancy"}
@@ -38,6 +65,25 @@ LIGHT_FIELDS = {
     "Brightness": ("brightness", "brightness", {"percentage", "%"}),
     "ColorTemperature": ("colorTemperature", "color-temperature", {"kelvin", "K"}),
 }
+
+
+def category_matches(kind, model, category):
+    if kind in SPECIAL:
+        if model != SPECIAL[kind][0]:
+            return False
+        if model == BATH:
+            return category in ("bath-heater", "ptc-bath-heater", "bhf-light")
+    return category in CATEGORIES.get(kind, {PORTS[kind][2]})
+
+
+def services(kind):
+    if kind in SPECIAL:
+        return {SPECIAL[kind][1]}
+    if kind == "switch":
+        return {"switch", "wall-switch"}
+    if kind == "outlet":
+        return {"switch"}
+    return {kind}
 
 
 def writable(row, field):
@@ -106,7 +152,7 @@ def bind(rows):
         check(type(aid) is int and 2 <= aid <= 65535 and aid != 7 and aid not in by_id)
         check(text(row["name"]) and kind in PORTS and type(row.get("write", False)) is bool)
         fields = {"kind", "aid", "name", "write"}
-        check(not row.get("write") or kind in OUTPUTS | {"vrf", "scene"})
+        check(not row.get("write") or kind in OUTPUTS | SPECIAL.keys() | {"vrf", "scene"})
         if kind == "vrf":
             fields |= {"unit", "deviceKey"}
             check(text(row["unit"]) and re.fullmatch("[a-f0-9]{32}", row["deviceKey"]))
@@ -116,7 +162,17 @@ def bind(rows):
             check(isinstance(row["targets"], list) and 1 <= len(row["targets"]) <= 12)
             channel = ("scene", aid)
         else:
-            fields |= {"did", "port", "model"}
+            fields |= {"did", "port", "model", "service"}
+            if "service" in row:
+                check(text(row["service"]))
+            if kind in SPECIAL:
+                check(row["model"] == SPECIAL[kind][0])
+                check(row.get("service", SPECIAL[kind][1]) == SPECIAL[kind][1])
+            # Preserve earlier explicit power-only light bindings. A bath
+            # appliance cannot be enrolled as a general-purpose dimmer.
+            if row["model"] == BATH:
+                check((kind in SPECIAL and SPECIAL[kind][0] == BATH)
+                      or (kind == "light" and "brightness" not in row and "colorTemperature" not in row))
             check(re.fullmatch(r"[0-9A-Za-z_.:-]{1,128}", row["did"]) and text(row["model"]))
             check(re.fullmatch(r"[1-9][0-9]{0,8}/[1-9][0-9]{0,8}", row["port"]))
             channel = (row["did"], row["port"])
@@ -153,13 +209,16 @@ def bind(rows):
     return by_id
 
 
+def channel_id(row):
+    identity = {f: ({k: x for k, x in v.items() if k != "write"} if isinstance(v, dict) else v)
+                for f, v in row.items() if f not in {"name", "write"}}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 def pin(directory, hub, bindings):
     """Never reuse a HomeKit accessory ID for another physical channel."""
     p = directory / "channels.json"
-    manifest = {"hub": hub, "channels": {str(k): hashlib.sha256(json.dumps(
-        {f: ({k: x for k, x in v.items() if k != "write"} if isinstance(v, dict) else v)
-         for f, v in row.items() if f not in {"name", "write"}}, sort_keys=True
-    ).encode()).hexdigest() for k, row in bindings.items()}}
+    manifest = {"hub": hub, "channels": {str(k): channel_id(row) for k, row in bindings.items()}}
     if p.exists():
         prior = load_private(p)
         check(prior["hub"] == hub and all(manifest["channels"].get(k, v) == v for k, v in prior["channels"].items()))
@@ -203,10 +262,11 @@ class Local:
         device, = reply["devices"]
         prop, = device["properties"]
         kind = row["kind"]
-        _, _, category, expected = PORTS[kind]
+        expected = PORTS[kind][3]
         check(device["did"] == row["did"] == prop["did"] and device["model"] == row["model"])
-        check(device["online"] is True and (device["category"] == category or
-                                          kind == "light" and device["category"] == "ceiling-light"))
+        check(device["online"] is True and category_matches(kind, row["model"], device["category"]))
+        if "service" in row:
+            check(prop["serviceName"] == row["service"])
         check(prop["source"] == "hub" and prop["transport"] == "native_mips"
               and prop.get("stale") is not True and prop.get("cached") is not True and not prop.get("error"))
         check(f"{prop['siid']}/{prop['piid']}" == spec["port"])
@@ -220,9 +280,12 @@ class Local:
                   and (actual - spec["min"]) % spec["step"] == 0)
             return actual
         check(prop["name"] == expected)
-        if kind in OUTPUTS:
-            service = "light" if kind == "light" else "switch"
-            check(prop["serviceName"] == service and type(prop["value"]) is bool)
+        if kind in OUTPUTS or kind in SPECIAL or kind in {"heater", "fan"}:
+            check(prop["serviceName"] in services(kind) and type(prop["value"]) is bool)
+        if kind == "illuminance":
+            check(prop["unit"] in ("lux", "lx"))
+        if "service" in row and kind in {"temperature", "humidity"}:
+            check(prop.get("unit") in (("celsius", "°C") if kind == "temperature" else ("percentage", "%")))
         return prop["value"]
 
     def unit(self, row):
@@ -252,6 +315,9 @@ class Local:
                 actual = int(actual)
         elif kind in {"temperature", "humidity"}:
             check(type(actual) in (int, float) and (0 if kind == "humidity" else -50) <= actual <= 100)
+        elif kind == "illuminance":
+            check(type(actual) in (int, float) and 0 <= actual <= 100000)
+            actual = max(0.0001, actual)
         result = {PORTS[kind][1]: actual}
         if kind == "light":
             for field, (key, _, _) in LIGHT_FIELDS.items():
@@ -302,7 +368,10 @@ class Local:
                     return
                 targets = [(self.rows[t["aid"]], t["value"]) for t in row["targets"]]
             else:
-                check(row["kind"] in OUTPUTS)
+                check(row["kind"] in OUTPUTS or row["kind"] in SPECIAL)
+                # This heater has no verified hardware shutoff timer. A
+                # controller can stop active heating but cannot start it.
+                check(row["kind"] != "bathHeating" or value is False)
                 targets = [(row, value)]
             changed = [(r, v) for r, v in targets if self.port(r) != v]
             if not changed:
@@ -330,6 +399,8 @@ class Local:
             verify_controls(receipt, changed, "verified")
             if level:
                 check(self.port(row, field) == target)
+            elif row["kind"] in SPECIAL:
+                check(self.port(row) is value)
         self.pending.unlink()
         if level:
             return hap_level(field, target)

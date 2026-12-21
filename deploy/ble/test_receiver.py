@@ -70,7 +70,7 @@ class ReceiverTests(unittest.TestCase):
 
             async def __aenter__(self):
                 for peer in ["02:00:00:00:00:02", address, address]:
-                    state["detection_callback"](Obj(address=peer), Obj(service_data={ble.FE95: b"test"}, rssi=-50))
+                    state["detection_callback"](Obj(address=peer), Obj(service_data={ble.FE95: bytes.fromhex("48503228") + bytes(14)}, rssi=-50))
 
             async def __aexit__(self, *args):
                 return False
@@ -90,6 +90,7 @@ class ReceiverTests(unittest.TestCase):
                            binary_entity_values={})
         with patch.dict(sys.modules, {"bleak": Obj(BleakScanner=Scanner),
                                     "home_assistant_bluetooth": Obj(BluetoothServiceInfo=Obj),
+                                    "xiaomi_ble.devices": Obj(DEVICE_TYPES={}, DeviceEntry=Obj),
                                     "xiaomi_ble": Obj(XiaomiBluetoothDeviceData=Parser)}), patch.object(sys, "platform", "linux"):
             for ok in [True, False]:
                 state.update(count=0, verified=ok)
@@ -319,6 +320,176 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(comparison.main(),0)
                 self.assertEqual(json.loads(out.call_args.args[0])["bindings"][0]["matched"],2)
             self.assertEqual(before, file.read_bytes())
+
+
+relay_spec = importlib.util.spec_from_file_location("relay", source.with_name("relay.py"))
+relay = importlib.util.module_from_spec(relay_spec)
+relay_spec.loader.exec_module(relay)
+
+
+class LocalTests(unittest.TestCase):
+    def db(self):
+        db = watch.sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        return db
+
+    def setUp(self):
+        self.now = 850000
+        self.cfg = {"quietSeconds": 60, "rules": [
+            {"id":"warm","device":"example","property":"temperature","operator":"gt","threshold":25,"cooldown":30}
+        ]}
+        self.nodes = {n: {"key":os.urandom(32).hex(),"devices":["example"]} for n in ["one","two"]}
+        self.receiver = watch.Monitor(self.db(),inventory,self.cfg,self.now)
+        self.receiver.forward = True
+        self.collector = watch.Monitor(self.db(),inventory,self.cfg,self.now,role="collector")
+
+    def sample(self, value, packet):
+        self.now += 1000
+        with patch.object(watch, "millis", return_value=self.now), patch.object(
+                watch.radio, "decode", return_value=[dict(sample, observedAt=self.now, value=value)]):
+            self.receiver.radio_frame("example", packet, -47, self.now, bytes(16), False)
+
+    def test_windows_passive_and_local_history(self):
+        with patch.object(sys, "platform", "win32"):
+            self.assertEqual(ble.scanner_options(), {"scanning_mode":"passive"})
+        self.sample(20, b"test1")
+        self.sample(26, b"test2")
+        report = watch.history(self.receiver.db, "example", "temperature", 0, self.now, 1)
+        self.assertEqual(report["samples"][0]["value"], 26)
+        self.assertTrue(report["truncated"])
+        self.assertFalse(watch.history(self.receiver.db, "example", "humidity", 0, self.now, 2)["samples"])
+        self.assertEqual(watch.history(self.receiver.db,"example",None,self.now-1000,self.now-1,10)["samples"][0]["value"],20)
+        for device_id,low,high in [("invalid",0,10), ("example",2,1)]:
+            with self.assertRaises(ValueError):
+                watch.history(self.receiver.db,device_id,None,low,high,2)
+
+    def test_registration_opens_no_scanner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            args = Obj(status=False, register=True, state=root, policy="p",config="c",keys="k",
+                       execute=False,monitor=False,cli=None)
+            values = {"p":{"sensors":[device]}, "c": self.cfg, "k":{"example":os.urandom(16).hex()}}
+            with patch.object(watch.radio, "private", side_effect=values.get), patch.object(
+                    watch,"state_file",return_value=root/"monitor.sqlite3"), patch.object(
+                    watch,"exclusive",return_value=watch.contextlib.nullcontext()), patch.object(
+                    watch,"observe",side_effect=AssertionError):
+                response = watch.run(args)
+            self.assertFalse(response["hardwareChecked"])
+            self.assertNotIn(address, json.dumps(response))
+            self.assertEqual(response["registered"][0]["model"],device["model"])
+
+    def test_verified_ssh_receipt_deduplicates_across_receivers(self):
+        self.sample(20,b"test1")
+        self.sample(28,b"test2")
+        cfg = {"node":"one", "profile":"synthetic", "key":self.nodes["one"]["key"]}
+        def ssh(command, **kw):
+            self.assertIn("StrictHostKeyChecking=yes",command)
+            self.assertNotIn(cfg["key"],str(command))
+            self.assertNotIn(address.encode(),kw["input"])
+            first = relay.collect(self.collector,self.nodes,kw["input"],self.now,"one")
+            body = relay.radio.parse(kw["input"])["body"]
+            body["node"] = "two"
+            second = relay.envelope(body,relay.auth_key(self.nodes["two"]["key"]))
+            replay = relay.collect(self.collector,self.nodes,second,self.now,"two")
+            self.assertEqual(relay.radio.parse(replay)["body"]["duplicates"],2)
+            return Obj(stdout=first)
+        with patch.object(relay.subprocess,"run",return_value=Obj(stdout=b"{}")):
+            with self.assertRaises(ValueError):
+                relay.push(self.receiver.db,cfg,self.now)
+        with patch.object(relay.subprocess,"run",side_effect=ssh):
+            self.assertEqual(relay.push(self.receiver.db,cfg,self.now)["accepted"],2)
+            self.assertEqual(relay.push(self.receiver.db,cfg,self.now)["sent"],0)
+        report = watch.report(self.collector.db,10)
+        self.assertEqual(len(report["samples"]),2)
+        self.assertEqual(len(report["events"]),1)
+        self.assertEqual(report["nodes"][1]["duplicateFrames"],2)
+        self.assertFalse(report["unconfirmed"])
+        with self.assertRaises(ValueError):
+            watch.Monitor(self.collector.db, inventory, self.cfg, self.now)
+        with self.assertRaises(ValueError):
+            watch.Monitor(self.db(), inventory, dict(self.cfg,allowActions=True),self.now,role="collector")
+
+    def test_invalid_report_cannot_mutate_aggregate(self):
+        self.sample(25,b"test1")
+        item = json.loads(self.receiver.db.execute("SELECT content FROM outbox").fetchone()[0])
+        key = relay.auth_key(self.nodes["one"]["key"])
+        body = {"node":"one","sent":self.now,"frames":[item]}
+        valid = relay.envelope(body, key)
+        for packet, node, now in [(valid, "two", self.now), (valid, "one", self.now+40000),
+                                   (relay.envelope(body,os.urandom(32)), "one", self.now)]:
+            with self.assertRaises(ValueError):
+                relay.collect(self.collector,self.nodes,packet,now,node)
+        for field, val in [("binding","0"*64), ("device","not_enrolled"), ("model","unknown"),
+                           ("values",{"temperature":200}), ("at",self.now-300001)]:
+            payload = relay.envelope(dict(body,frames=[item,dict(item,**{field:val})]), key)
+            with self.assertRaises(ValueError):
+                relay.collect(self.collector,self.nodes,payload,self.now,"one")
+        self.assertEqual(watch.report(self.collector.db,5)["samples"],[])
+
+    @unittest.skipUnless(os.name == "posix", "Linux local sender")
+    def test_aggregate_notices_never_replay_or_send_details(self):
+        self.sample(20,b"low")
+        self.sample(26,b"high")
+        with tempfile.TemporaryDirectory() as temp:
+            sender = Path(temp).resolve() / "fixture"
+            sender.write_text("test",encoding="utf8")
+            sender.chmod(0o700)
+            with patch.object(watch.subprocess,"run",side_effect=subprocess.TimeoutExpired("fixture",5)) as run:
+                self.assertEqual(watch.notify(self.receiver.db,sender,self.now)["delivery"],"unconfirmed")
+                self.assertNotIn("example",str(run.call_args))
+                self.assertEqual(watch.notify(self.receiver.db,sender,self.now+1)["delivery"],"cooldown")
+                self.assertEqual(watch.notify(self.receiver.db,sender,self.now+61000)["delivery"],"quiet")
+                run.assert_called_once()
+
+    def test_product_mapping_never_overrides_library_or_wrong_model(self):
+        known = {}
+        with patch.dict(sys.modules, {"xiaomi_ble.devices":Obj(DEVICE_TYPES=known, DeviceEntry=Obj)}):
+            with ble.product_entry("MJWSD05MMC",0x2832) as allowed:
+                self.assertTrue(allowed)
+                self.assertEqual(known[0x2832].model,"MJWSD05MMC")
+            self.assertFalse(known)
+            with ble.product_entry("MJWSD06MMC",0x2832) as allowed:
+                self.assertFalse(allowed)
+            known[0x2832] = Obj(model="different")
+            with ble.product_entry("MJWSD05MMC",0x2832) as allowed:
+                self.assertFalse(allowed)
+            self.assertEqual(known[0x2832].model,"different")
+
+    def test_synthetic_mibeacon_with_installed_decoder(self):
+        try:
+            from Cryptodome.Cipher import AES
+            from xiaomi_ble.devices import DEVICE_TYPES
+        except ImportError:
+            self.skipTest("optional xiaomi-ble and pycryptodomex")
+        import struct
+        import logging
+        prior = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable,prior)
+        model = "MJWSD05MMC"
+        previous = DEVICE_TYPES.get(0x2832)
+        key = os.urandom(16)
+        reverse = bytes.fromhex(address.replace(":",""))[::-1]
+        for count, (obj, expected) in enumerate([
+            (bytes.fromhex("0d1004")+struct.pack("<hH",215,463), {"temperature":21.5,"humidity":46.3}),
+            (bytes.fromhex("014c04")+struct.pack("<f",22.5), {"temperature":22.5}),
+            (bytes.fromhex("084c04")+struct.pack("<f",55.5), {"humidity":55.5}),
+            (bytes.fromhex("024c0132"), {"humidity":50}),
+            (bytes.fromhex("034c015a"), {"battery":90}),
+        ]):
+            header = bytes.fromhex("58513228")+bytes([count])+reverse
+            tail = bytes([1,2,3])
+            cipher = AES.new(key,AES.MODE_CCM,nonce=reverse+header[2:5]+tail,mac_len=4)
+            cipher.update(bytes([17]))
+            encoded,tag = cipher.encrypt_and_digest(obj)
+            frame = header + encoded + tail + tag
+            def decode(k, packet, m=model):
+                return ble.decode("example",m,address,k,packet,-45,self.now)
+            self.assertEqual({r["property"]:r["value"] for r in decode(key,frame)},expected)
+            self.assertFalse(decode(os.urandom(16), frame))
+            self.assertFalse(decode(key,frame,"MJWSD06MMC"))
+            self.assertFalse(decode(key,bytes.fromhex("50513228") + frame[4:]))
+            self.assertIs(DEVICE_TYPES.get(0x2832),previous)
 
 
 if __name__ == "__main__":

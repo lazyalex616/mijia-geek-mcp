@@ -812,3 +812,47 @@ async fn confirmed_stop_survives_missing_competing_start() {
             .await
     );
 }
+
+#[tokio::test]
+async fn overnight_thermostat_blocks_vacant_and_opposing_starts() {
+    let (ops, peer, _, _) = mock(false);
+    let raw = json!({"hub_did":"12345","poll_seconds":60,"presets":[],"rules":[],
+        "comfort":[{"device":"Study","deviceKey":peer.native_vrf().unwrap().units[0].device_key(Reader::identity(&*peer)),
+          "mode":0,"target":26,"hysteresis":1.0,"sensor":{"did":"sensor","siid":3,"piid":1},
+          "night":{"start_minute":1320,"end_minute":420,"target":27,"fan":1},
+          "min_on_seconds":300,"min_off_seconds":300,"occupancy":{"did":"presence","siid":2,"piid":1},"adaptive":true,"coordinate":true,"enabled":true}]});
+    let mut p = policy(&raw);
+    p.expand_comfort().unwrap();
+    let n = p.comfort[0].night.as_ref().unwrap();
+    assert!(!n.active(13 * 3600000));
+    assert!(n.active(14 * 3600000));
+    assert!(!n.active(23 * 3600000));
+    let mut s = Runtime::new(&p);
+    let mut b = Ledger::default();
+    let mut f = ops.observe(&p).await;
+    f.ac["complete"] = json!(true);
+    f.ac["devices"][0]["power"] = json!(false);
+    let mut other = f.ac["devices"][0].clone();
+    other["name"] = json!("Other");
+    other["mode"] = json!(1);
+    f.ac["devices"].as_array_mut().unwrap().push(other);
+    for minute in 0..=8 {
+        f.start = 15 * 3600000 + minute * 60000;
+        f.sensors.insert(p.comfort[0].sensor.clone(), json!(29));
+        f.sensors
+            .insert(p.comfort[0].occupancy.clone().unwrap(), json!(minute > 0));
+        f.ac["devices"][1]["power"] = json!(minute == 1);
+        let jobs = s.plan(&p, &f, f.start, &mut b, &Default::default());
+        if minute == 0 {
+            assert_eq!(jobs[0].status, "vacant_start_blocked")
+        }
+        if minute == 1 {
+            assert_eq!(jobs[0].status, "opposing_vrf_mode")
+        }
+        if minute == 8 {
+            assert_eq!(jobs[0].status, "ready");
+            assert_eq!(jobs[0].steps.len(), 4);
+        }
+    }
+    assert_eq!(peer.sent.load(Ordering::Relaxed), 0);
+}

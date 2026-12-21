@@ -53,6 +53,14 @@ cargo build --release --locked -p mijia-geek-mcp
 - 把仓库中的 [mijia-automation](.agents/skills/mijia-automation/SKILL.md) 整个目录交给支持 Skill 的客户端，保留 `references/`。
 - [原生验收记录](docs/native-offline-verification.md)说明测试范围。前往[本仓库 Releases](https://github.com/lazyalex616/mijia-geek-mcp/releases)下载原生包，核对校验和后使用。
 
+## 1.1.0 在 NAS 上持续观察改动
+
+让 Agent「查明次卧灯反复开关的原因，先观察候选规则一周」。用 `mijia rules timeline 设备` 查同一端口的状态与回执，用 `mijia rules checkup` 做全屋体检。新版可在 NAS 后台观察新旧规则、记录差异和采集缺口，支持命名快照、按房间恢复、中断核对及损坏备份检查。候选规则只模拟，不操作设备。
+
+- [本地工作流](docs/operations-11.md) · [持续观察](docs/simulation.md) · [备份与恢复](docs/rule-workflow.md) · [后台任务](deploy/maintenance/README.md)
+- [多家庭与用电覆盖](docs/energy-homes.md) · [按客户端授权与事件推送](docs/access.md) · [蓝牙](deploy/ble/README.md) · [Apple 家庭](deploy/apple/README.md)
+- [下载 1.1.0](https://github.com/lazyalex616/mijia-geek-mcp/releases/tag/v1.1.0)。下载对应的压缩包、同名 `.sha256` 和 `.sha256.sig` 文件。已有 1.1 客户端可用 `mijia verify --archive 文件` 检查签名。先升级服务，再升级客户端。保留原本的证书和私有目录。精简 MCP 仍是 8 个只读工具。
+
 ## 1.0.0 让改动先在家里的历史记录上跑一遍
 
 比如说「把走廊无人关灯从两分钟改成五分钟，中间有人回来就重新计时」。Agent 可以拉取原规则，导出改后的卡片，模拟第三分钟有人回来的情况，用近期的本地记录对比前后结果。缺失的输入和未结束的定时器会单独列出。你确认后才提交，逐条回读，保留成组撤销所需的记录。

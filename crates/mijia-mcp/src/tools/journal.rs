@@ -41,7 +41,7 @@ fn log_events(raw: &str, now: u64, from: u64) -> Vec<Value> {
         }
     }
     if oldest > from && out.len() >= 500 {
-        out.push(json!({"kind":"gap","at":now}))
+        out.push(json!({"kind":"gap","source":"logs","at":now,"from":from.min(now)}))
     }
     out.reverse();
     out
@@ -55,6 +55,7 @@ impl Operations {
         let mut cursor = String::new();
         let mut since = 0;
         let mut interrupted = true;
+        let mut last_signal_poll = self.clock.millis();
         let mut last_poll = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
@@ -77,7 +78,7 @@ impl Operations {
             let mut records = Vec::new();
             let now = self.clock.millis();
             if interrupted || page["gap"] == true {
-                records.push(json!({"kind":"gap","at":now}))
+                records.push(json!({"kind":"gap","source":if interrupted {"all"}else{"signals"},"at":now,"from":last_signal_poll.min(now)}))
             }
             if let Some(rows) = page["items"].as_array().filter(|v| !v.is_empty()) {
                 let Ok(roster) = session.inventory.devices(&[]).await else {
@@ -119,10 +120,10 @@ impl Operations {
                         ));
                         until = now;
                     } else {
-                        records.push(json!({"kind":"gap","at":now}))
+                        records.push(json!({"kind":"gap","source":"logs","at":now,"from":since.max(now.saturating_sub(600_000)).min(now)}))
                     }
                 } else {
-                    records.push(json!({"kind":"gap","at":now}))
+                    records.push(json!({"kind":"gap","source":"logs","at":now,"from":since.max(now.saturating_sub(600_000)).min(now)}))
                 }
             }
             if !records.is_empty() {
@@ -135,6 +136,7 @@ impl Operations {
                     continue;
                 }
             }
+            last_signal_poll = now;
             interrupted = false;
             since = until;
             if let Some(next) = page["cursor"].as_str() {

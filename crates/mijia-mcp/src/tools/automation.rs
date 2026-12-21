@@ -45,6 +45,8 @@ struct Record {
     hold_until: u64,
     last_reset: u64,
     power: Option<(bool, u64)>,
+    baseline: Option<(f64, u64)>,
+    band_extra: f64,
     last_sample: Option<u64>,
     status: &'static str,
 }
@@ -397,7 +399,7 @@ impl Operations {
                     .comfort
                     .iter()
                     .filter(|c| c.enabled)
-                    .map(|c| &c.sensor),
+                    .flat_map(|c| std::iter::once(&c.sensor).chain(c.occupancy.as_ref())),
             )
         {
             if !ports.contains(a) {

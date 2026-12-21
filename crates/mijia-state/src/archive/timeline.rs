@@ -16,7 +16,15 @@ fn valid(v: &Value) -> bool {
         }
         Some("receipt" | "input") => m.len() == 4 && field("rule") && field("nodeId"),
         Some("link") => m.len() == 5 && field("rule") && field("source") && field("target"),
-        Some("gap") => m.len() == 2,
+        Some("gap") => {
+            (m.len() == 2 && m.contains_key("at"))
+                || (m.len() == 4
+                    && matches!(v["source"].as_str(), Some("all" | "signals" | "logs"))
+                    && v["from"]
+                        .as_u64()
+                        .zip(v["at"].as_u64())
+                        .is_some_and(|(f, a)| f <= a))
+        }
         _ => false,
     }
 }
@@ -36,14 +44,22 @@ impl Database {
                 let mut insert=tx.prepare_cached("INSERT OR IGNORE INTO activity(hub,stamp,body) VALUES(?,?,?)")?;
                 for r in rows{
                     let at=r["at"].as_u64().unwrap();
-                    if at>=cutoff {insert.execute(params![&hub.0[..],stamp_sql(at)?,r.to_string()])?;}
+                    if at<cutoff {continue}
+                    // Preserve the compact legacy row so pre-1.1 images can still read this volume.
+                    if r["kind"]=="gap" && r.get("source").is_some() {
+                        tx.execute("INSERT INTO gap_details(hub,stamp,start,source) VALUES(?,?,?,?) ON CONFLICT(hub,stamp) DO UPDATE SET start=min(start,excluded.start),source=CASE WHEN source=excluded.source THEN source ELSE 'all' END",params![&hub.0[..],stamp_sql(at)?,stamp_sql(r["from"].as_u64().unwrap())?,r["source"].as_str()])?;
+                        insert.execute(params![&hub.0[..],stamp_sql(at)?,json!({"kind":"gap","at":at}).to_string()])?;
+                    }else{insert.execute(params![&hub.0[..],stamp_sql(at)?,r.to_string()])?;}
                 }
             }
             tx.execute("DELETE FROM activity WHERE stamp<?1",[stamp_sql(cutoff)?])?;
+            tx.execute("DELETE FROM gap_details WHERE stamp<?1",[stamp_sql(cutoff)?])?;
+            tx.execute("DELETE FROM activity_cutoffs WHERE evicted<?1",[stamp_sql(cutoff)?])?;
             let limit=self.max_rows.min(250_000);
             let drop_until:i64=tx.query_row("SELECT coalesce(max(seq),0)-?1 FROM activity",[limit],|r|r.get(0))?;
             if drop_until>0{
-                tx.execute("INSERT INTO cutoffs SELECT hub,max(stamp) FROM activity WHERE seq<=?1 GROUP BY hub ON CONFLICT(hub) DO UPDATE SET evicted=max(evicted,excluded.evicted)",[drop_until])?;
+                tx.execute("INSERT INTO activity_cutoffs SELECT hub,max(stamp) FROM activity WHERE seq<=?1 GROUP BY hub ON CONFLICT(hub) DO UPDATE SET evicted=max(evicted,excluded.evicted)",[drop_until])?;
+                tx.execute("DELETE FROM gap_details WHERE (hub,stamp) IN (SELECT hub,stamp FROM activity WHERE seq<=?1 AND json_extract(body,'$.kind')='gap')",[drop_until])?;
                 tx.execute("DELETE FROM activity WHERE seq<=?1",[drop_until])?;
             }
             tx.commit()
@@ -77,7 +93,7 @@ impl Database {
         let start = end.saturating_sub(minutes * 60_000);
         let since = start.max(self.cutoff(now));
         self.run(|db|{
-            let lost=db.query_row("SELECT evicted FROM cutoffs WHERE hub=?1",[&hub.0[..]],|r|from_sql(r.get(0)?)).optional()?;
+            let lost=db.query_row(if activity {"SELECT evicted FROM activity_cutoffs WHERE hub=?1"}else{"SELECT evicted FROM cutoffs WHERE hub=?1"},[&hub.0[..]],|r|from_sql(r.get(0)?)).optional()?;
             let sql=if activity{
                 "SELECT stamp,seq,body FROM activity WHERE hub=?1 AND stamp>=?2 AND (stamp,seq)<(?3,?4) AND (?5 IS NULL OR json_extract(body,'$.did')=?5 OR json_extract(body,'$.kind')='gap') ORDER BY stamp DESC,seq DESC LIMIT ?6"
             }else{
@@ -96,7 +112,15 @@ impl Database {
                 if activity{
                     let raw=serde_json::from_str::<Value>(&r.get::<_,String>(2)?).map_err(|_|rusqlite::Error::InvalidQuery)?;
                     if !valid(&raw)||raw["at"]!=ts{return Err(rusqlite::Error::InvalidQuery)}
-                    rows.push(raw);
+                    let mut item=raw;
+                    if item["kind"]=="gap"{
+                        let meta=db.query_row("SELECT start,source FROM gap_details WHERE hub=? AND stamp=?",params![&hub.0[..],ts],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+                        let (start,kind)=meta.unwrap_or((ts,String::from("all")));
+                        item["source"]=json!(kind);
+                        item["from"]=json!(start);
+                        if !valid(&item){return Err(rusqlite::Error::InvalidQuery)}
+                    }
+                    rows.push(item);
                 }else{
                     let value=serde_json::from_str::<Value>(&r.get::<_,String>(7)?).map_err(|_|rusqlite::Error::InvalidQuery)?;
                     if !value.is_number()&&!value.is_boolean(){return Err(rusqlite::Error::InvalidQuery)}
@@ -148,4 +172,33 @@ fn stable_pages_isolated_redacted() {
         db.window(h, &json!({"section":"energy"}), 170).unwrap()["items"],
         json!([])
     );
+}
+
+#[test]
+fn active_event_limits_do_not_discard_numeric_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::new(dir.path().join("private"), 30, 2);
+    let h = HubIdentity([5; 32]);
+    let gap = |from, at, src: &str| json!({"kind":"gap","from":from,"at":at,"source":src});
+    db.add_events(
+        h,
+        vec![
+            gap(1, 2, "signals"),
+            gap(3, 6, "signals"),
+            gap(4, 6, "logs"),
+            gap(7, 8, "logs"),
+        ],
+        12,
+    )
+    .unwrap();
+    let a = db.window(h, &json!({"property":"events"}), 13).unwrap();
+    assert_eq!(a["items"][0]["source"], "logs");
+    assert_eq!(a["items"][1]["source"], "all");
+    assert_eq!(a["items"][1]["from"], 3);
+    assert_eq!(a["retentionLimited"], true);
+    assert_eq!(
+        db.window(h, &json!({}), 13).unwrap()["retentionLimited"],
+        false
+    );
+    assert!(db.add_events(h, vec![gap(10, 9, "signals")], 12).is_err());
 }

@@ -1,4 +1,4 @@
-"""Rehearse two offline containers with a new, daemon-named volume.
+"""Rehearse offline replacements and faults in fresh, daemon-named volumes.
 
 The default entry point is restricted to the fork's manual hosted CI job.
 For an isolated Ubuntu snapshot, run from its src directory with
@@ -6,6 +6,7 @@ For an isolated Ubuntu snapshot, run from its src directory with
 Only on an amd64 host, add --emulated-arm64 to exercise a dedicated arm64
 image that carries its own QEMU interpreter. This is not native ARM evidence.
 Local mode never builds, pulls, tags or removes an image.
+Optional --soak-hours 24 or 72 runs only in local-isolated mode.
 """
 import argparse
 import hashlib
@@ -14,12 +15,13 @@ import os
 import platform
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import time
 import tomllib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +29,9 @@ STATE = "/var/lib/mijia-geek-mcp"
 BIN = "/usr/local/bin/mijia-geek-mcp"
 DOCS = "/usr/share/doc/mijia-geek-mcp"
 PENDING = "pending/pending-writes.json"
+FULL_STATE = "/dev/shm/mijia-test"
+SHM_BYTES = 1024 * 1024
+HISTORY = f"{STATE}/history.sqlite3"
 PORT = 43790
 URL = f"http://127.0.0.1:{PORT}"
 QEMU = "/usr/local/libexec/qemu-aarch64-static"
@@ -88,6 +93,52 @@ def local_snapshot(arch, image_id, emulated_arm64=False):
     return folder
 
 
+def packed(value, *, sort=False):
+    return json.dumps(value, separators=(",", ":"), sort_keys=sort).encode("ascii")
+
+
+def synthetic_backup(node):
+    # Independent, ASCII-only fixture following the sealed bundle format.
+    # Leave the index and per-rule copy out so repair has real work to do.
+    hub = "a" * 64
+    graph = {"id": "demo", "cfg": {"id": "demo", "enable": False,
+             "userData": {"name": "Synthetic"}}, "nodes": [node]}
+    rev = hashlib.sha256(packed([node], sort=True)).hexdigest()[:16]
+    layout = hashlib.sha256(packed([[node["id"], ""]])).hexdigest()[:16]
+    entry = {"hubKey": hub, "name": "Synthetic", "hash": rev, "layoutHash": layout, "graph": graph}
+    data = {"format": "mijia-rules-v1", "hubKey": hub, "rules": {"demo": entry},
+            "variables": {}, "snapshot": {"format": "mijia-archive-v2", "label": "snap-offline",
+            "selection": {"all": True}, "createdAtMs": 1704124800000, "devices": {}}}
+    data["seal"] = hashlib.sha256(packed(data)).hexdigest()
+    return packed(data)
+
+
+def synthetic_history():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE samples (seq INTEGER PRIMARY KEY, hub BLOB NOT NULL, "
+                   "did TEXT NOT NULL, siid INTEGER NOT NULL, piid INTEGER NOT NULL, "
+                   "stamp INTEGER NOT NULL, read_at INTEGER NOT NULL, observed INTEGER, "
+                   "event INTEGER NOT NULL, name TEXT, unit TEXT, scalar TEXT NOT NULL, "
+                   "mapped_false INTEGER NOT NULL) STRICT")
+        db.execute("INSERT INTO samples VALUES(1,?,'sensor',2,1,1704124800000,1704124800000,"
+                   "NULL,0,'power',NULL,'true',0)", (bytes(32),))
+        db.commit()
+        return db.serialize()
+
+
+def healthy_history(data):
+    # A separate, in-memory check of the test backup only. A disconnected
+    # service has no authenticated hub and cannot query a device history.
+    try:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.deserialize(data)
+            db.execute("PRAGMA query_only=ON")
+            return (db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                    and db.execute("SELECT did,scalar FROM samples").fetchall() == [("sensor", "true")])
+    except sqlite3.DatabaseError:
+        return False
+
+
 class Rehearsal:
     def __init__(self, scratch, arch, image_id=None, emulated_arm64=False):
         require(not emulated_arm64 or (arch == "arm64" and image_id),
@@ -101,18 +152,22 @@ class Rehearsal:
         self.label = f"{LABEL}={self.nonce}"
         self.token = secrets.token_hex(24)
 
-    def docker(self, *args, stdin=None, timeout=60, env=None):
+    def docker(self, *args, stdin=None, timeout=60, env=None, expect_error=False):
         # No inherited Docker context, registry configuration, proxies or gateway settings.
         path = "/usr/bin:/bin" if self.prebuilt else os.environ["PATH"]
         try:
             result = subprocess.run(
                 ["docker", "--host", f"unix://{SOCKET}", "--config", str(self.scratch), *args],
                 cwd=ROOT, input=stdin, stdout=subprocess.PIPE, timeout=timeout,
+                stderr=subprocess.PIPE if expect_error else None,
                 env={"PATH": path, "HOME": str(self.scratch), "TMPDIR": str(self.scratch),
                      "DOCKER_BUILDKIT": "1", **(env or {})},
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"Docker {args[0]} timed out") from None
+        if expect_error:
+            require(args[0] == "exec" and result.returncode == 1, "Expected a rejected in-container operation")
+            return result.stdout, result.stderr
         require(result.returncode == 0, f"Docker {args[0]} failed")
         return result.stdout
 
@@ -214,9 +269,13 @@ class Rehearsal:
         return info["State"]
 
     @contextmanager
-    def instance(self):
+    def instance(self, *, constrained=False):
         self.check_volume()
         target = ["--platform", "linux/arm64"] if self.emulated_arm64 else []
+        if constrained:
+            # Confine ENOSPC to the container's own bounded tmpfs.
+            target.extend(["--ipc", "private", "--shm-size", str(SHM_BYTES),
+                           "-e", f"OH_MY_SAGE_STATE_DIR={FULL_STATE}"])
         self.cid = self.docker(
             "container", "create", "--pull", "never", "--label", self.label, "--network", "none",
             *target,
@@ -224,6 +283,7 @@ class Rehearsal:
             "--mount", f"type=volume,source={self.volume},target={STATE}",
             "--health-interval", "1s", "--health-start-period", "1s", "--health-retries", "10",
             "-e", "GATEWAY_URL=", "-e", f"MCP_HTTP_PORT={PORT}", "-e", "MCP_ALLOWED_HOSTS=127.0.0.1",
+            "-e", "OH_MY_SAGE_HISTORY_DAYS=7",
             "-e", "MCP_HTTP_HOST=127.0.0.1", "-e", "NO_PROXY=*", "-e", "no_proxy=*",
             "-e", f"MCP_AUTH_TOKEN={self.token}", self.image,
         ).decode().strip()
@@ -232,13 +292,7 @@ class Rehearsal:
             self.check_isolation()
             self.docker("container", "start", self.cid)
             started = True
-            deadline = time.monotonic() + 45
-            while True:
-                state = self.check_isolation()
-                require(state["Running"] and time.monotonic() < deadline, "Health check timed out")
-                if state["Health"]["Status"] == "healthy":
-                    break
-                time.sleep(1)
+            self.wait_healthy()
             yield
         finally:
             if self.check_container()["State"]["Running"]:
@@ -249,20 +303,32 @@ class Rehearsal:
                 require(state["Status"] == "exited" and state["ExitCode"] == 0 and not state["OOMKilled"],
                         "Expected graceful SIGTERM shutdown with exit status 0")
 
-    def execute(self, program, *args, stdin=None, workdir=None):
+    def wait_healthy(self):
+        deadline = time.monotonic() + 45
+        while True:
+            state = self.check_isolation()
+            require(state["Running"] and time.monotonic() < deadline, "Health check timed out")
+            if state["Health"]["Status"] == "healthy":
+                return
+            time.sleep(1)
+
+    def execute(self, program, *args, stdin=None, workdir=None, expect_error=False):
         options = ["--workdir", workdir] if workdir else []
         if self.emulated_arm64 and program != BIN:
             require(program in {"cat", "curl", "head", "id", "mkdir", "sh", "sha256sum", "stat", "tee"},
                     "Unexpected emulated utility")
             program = f"/usr/bin/{program}"
-        return self.docker("exec", "-i", *options, self.cid, *self.prefix, program, *args, stdin=stdin)
+        return self.docker("exec", "-i", *options, self.cid, *self.prefix, program, *args,
+                           stdin=stdin, expect_error=expect_error)
 
-    def call(self, tool, **arguments):
+    def call(self, tool, *, reject=False, **arguments):
         # The CLI speaks MCP to PID 1 over loopback. No gateway or external HTTP route exists.
-        return json.loads(self.docker(
+        raw = self.docker(
             "exec", "-e", f"OH_MY_SAGE_URL={URL}/mcp", "-e", f"OH_MY_SAGE_TOKEN={self.token}",
             self.cid, *self.prefix, BIN, "rules", "call", tool, json.dumps(arguments),
-        ))
+            expect_error=reject,
+        )
+        return raw if reject else json.loads(raw)
 
     def verify_emulation(self):
         # e_machine: EM_AARCH64=183, EM_X86_64=62. Check the actual programs
@@ -355,7 +421,157 @@ class Rehearsal:
                 cat > pending/pending-writes.json
             """, stdin=pending)
 
-    def run(self):
+    def seed_file(self, path, data):
+        require(path in {HISTORY, f"{STATE}/graph-drafts.json",
+                         f"{STATE}/bundles/snap-offline/backup.json"}, "Unexpected fixture path")
+        self.execute("sh", "-ec", 'set -C; umask 077; : > "$1"', "fixture", path)
+        require(self.execute("tee", path, stdin=data) == data
+                and self.execute("stat", "-c", "%u:%g:%a", path).strip() == b"1000:1000:600"
+                and self.execute("cat", path) == data, "Fixture write or permission mismatch")
+
+    def abrupt_restart(self):
+        # Verify the exact ID, nonce, image, volume and isolation before every
+        # disruptive operation. SIGKILL tests process loss, not host power loss.
+        state = self.check_isolation()
+        require(state["Running"] and state["Health"]["Status"] == "healthy", "Not ready for restart")
+        self.docker("container", "kill", "--signal", "KILL", self.cid)
+        require(self.docker("container", "wait", self.cid, timeout=20).strip() == b"137",
+                "Expected the stopped service to record SIGKILL")
+        stopped = self.check_container()["State"]
+        require(stopped["Status"] == "exited" and stopped["ExitCode"] == 137
+                and not stopped["OOMKilled"], "Expected abrupt termination by SIGKILL")
+        self.docker("container", "start", self.cid)
+        self.wait_healthy()
+        require(self.check_isolation()["StartedAt"] != state["StartedAt"], "Process did not restart")
+        require(self.call("mijia_status")["connected"] is False, "Unexpected session after restart")
+
+    def storage_pressure(self, node):
+        host = self.check_container()["HostConfig"]
+        require(host["ShmSize"] == SHM_BYTES and host["IpcMode"] == "private",
+                "Refusing to fill an unbounded or shared filesystem")
+        self.execute("sh", "-ec", 'test "$OH_MY_SAGE_STATE_DIR" = /dev/shm/mijia-test')
+        require(self.execute("stat", "-f", "-c", "%T", "/dev/shm").strip() == b"tmpfs",
+                "Expected a private memory-backed filesystem")
+        draft = self.call("mijia_graph_draft_begin", name="Space test")["draftId"]
+        path = f"{FULL_STATE}/graph-drafts.json"
+        baseline = self.execute("cat", path)
+        require(draft in json.loads(baseline), "Draft missing before ENOSPC")
+        filler = f"{FULL_STATE}/filler"
+        self.execute("sh", "-ec", 'set -C; umask 077; : > "$1"', "fill", filler)
+        try:
+            _, err = self.execute("tee", filler, stdin=bytes(SHM_BYTES * 2), expect_error=True)
+            require(b"No space left on device" in err
+                    and self.execute("stat", "-f", "-c", "%a", FULL_STATE).strip() == b"0",
+                    "ENOSPC was not established")
+            self.call("mijia_graph_draft_append", draftId=draft, nodes=[node], reject=True)
+            require(self.execute("cat", path) == baseline, "Failed write changed the original draft")
+        finally:
+            self.execute("sh", "-ec", ': > "$1"', "release", filler)
+        status = self.call("mijia_graph_draft_status", draftId=draft)
+        require(status["nodeIds"] == [] and status["status"] == "building",
+                "An unsuccessful edit leaked into the restored draft")
+        require(self.call("mijia_graph_draft_append", draftId=draft, nodes=[node])["appended"] == 1
+                and self.call("mijia_graph_draft_status", draftId=draft)["nodeIds"] == ["start"],
+                "Draft writes did not recover when space was available")
+
+    def backup_repair(self, node):
+        root = f"{STATE}/bundles"
+        snapshot = f"{root}/snap-offline"
+        self.execute("mkdir", "-m", "700", root)
+        self.execute("mkdir", "-m", "700", snapshot)
+        source = synthetic_backup(node)
+        self.seed_file(f"{snapshot}/backup.json", source)
+        raw, _ = self.execute(BIN, "rules", "verify", root, "--json", expect_error=True)
+        failed = json.loads(raw)
+        require(failed["complete"] is False and failed["damaged"] == failed["repairable"] == 1,
+                "A partial rule archive was not recognized")
+        plan = json.loads(self.execute(BIN, "rules", "repair", root, "--json"))
+        require(not plan["executed"] and re.fullmatch("[a-f0-9]{64}", plan["plan"]),
+                "Expected a reviewable local repair")
+        reply = json.loads(self.execute(BIN, "rules", "repair", root, "--execute",
+                                        "--plan", plan["plan"], "--json"))
+        require(reply["complete"] and reply["executed"] and len(reply["rebuilt"]) == 1
+                and reply["rebuilt"][0]["rebuiltFrom"] == "backup", "Repair did not complete")
+        quarantine = reply["rebuilt"][0]["quarantined"]
+        require(re.fullmatch(re.escape(root) + r"/[.]quarantine-[A-Za-z0-9_-]+/snap-offline", quarantine)
+                and self.execute("cat", quarantine + "/backup.json") == source
+                and self.execute("cat", snapshot + "/backup.json") == source,
+                "Repair did not preserve the surviving source")
+        verified = json.loads(self.execute(BIN, "rules", "verify", root, "--json"))
+        require(verified["complete"] and verified["items"][0]["graphs"] == 1
+                and verified["items"][0]["sealed"], "Repaired backup failed deep verification")
+
+    def soak(self, hours, pending):
+        start = time.monotonic()
+        previous = self.check_isolation()["StartedAt"]
+        count = 0
+        peak_kib = 0
+        while True:
+            state = self.check_isolation()
+            require(state["Running"] and state["StartedAt"] == previous and not state["OOMKilled"]
+                    and state["Health"]["Status"] == "healthy", "Unexpected service interruption")
+            proc = self.execute("cat", "/proc/1/status")
+            rss = re.search(rb"^VmRSS:\s+([0-9]+)\s+kB", proc, re.MULTILINE)
+            require(rss, "Missing process memory measurement")
+            peak_kib = max(peak_kib, int(rss[1]))
+            require(self.call("mijia_status")["connected"] is False, "Unexpected session in soak")
+            key = self.call("mijia_graph_draft_begin", name="Soak", enable=False)["draftId"]
+            require(self.call("mijia_graph_draft_discard", draftId=key)["discarded"]
+                    and self.execute("cat", f"{STATE}/{PENDING}") == pending,
+                    "Soak draft cycle or pending verification failed")
+            count += 1
+            remaining = start + hours * 3600 - time.monotonic()
+            if remaining <= 0:
+                break
+            if count % 12 == 0:
+                print(f"Soak progress: {count} checks, peak sampled RSS {peak_kib} KiB", flush=True)
+            time.sleep(min(300, remaining))
+        print(f"{hours} h disconnected soak passed: {count} checks, peak sampled RSS {peak_kib} KiB")
+
+    def faults(self, node, before, draft, hours):
+        history = synthetic_history()
+        damaged = b"invalid SQLite fixture" + history[22:]
+        require(healthy_history(history) and not healthy_history(damaged), "Bad SQLite test fixture")
+        # Use new daemon-generated volumes for recovery. Restore only the
+        # two synthetic documents captured by the first, untouched rehearsal.
+        with self.fresh_volume():
+            with self.instance():
+                self.seed_file(f"{STATE}/graph-drafts.json", before[0])
+                self.seed_pending(before[1])
+                self.seed_file(HISTORY, damaged)
+                require(self.snapshot() == before, "Backup restore changed document bytes")
+                fresh = self.call("mijia_graph_draft_begin", name="Crash probe", enable=False)["draftId"]
+                require(self.call("mijia_graph_draft_append", draftId=fresh, nodes=[node])["appended"] == 1,
+                        "Missing pre-crash write acknowledgement")
+                checkpoint = self.snapshot()
+                require(checkpoint[1] == before[1] and fresh in json.loads(checkpoint[0]),
+                        "Pre-crash checkpoint did not preserve both documents")
+                self.abrupt_restart()
+                require(self.snapshot() == checkpoint, "Unexpected changes after process loss")
+                require(self.call("mijia_graph_draft_status", draftId=fresh)["nodeIds"] == ["start"],
+                        "Acknowledged pre-crash draft did not survive")
+                status = self.call("mijia_graph_draft_status", draftId=draft)
+                require(status["status"] == "building" and status["nodeIds"] == ["start"],
+                        "Restored draft not readable after SIGKILL")
+                bad = self.execute("cat", HISTORY)
+                require(bad == damaged and not healthy_history(bad), "Unexpected history mutation")
+                self.backup_repair(node)
+            with self.instance(constrained=True):
+                self.storage_pressure(node)
+                require(self.snapshot() == checkpoint, "Private ENOSPC affected persistent state")
+        with self.fresh_volume():
+            with self.instance():
+                self.seed_pending(before[1])
+                self.seed_file(HISTORY, history)
+                self.abrupt_restart()
+                restored = self.execute("cat", HISTORY)
+                require(restored == history and healthy_history(restored)
+                        and self.execute("cat", f"{STATE}/{PENDING}") == before[1],
+                        "Clean backup did not survive history restoration")
+                if hours:
+                    self.soak(hours, before[1])
+
+    def run(self, hours=0):
         version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         pending = (ROOT / "tests/fixtures/hub/pending.json").read_bytes()
         require(len(json.loads(pending)) == 1, "Expected one synthetic pending operation")
@@ -381,6 +597,7 @@ class Rehearsal:
                 require(self.call("mijia_graph_draft_append", draftId=draft, nodes=[node])["appended"] == 0,
                         "Duplicate append changed the draft")
                 require(self.snapshot()[1] == pending, "Draft edit changed pending operations")
+        self.faults(node, before, draft, hours)
         for kind in ("container", "volume"):
             args = ("--all",) if kind == "container" else ()
             require(not self.docker(kind, "ls", *args, "--quiet", "--filter",
@@ -389,6 +606,8 @@ class Rehearsal:
         mode = " (QEMU emulation on amd64, verified AArch64 ELF)" if self.emulated_arm64 else ""
         report = (f"Linux {self.arch}{mode}, version {version} — two healthy non-root containers, "
                   f"clean stops, disconnected MCP and persistent state verified.\n\n"
+                  f"SIGKILL recovery, ENOSPC rejection/recovery, disconnected SQLite fixture preservation, "
+                  f"backup restore and offline rule repair verified.\n\n"
                   f"Image `{self.image}`  \nExecutable SHA-256 `{digest}`  \n"
                   f"Pending fixture SHA-256 `{hashlib.sha256(pending).hexdigest()}`\n")
         if self.prebuilt:
@@ -415,7 +634,10 @@ def main():
     parser.add_argument("--image-id")
     parser.add_argument("--emulated-arm64", action="store_true",
                         help="Use the arm64 image's explicit QEMU interpreter on isolated amd64 Ubuntu")
+    parser.add_argument("--soak-hours", type=int, choices=(24, 72),
+                        help="Optional local-only disconnected stability run")
     args = parser.parse_args()
+    require(args.local_isolated or not args.soak_hours, "Soak runs require --local-isolated")
     if args.local_isolated:
         parent = local_snapshot(args.arch, args.image_id, args.emulated_arm64)
         architecture = args.arch
@@ -425,7 +647,7 @@ def main():
         architecture = hosted_arch()
         parent = None
     with tempfile.TemporaryDirectory(prefix="mijia-native-", dir=parent) as directory:
-        Rehearsal(Path(directory), architecture, args.image_id, args.emulated_arm64).run()
+        Rehearsal(Path(directory), architecture, args.image_id, args.emulated_arm64).run(args.soak_hours or 0)
 
 
 if __name__ == "__main__":

@@ -113,6 +113,7 @@ pub(super) fn record(
     status: &str,
     kind: &str,
     subject: &str,
+    context: (&str, &str),
 ) -> bool {
     let append = || -> Option<()> {
         if !private(dir, true) {
@@ -134,7 +135,13 @@ pub(super) fn record(
             fs::rename(&path, &prev).ok()?;
             out = file(&path)?;
         }
-        let line = json!({"at":now(),"client":actor,"operation":tool,"status":status,"kind":kind,"targetHash":subject});
+        let mut line = json!({"at":now(),"client":actor,"operation":tool,"status":status,"kind":kind,"targetHash":subject});
+        if reason_code(context.0) {
+            line["reason"] = json!(context.0);
+        }
+        if !context.1.is_empty() {
+            line["operationId"] = json!(context.1);
+        }
         writeln!(out, "{line}").ok()?;
         if kind == "write" {
             out.sync_data().ok()?
@@ -145,6 +152,11 @@ pub(super) fn record(
 }
 
 pub fn audit_tail(dir: &Path, limit: usize) -> Option<Vec<Value>> {
+    client_audit(dir, limit, None)
+}
+
+/// Filter before applying the result limit, including across log rotation.
+pub fn client_audit(dir: &Path, limit: usize, client: Option<&str>) -> Option<Vec<Value>> {
     if !private(dir, true) {
         return None;
     }
@@ -162,10 +174,25 @@ pub fn audit_tail(dir: &Path, limit: usize) -> Option<Vec<Value>> {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let name = v["client"].as_str()?;
+            let Some(name) = v["client"].as_str() else {
+                continue;
+            };
+            if client.is_some_and(|n| n != name) {
+                continue;
+            }
             let target = v["targetHash"].as_str()?;
             if (name == "owner" || valid_name(name))
-                && catalog::contract(v["operation"].as_str()?).is_ok()
+                && (catalog::contract(v["operation"].as_str()?).is_ok()
+                    || matches!(
+                        v["operation"].as_str(),
+                        Some(
+                            "event_stream"
+                                | "access_issue"
+                                | "access_rotate"
+                                | "access_revoke"
+                                | "unknown"
+                        )
+                    ))
                 && matches!(
                     v["kind"].as_str(),
                     Some("read" | "write" | "preview" | "unknown")
@@ -177,7 +204,17 @@ pub fn audit_tail(dir: &Path, limit: usize) -> Option<Vec<Value>> {
                 && (target.is_empty()
                     || target.len() == 16 && target.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                rows.push(json!({"at":v["at"].as_u64()?,"client":name,"operation":v["operation"],"kind":v["kind"],"status":v["status"],"targetHash":target}));
+                let mut row = json!({"at":v["at"].as_u64()?,"client":name,"operation":v["operation"],"kind":v["kind"],"status":v["status"],"targetHash":target});
+                if v["reason"].as_str().is_some_and(reason_code) {
+                    row["reason"] = v["reason"].clone()
+                }
+                if v["operationId"]
+                    .as_str()
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+                {
+                    row["operationId"] = v["operationId"].clone();
+                }
+                rows.push(row);
             }
         }
     }

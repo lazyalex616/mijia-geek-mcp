@@ -72,7 +72,7 @@ impl ServerHandler for Handler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if !self.tools.iter().any(|tool| tool.name == request.name) {
             if let Some(actor) = &self.principal {
@@ -86,7 +86,15 @@ impl ServerHandler for Handler {
         let args = Value::Object(request.arguments.unwrap_or_default());
         if let Some(actor) = &self.principal {
             return Ok(actor
-                .call(&self.operations, &request.name, args)
+                .call(
+                    &self.operations,
+                    &request.name,
+                    args,
+                    context
+                        .meta
+                        .get(http::access::REASON)
+                        .or_else(|| request.meta.as_ref()?.get(http::access::REASON)),
+                )
                 .await
                 .into());
         }

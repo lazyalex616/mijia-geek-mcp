@@ -22,7 +22,7 @@ pub(super) fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn folder(dir: &Path, create: bool) -> Result<PathBuf> {
+pub(super) fn folder(dir: &Path, create: bool) -> Result<PathBuf> {
     let path = dir.join(HISTORY);
     if create {
         #[cfg(unix)]

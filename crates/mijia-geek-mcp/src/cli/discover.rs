@@ -34,6 +34,213 @@ const fn entry(
 
 const ENTRIES: &[Entry] = &[
     entry(
+        "verify",
+        "--archive FILE",
+        &["FILE"],
+        "offline",
+        "Verify the signed package SHA-256 without extraction",
+        "verify --archive package.tar.gz",
+        None,
+    ),
+    entry(
+        "bridge enroll",
+        "DEVICE NAME OUT",
+        &["DEVICE", "NAME", "OUT"],
+        "rule-plan",
+        "Plan a separate read-only collection rule and save a private receipt",
+        "bridge enroll Sensor read1 private/receipt.json",
+        None,
+    ),
+    entry(
+        "homes snapshot",
+        "FILE",
+        &["FILE"],
+        "read",
+        "Record the selected local household inventory",
+        "homes snapshot before.json",
+        None,
+    ),
+    entry(
+        "homes diff",
+        "FILE [--out NEW_FILE]",
+        &["FILE"],
+        "read",
+        "Compare the current inventory against its own baseline",
+        "homes diff before.json",
+        None,
+    ),
+    entry(
+        "energy estimate",
+        "JOURNAL PROFILES",
+        &["JOURNAL", "PROFILES"],
+        "offline",
+        "Separate rated-load estimates from measured meter totals",
+        "energy estimate day.json profiles.json",
+        None,
+    ),
+    entry(
+        "rules observe",
+        "create DIR ID GRAPH --duration 1h|1d|7d|30d [--seed FILE] [--assume-enabled] | create DIR --batch FILE --duration DURATION | list DIR | tick DIR [JOB] | result DIR JOB | stop DIR JOB",
+        &[],
+        "read",
+        "Observe proposed rules privately without dispatching commands",
+        "rules observe list private",
+        None,
+    ),
+    entry(
+        "rules snapshot",
+        "DIR NAME [--room ROOM|--device DID|--rule ID]",
+        &["DIR", "NAME"],
+        "read",
+        "Save a named local snapshot",
+        "rules snapshot private winter",
+        None,
+    ),
+    entry(
+        "rules snapshots",
+        "DIR",
+        &["DIR"],
+        "offline",
+        "List private snapshots",
+        "rules snapshots private",
+        None,
+    ),
+    entry(
+        "rules verify",
+        "DIR",
+        &["DIR"],
+        "offline",
+        "Deep-check private backups",
+        "rules verify private",
+        None,
+    ),
+    entry(
+        "rules repair",
+        "DIR",
+        &["DIR"],
+        "rule-plan",
+        "Plan isolated backup reconstruction",
+        "rules repair private",
+        None,
+    ),
+    entry(
+        "rules changes",
+        "SNAPSHOT [SECOND] [--room ROOM|--device DID|--rule ID]",
+        &["SNAPSHOT"],
+        "read",
+        "Compare versions with a snapshot or the current hub",
+        "rules changes private/snap-winter",
+        None,
+    ),
+    entry(
+        "rules recover",
+        "SNAPSHOT [--room ROOM|--device DID|--rule ID]",
+        &["SNAPSHOT"],
+        "rule-plan",
+        "Preview selective guarded recovery",
+        "rules recover private/snap-winter --room Study",
+        None,
+    ),
+    entry(
+        "rules reconcile",
+        "BATCH",
+        &["BATCH"],
+        "rule-plan",
+        "Check uncertain receipts without replaying commands",
+        "rules reconcile batch.json",
+        None,
+    ),
+    entry(
+        "rules checkup",
+        "[--days 1..90] [--ignore FILE] [--out FILE]",
+        &[],
+        "read",
+        "Review recent observations and active graph conflicts",
+        "rules checkup --days 1",
+        None,
+    ),
+    entry(
+        "rules timeline",
+        "DEVICE [--days 1..90] [--out FILE]",
+        &["DEVICE"],
+        "read",
+        "Associate observed changes with exact output-card receipts",
+        "rules timeline Lamp --days 1",
+        None,
+    ),
+    entry(
+        "access template",
+        "[reader|reviewer|editor|controller|events]",
+        &[],
+        "offline",
+        "Inspect a reusable grant template",
+        "access template reader",
+        None,
+    ),
+    entry(
+        "energy sample",
+        "",
+        &[],
+        "read",
+        "Request local meter readings without cloud fallback",
+        "energy sample",
+        None,
+    ),
+    entry(
+        "scene inventory",
+        "FILE",
+        &["FILE"],
+        "offline",
+        "Identify missing actions and duplicates in an export",
+        "scene inventory scenes.json",
+        None,
+    ),
+    entry(
+        "scene import",
+        "FILE OUT --home HOME --id ID",
+        &["FILE", "OUT", "HOME", "ID"],
+        "read",
+        "Preflight a selected scene and save its local steps",
+        "scene import scenes.json local.json --home 1 --id 2",
+        None,
+    ),
+    entry(
+        "group add",
+        "NAME DID",
+        &["NAME", "DID"],
+        "rule-plan",
+        "Preview adding one static group member",
+        "group add lamps 123",
+        None,
+    ),
+    entry(
+        "group remove",
+        "NAME DID",
+        &["NAME", "DID"],
+        "rule-plan",
+        "Preview removing one static group member",
+        "group remove lamps 123",
+        None,
+    ),
+    entry(
+        "ac review",
+        "[--days 1..90]",
+        &[],
+        "read",
+        "Compare VRF runtime, temperatures, occupancy and cycle evidence",
+        "ac review --days 1",
+        None,
+    ),
+    entry(
+        "camera probe",
+        "ALIAS [--execute]",
+        &["ALIAS"],
+        "local-change",
+        "Preview a local stream frame and timing check",
+        "camera probe porch",
+        None,
+    ),
+    entry(
         "rules guard",
         "BATCH SUITE",
         &["BATCH", "SUITE"],
@@ -44,7 +251,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "access list",
-        "",
+        "[--expiring DAYS]",
         &[],
         "read",
         "List local grants without credentials",
@@ -62,7 +269,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "access audit",
-        "[--limit N]",
+        "[--client NAME] [--limit N]",
         &[],
         "read",
         "Show recent redacted client operations",
@@ -80,7 +287,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "access rotate",
-        "NAME --out FILE [--if-expiring DAYS] [--execute]",
+        "NAME --out FILE [--if-expiring DAYS] [--policy POLICY] [--execute]",
         &["NAME", "FILE"],
         "admin",
         "Rotate a scoped credential",
@@ -143,7 +350,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         "card",
-        "DEVICE",
+        "DEVICE [--live]",
         &["DEVICE"],
         "read",
         "Explain available ports and permissions",
@@ -461,7 +668,7 @@ const ENTRIES: &[Entry] = &[
         "NAME_OR_ID [--minutes N] [--limit N]",
         &["NAME_OR_ID"],
         "read",
-        "Inspect recorded native rule events without executing actions",
+        "Read a Geek rule trace without executing actions",
         "automation replay Morning",
         None,
     ),
@@ -670,15 +877,6 @@ const ENTRIES: &[Entry] = &[
         "read",
         "Explain local decisions and holds",
         "automation explain",
-        None,
-    ),
-    entry(
-        "automation replay",
-        "GRAPH_ID [--minutes N]",
-        &[],
-        "read",
-        "Read a Geek trace, never replay a command",
-        "automation replay demo",
         None,
     ),
     entry(
@@ -1195,6 +1393,8 @@ impl Entry {
                         | "help"
                         | "schema"
                         | "setup"
+                        | "homes"
+                        | "verify"
                         | "upgrade"
                         | "rollback"
                         | "discover"
@@ -1217,6 +1417,10 @@ impl Entry {
                 "bridge template"
                     | "bridge doctor"
                     | "bridge plan"
+                    | "bridge enroll"
+                    | "scene inventory"
+                    | "scene import"
+                    | "ac review"
                     | "scene inspect"
                     | "scene convert"
             ) {
@@ -1306,7 +1510,7 @@ fn detail(words: &[&str]) -> Parsed<Value> {
         [] => return Ok(page(ENTRIES, 0, ENTRIES.len())),
         [
             root @ ("rules" | "agent" | "skill" | "access" | "recipes" | "journal" | "camera"
-            | "group"),
+            | "group" | "homes"),
         ] => {
             let prefix = format!("{root} ");
             return Ok(json!({"name":root,"commands":ENTRIES.iter()
@@ -1437,5 +1641,15 @@ fn setup_subcommands_have_offline_parent_help() {
         let group = detail(&[root]).unwrap();
         assert!(group["commands"].as_array().unwrap().len() >= 2);
         assert!(help(group, false).contains(&format!("mijia {root} install")));
+    }
+}
+
+#[test]
+fn directory_uses_distinct_names_and_verifiable_help() {
+    let mut seen = std::collections::BTreeSet::new();
+    for item in ENTRIES {
+        assert!(seen.insert(item.name), "duplicate command {}", item.name);
+        let parts = item.name.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(detail(&parts).unwrap()["name"], item.name);
     }
 }

@@ -23,6 +23,8 @@ runs:
         python -I -B deploy/camera_traffic/test_forward.py
         python -I -B deploy/camera_traffic/test_relay.py
         python -I -B deploy/notify/test_health.py
+        python -I -B deploy/maintenance/test_tick.py
+        python -I -B deploy/events/test_forward.py
         python -I -B deploy/ble/test_receiver.py
         python -m venv "$RUNNER_TEMP/hap-check"
         "$RUNNER_TEMP/hap-check/bin/python" -m pip install --disable-pip-version-check -r deploy/apple/requirements.txt

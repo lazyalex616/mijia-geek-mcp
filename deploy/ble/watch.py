@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional Linux passive BLE monitor. No stdin, active scan or account access."""
+"""Optional Linux/Windows passive BLE monitor. No stdin, active scan or account access."""
 import argparse
 import asyncio
 import contextlib
@@ -92,18 +92,34 @@ def allowed_scene(path, digest):
     return config
 
 
+def sensor_binding(device):
+    return hashlib.sha256(json.dumps(device, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def state_file(directory):
     check(directory.is_absolute() and directory.resolve(strict=True) == directory)
     m = directory.stat()
-    check(stat.S_ISDIR(m.st_mode) and m.st_uid == os.geteuid() and not m.st_mode & 0o077)
+    check(stat.S_ISDIR(m.st_mode))
+    if os.name == "nt":
+        check(directory.drive and not directory.drive.startswith("\\\\"))
+        for part in (directory, *directory.parents):
+            check(not part.lstat().st_file_attributes & 0x400)
+        radio.private_windows_directory(directory)
+    else:
+        check(m.st_uid == os.geteuid() and not m.st_mode & 0o077)
     db = directory / "monitor.sqlite3"
     for suffix in ("", "-journal", "-wal", "-shm"):
         path = db.with_name(db.name + suffix)
         check(not path.is_symlink())
         if path.exists():
             st = path.stat()
-            check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
-                  and not st.st_mode & 0o077)
+            check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+            if os.name == "nt":
+                check(not path.lstat().st_file_attributes & 0x400)
+                with path.open("rb") as stream:
+                    radio.private_windows(stream)
+            else:
+                check(st.st_uid == os.geteuid() and not st.st_mode & 0o077)
     return db
 
 
@@ -117,11 +133,22 @@ CREATE TABLE IF NOT EXISTS signals(name TEXT PRIMARY KEY, high INTEGER, observed
 CREATE TABLE IF NOT EXISTS events(stamp INTEGER, kind TEXT, subject TEXT);
 CREATE TABLE IF NOT EXISTS binding(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), digest TEXT);
 CREATE TABLE IF NOT EXISTS pending(name TEXT PRIMARY KEY, stamp INTEGER);
+CREATE TABLE IF NOT EXISTS receiver(role TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS outbox(packet TEXT PRIMARY KEY, stamp INTEGER, content TEXT);
+CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY, last INTEGER, received INTEGER, duplicates INTEGER);
+CREATE TABLE IF NOT EXISTS notices(stamp INTEGER, kind TEXT);
+CREATE TABLE IF NOT EXISTS delivery(singleton INTEGER PRIMARY KEY, stamp INTEGER, status TEXT);
+CREATE INDEX IF NOT EXISTS by_device ON samples(device,attribute,stamp);
 """
 
 
 class Monitor:
-    def __init__(self, db, devices, config, now):
+    def __init__(self, db, devices, config, now, role="receiver"):
+        check(role in ("receiver", "collector"))
+        self.role = role
+        self.forward = False
+        if role == "collector":
+            check(not config.get("allowActions") and all("scene" not in r for r in config.get("rules", [])))
         self.db = db
         self.devices = devices
         self.primed = set()
@@ -131,6 +158,12 @@ class Monitor:
         self.db.executescript(SCHEMA)
         bound = hashlib.sha256(json.dumps([devices, config], sort_keys=True).encode()).hexdigest()
         with db:
+            roles = db.execute("SELECT role FROM receiver").fetchall()
+            if not roles:
+                check(role == "receiver" or db.execute("SELECT 1 FROM binding").fetchone() is None)
+                db.execute("INSERT INTO receiver VALUES(?)", (role,))
+            else:
+                check(roles == [(role,)])
             db.execute("INSERT OR IGNORE INTO binding VALUES(1,?)", (bound,))
             check(db.execute("SELECT digest FROM binding").fetchone()[0] == bound)
             for label in devices:
@@ -138,6 +171,8 @@ class Monitor:
 
     def notice(self, now, kind, alias):
         self.db.execute("INSERT INTO events VALUES(?,?,?)", (now, kind, alias))
+        if kind in ("threshold", "no_recent_frames", "frames_resumed"):
+            self.db.execute("INSERT INTO notices VALUES(?,?)", (now, kind))
 
     def tick(self, now):
         limit = self.cfg.get("maxSamples", 200000)
@@ -147,7 +182,9 @@ class Monitor:
                                      (now - self.quiet,)).fetchall():
                 db.execute("UPDATE heard SET quiet=1 WHERE device=?", (label,))
                 self.notice(now, "no_recent_frames", label)
-            for table, n in (("events", 4096), ("samples", limit)):
+            db.execute("DELETE FROM notices WHERE stamp<?", (now - 600000,))
+            db.execute("DELETE FROM outbox WHERE stamp<?", (now - 300000,))
+            for table, n in (("events", 4096), ("samples", limit), ("outbox", 4096), ("notices", 1024)):
                 db.execute(f"DELETE FROM {table} WHERE stamp<?", (since,))
                 db.execute(f"DELETE FROM {table} WHERE rowid <= (SELECT rowid FROM {table} "
                            "ORDER BY rowid DESC LIMIT 1 OFFSET ?)", (n,))
@@ -179,6 +216,7 @@ class Monitor:
         return triggers
 
     def radio_frame(self, label, payload, rssi, at, key, execute):
+        check(self.role == "receiver")
         model, address = self.devices[label]
         check(len(payload) in range(1, 256) and 0 <= millis() - at <= WINDOW)
         integer(rssi, -127, 20)
@@ -200,6 +238,11 @@ class Monitor:
             if quiet:
                 self.notice(at, "frames_resumed", label)
             db.execute("UPDATE heard SET last=?,rssi=?,quiet=0 WHERE device=?", (at, rssi, label))
+            if self.forward:
+                body = {"device": label, "model": model, "at": at, "packet": fingerprint,
+                        "binding": sensor_binding(self.devices[label]),
+                        "rssi": rssi, "values": {item["property"]: item["value"] for item in items}}
+                db.execute("INSERT INTO outbox VALUES(?,?,?)", (fingerprint, at, json.dumps(body, allow_nan=False)))
             triggers = []
             for item in items:
                 db.execute("INSERT INTO samples VALUES(?,?,?,?,?)", (
@@ -224,8 +267,13 @@ def report(db, n):
     samples = [dict(device=d, property=p, value=json.loads(v), observedAt=t, rssi=r) for d, p, v, t, r in
                db.execute("SELECT * FROM samples ORDER BY rowid DESC LIMIT ?", (n,))]
     pending = [r[0] for r in db.execute("SELECT name FROM pending ORDER BY name")]
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    nodes = [dict(node=n, lastSeen=t, frames=count, duplicateFrames=dup)
+             for n, t, count, dup in db.execute("SELECT node,last,received,duplicates FROM nodes ORDER BY node")] if "nodes" in tables else []
+    last = db.execute("SELECT stamp,status FROM delivery").fetchone() if "delivery" in tables else None
     return {"source": "local_ble", "generatedAt": millis(), "sensors": sensors, "samples": samples,
-            "events": events, "unconfirmed": pending, "readOnly": True}
+            "events": events, "unconfirmed": pending, "readOnly": True, "nodes": nodes,
+            "lastNotification": dict(at=last[0], status=last[1]) if last else None}
 
 
 def cli_json(cli, *args):
@@ -282,8 +330,7 @@ async def observe(args, devices, secrets, monitor):
         for rule in triggers:
             monitor.finish(rule, at, dispatch(args, monitor, rule, at, secrets))
 
-    async with BleakScanner(detection_callback=receive, scanning_mode="passive",
-                            bluez={"or_patterns": [(0, 0x16, b"\x95\xfe")]}):
+    async with BleakScanner(detection_callback=receive, **radio.scanner_options()):
         deadline = 0
         while True:
             if loop.time() >= deadline:
@@ -300,36 +347,125 @@ async def observe(args, devices, secrets, monitor):
             await asyncio.to_thread(process, frame)
 
 
+def history(db, device, attribute, since, until, limit):
+    check(type(device) is str and db.execute("SELECT 1 FROM heard WHERE device=?", (device,)).fetchone())
+    check(attribute is None or attribute in ("contact", "motion", "temperature", "humidity", "battery"))
+    integer(since, 0, 2**63 - 1)
+    integer(until, since, 2**63 - 1)
+    integer(limit, 1, 500)
+    rows = db.execute("SELECT attribute,value,stamp,rssi FROM samples WHERE device=? AND stamp BETWEEN ? AND ? "
+                      "AND (? IS NULL OR attribute=?) ORDER BY stamp DESC,rowid DESC LIMIT ?",
+                      (device, since, until, attribute, attribute, limit + 1)).fetchall()
+    return {"device": device, "readOnly": True, "from": since, "to": until, "truncated": len(rows) > limit,
+            "samples": [dict(property=k, value=json.loads(v), observedAt=t, rssi=r)
+                        for k, v, t, r in rows[:limit]]}
+
+
+def notify(db, sender, now):
+    # Consume an alert batch before dispatch. Never include aliases, observed
+    # values or rule text. An interrupted result requires local review.
+    check(os.name == "posix" and sender.is_absolute() and sender.resolve(strict=True) == sender)
+    info = sender.stat()
+    check(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = db.execute("SELECT stamp FROM delivery WHERE singleton=1").fetchone()
+        if prior and now - prior[0] < 60000:
+            return {"delivery": "cooldown"}
+        counts = dict(db.execute("SELECT kind,count(*) FROM notices WHERE stamp BETWEEN ? AND ? GROUP BY kind",
+                                 (now - 600000, now)))
+        db.execute("DELETE FROM notices WHERE stamp<=?", (now,))
+        if not counts:
+            return {"delivery": "quiet"}
+        db.execute("INSERT OR REPLACE INTO delivery VALUES(1,?,?)", (now, "unconfirmed"))
+    message = "，".join(f"{label} {counts[k]} 次" for k, label in (
+        ("threshold", "达到阈值"), ("no_recent_frames", "长时间未接收"), ("frames_resumed", "恢复接收")) if k in counts)
+    status = "unconfirmed"
+    try:
+        res = subprocess.run([str(sender), "-s", "mijia-ble", "-c", "HomeLab", "-i", "fnos-fail",
+                              "米家蓝牙传感器提醒", message],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25)
+        if res.returncode == 0 and res.stdout.strip() in (b"200 pushed", b"200 muted"):
+            status = res.stdout.strip().split()[-1].decode()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    with db:
+        db.execute("UPDATE delivery SET status=? WHERE singleton=1 AND stamp=?", (status, now))
+    return {"delivery": status, "events": sum(counts.values())}
+
+
+@contextlib.contextmanager
+def exclusive(directory):
+    if os.name == "nt":
+        import win32api
+        import win32event
+        label = hashlib.sha256(str(directory).casefold().encode()).hexdigest()
+        mutex = win32event.CreateMutex(None, True, "Local\\mijia-ble-" + label)
+        try:
+            check(win32api.GetLastError() != 183)
+            try:
+                yield
+            finally:
+                win32event.ReleaseMutex(mutex)
+        finally:
+            win32api.CloseHandle(mutex)
+    else:
+        import fcntl
+        fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+
+def connect(directory, mode):
+    path = state_file(directory)
+    if mode == "rwc" and not path.exists():
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        os.close(fd)
+        state_file(directory)
+    db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, check_same_thread=False)
+    db.execute("PRAGMA trusted_schema=OFF")
+    return contextlib.closing(db)
+
+
 def run(args):
-    check(os.name == "posix" and (args.status or sys.platform == "linux"))
-    path = state_file(args.state)
-    if args.status:
-        check(not any((args.execute, args.cli, args.config, args.keys, args.policy)))
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            return report(db, integer(args.limit, 1, 500))
-    import fcntl
-    check(args.policy and args.config and args.keys)
+    check(os.name in ("posix", "nt"))
+    if args.status or getattr(args, "history", False) or getattr(args, "notify", False):
+        check(not any((args.execute, args.cli, args.config, args.keys, args.policy, getattr(args, "forward", False))))
+        if getattr(args, "notify", False):
+            check(args.sender)
+            with connect(args.state, "rw") as db:
+                return notify(db, args.sender, millis())
+        with connect(args.state, "ro") as db:
+            if args.status:
+                return report(db, integer(args.limit, 1, 500))
+            return history(db, args.device, args.property, args.since,
+                           args.until if args.until is not None else millis(), args.limit)
+    check(args.policy and args.config and args.keys and sys.platform in ("linux", "win32"))
     devices = radio.inventory(radio.private(args.policy))
     secrets = radio.keys(radio.private(args.keys), devices)
     cfg = policy(radio.private(args.config), devices)
     if args.execute:
-        check(cfg.get("allowActions") and args.cli and args.cli.is_absolute())
+        check(sys.platform == "linux" and args.monitor and cfg.get("allowActions")
+              and args.cli and args.cli.is_absolute() and not args.forward)
         check(args.cli.is_file() and args.cli.resolve() == args.cli and args.cli.name in ("mijia", "mijia-geek-mcp"))
         st = args.cli.stat()
         check(st.st_uid in (0, os.geteuid()) and not st.st_mode & 0o022)
         url = urlsplit(os.environ["OH_MY_SAGE_URL"])
         check(url.scheme in ("http", "https") and url.hostname in ("127.0.0.1", "::1")
               and not url.username and not url.password and not url.query and not url.fragment and url.path == "/mcp")
-    with contextlib.ExitStack() as stack:
-        lock = os.open(args.state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-        stack.callback(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not path.exists():
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-        state_file(args.state)
-        db = stack.enter_context(contextlib.closing(sqlite3.connect(path, check_same_thread=False)))
+    else:
+        check(not args.cli)
+    state_file(args.state)
+    with exclusive(args.state), connect(args.state, "rwc") as db:
         monitor = Monitor(db, devices, cfg, millis())
+        if args.register:
+            return {"registered": [{"device": k, "model": v[0]} for k, v in devices.items()],
+                    "hardwareChecked": False, "actions": False}
+        monitor.forward = args.forward
         asyncio.run(observe(args, devices, secrets, monitor))
 
 
@@ -340,16 +476,28 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--status", action="store_true")
     mode.add_argument("--monitor", action="store_true")
+    mode.add_argument("--register", action="store_true")
+    mode.add_argument("--notify", action="store_true")
+    mode.add_argument("--history", action="store_true")
+    parser.add_argument("--forward", action="store_true")
+    parser.add_argument("--sender", type=Path)
+    parser.add_argument("--device")
+    parser.add_argument("--property")
+    parser.add_argument("--since", type=int, default=0)
+    parser.add_argument("--until", type=int)
     parser.add_argument("--limit", type=int, default=25)
     parser.add_argument("--execute", action="store_true")
     for key in ("state", "policy", "keys", "config", "cli"):
         parser.add_argument("--" + key, type=Path, required=key == "state")
     args = parser.parse_args()
+    if ((args.forward and not args.monitor) or (args.sender and not args.notify)
+            or (not args.history and any((args.device, args.property, args.since, args.until is not None)))):
+        parser.error("use options with the matching operation")
     try:
         with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
             data = run(args)
         print(json.dumps(data, ensure_ascii=True, allow_nan=False))
-        return 0
+        return 2 if data and data.get("delivery") == "unconfirmed" else 0
     except KeyboardInterrupt:
         return 0
     except Exception:

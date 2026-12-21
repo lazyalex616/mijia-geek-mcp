@@ -5,6 +5,8 @@ use super::*;
 type Parsed<T> = std::result::Result<T, &'static str>;
 
 pub enum Task {
+    Snapshot(archive::Command),
+    Reconcile(PathBuf, Option<String>),
     Batch(PathBuf),
     Undo(PathBuf, Option<String>),
     Drift(PathBuf),
@@ -29,9 +31,13 @@ pub enum Task {
 
 impl Task {
     pub(super) fn parse(verb: &str, args: &[String]) -> Parsed<Option<Self>> {
+        if let Some(cmd) = archive::Command::parse(verb, args)? {
+            return Ok(Some(Self::Snapshot(cmd)));
+        }
         if !matches!(
             verb,
             "batch"
+                | "reconcile"
                 | "undo"
                 | "drift"
                 | "prune"
@@ -53,7 +59,7 @@ impl Task {
         let mut values = vec![];
         let writable = matches!(
             verb,
-            "layout" | "restore" | "migrate" | "copy" | "undo" | "prune"
+            "layout" | "restore" | "migrate" | "copy" | "undo" | "prune" | "reconcile"
         );
         let (mut keep_days, mut max_mib) = (None, None);
         while let Some(arg) = iter.next() {
@@ -113,6 +119,7 @@ impl Task {
         Ok(Some(match (verb, values.as_slice()) {
             ("layout", [id]) => Self::Layout(id.clone(), dir, plan),
             ("batch", [path]) => Self::Batch(path.into()),
+            ("reconcile", [path]) => Self::Reconcile(path.into(), plan),
             ("undo", [path]) => Self::Undo(path.into(), plan),
             ("drift", [path]) => Self::Drift(path.into()),
             ("prune", [path]) => Self::Prune(
@@ -144,6 +151,10 @@ impl Task {
 
     pub(super) fn offline(&self) -> Result<bool> {
         let value = match self {
+            Self::Snapshot(cmd) => match cmd.offline()? {
+                None => return Ok(false),
+                Some(report) => report,
+            },
             Self::History(id, path) => history::versions(path, id)?,
             Self::Prune(dir, days, limit, key) => {
                 archive::prune(dir, *days, *limit, key.as_deref())?
@@ -152,6 +163,11 @@ impl Task {
             _ => return Ok(false),
         };
         println!("{value}");
+        if matches!(self,Self::Snapshot(cmd) if cmd.verifying()) && value["complete"] != true {
+            return Err(Error::Conflict(
+                "archive missing, mixed or damaged; inspect verification results",
+            ));
+        }
         Ok(true)
     }
 
@@ -163,6 +179,10 @@ impl Task {
         let result = match self {
             Self::RemoteDiff(path) => history::remote_diff(client, &hub, path).await?,
             Self::Batch(path) => batch::inspect(client, &hub, path).await?,
+            Self::Snapshot(cmd) => cmd.run(client, &hub).await?,
+            Self::Reconcile(path, key) => {
+                batch::reconcile(client, &hub, path, key.as_deref()).await?
+            }
             Self::Undo(path, key) => batch::undo(client, &hub, path, key.as_deref()).await?,
             Self::Drift(path) => archive::drift(client, &hub, path).await?,
             Self::Layout(id, dir, plan) => {
@@ -309,6 +329,16 @@ pub(super) async fn restore(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<Value> {
+    restore_checked(client, hub, path, expected, None).await
+}
+
+pub(super) async fn restore_checked(
+    client: &dyn Tools,
+    hub: &str,
+    path: &Path,
+    expected: Option<&str>,
+    captured: Option<&Path>,
+) -> Result<Value> {
     let previous = history::load(path)?;
     if previous["hubKey"] != hub {
         return Err(Error::Conflict("restore targets a different hub"));
@@ -376,21 +406,40 @@ pub(super) async fn restore(
     } else {
         root
     };
-    let backup = history::archive(
-        dir,
-        &current,
-        "rules restore",
-        &format!(
-            "Restore saved content {} and layout {}",
-            previous["hash"], previous["layoutHash"]
-        ),
-    )?;
+    // Restoring a version from a sealed archive must never add files to it.
+    let dir = if dir.join("index.json").is_file() && dir.join("backup.json").is_file() {
+        history::parent(dir)
+    } else {
+        dir
+    };
+    let backup = if let Some(captured) = captured {
+        let saved = history::load(captured)?;
+        if saved["graph"] != current["graph"] || saved["hubKey"] != hub {
+            return Err(Error::Conflict("rule changed since recovery capture"));
+        }
+        captured.to_owned()
+    } else {
+        history::archive(
+            dir,
+            &current,
+            "rules restore",
+            &format!(
+                "Restore saved content {} and layout {}",
+                previous["hash"], previous["layoutHash"]
+            ),
+        )?
+    };
     args["dryRun"] = json!(false);
     let receipt = client.call("mijia_update_graph", args).await?;
     if receipt["success"] != true || receipt["truncated"] == true || receipt["dryRun"] == true {
         return Err(Error::Unknown(format!("restore {id}")));
     }
-    verify_saved(client, id, hub, &proposed).await?;
+    let saved = verify_saved(client, id, hub, &proposed).await?;
+    if saved["graph"]["cfg"]["userData"]["name"] != metadata["name"]
+        || saved["graph"]["cfg"]["enable"] != metadata["enable"]
+    {
+        return Err(Error::Unknown(format!("restore metadata changed for {id}")));
+    }
     result["restored"] = json!(true);
     result["undo"] = json!(backup);
     Ok(result)

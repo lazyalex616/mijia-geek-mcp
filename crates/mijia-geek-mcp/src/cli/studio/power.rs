@@ -161,6 +161,9 @@ pub(super) fn offline(v: &Value, a: &[&str]) -> Result<Value> {
         hourly,
     )?;
     out["source"] = json!("supplied_file");
+    out["from"] = v["from"].clone();
+    out["to"] = v["to"].clone();
+    coverage(&mut out);
     out["truncated"] = v["truncated"].clone();
     Ok(out)
 }
@@ -180,6 +183,7 @@ pub(super) async fn run(c: &dyn Tools, mut a: &[&str]) -> Result<Value> {
     for k in ["from", "to", "truncated", "retentionLimited"] {
         report[k] = r[k].clone();
     }
+    coverage(&mut report);
     let roster = c
         .call("mijia_get_devices", json!({"response_format":"json"}))
         .await?;
@@ -243,4 +247,257 @@ fn resets_never_bill_negative_or_unknown_energy() {
         .unwrap()["unverifiedSamples"],
         1
     )
+}
+
+fn coverage(report: &mut Value) {
+    let Some(len) = report["to"]
+        .as_u64()
+        .zip(report["from"].as_u64())
+        .and_then(|(to, from)| to.checked_sub(from))
+        .filter(|n| *n > 0)
+    else {
+        return;
+    };
+    for meter in report["meters"].as_array_mut().into_iter().flatten() {
+        let ms = meter["total"]["observedHours"].as_f64().unwrap_or(0.) * HOUR as f64;
+        let fraction = (ms / len as f64).clamp(0., 1.);
+        meter["coveragePercent"] = json!((1000. * fraction).round() / 10.);
+        meter["unobservedHours"] = json!((len as f64 - ms).max(0.) / HOUR as f64);
+        meter["advice"] = json!(if fraction < 0.9 {
+            "覆盖不足，缺失时段不按零用电计算"
+        } else if meter["meterResets"] != 0 {
+            "检查计量器重置时段"
+        } else {
+            "仅统计已覆盖时段"
+        });
+    }
+}
+pub(super) async fn sample(c: &dyn Tools) -> Result<Value> {
+    let mut readings = vec![];
+    let mut unavailable = vec![];
+    for name in [
+        "electric-power",
+        "active-power",
+        "electric-energy",
+        "energy-consumption",
+        "power-consumption",
+    ] {
+        let result=c.call("mijia_get_properties",json!({"properties":[name],"capability":format!("read:{name}"),"allowHa":false,"maxAgeSeconds":0})).await;
+        let Ok(v) = result else {
+            unavailable.push(name);
+            continue;
+        };
+        for d in v["devices"].as_array().into_iter().flatten() {
+            for p in d["properties"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["name"] == name)
+            {
+                if p["source"] == "hub"
+                    && p["transport"] == "native_mips"
+                    && p["stale"] == false
+                    && p["cached"] != true
+                    && p["value"].is_number()
+                {
+                    readings.push(json!({"did":d["did"],"name":name,"siid":p["siid"],"piid":p["piid"],"unit":p["unit"],"value":p["value"],"observedAt":p["readAt"]}))
+                }
+            }
+        }
+    }
+    let report = analyze(&readings, None, false)?;
+    Ok(
+        json!({"readings":readings,"unavailableFilters":unavailable,"recognized":report["meters"].as_array().map(Vec::len),"execute":false,"localOnly":true}),
+    )
+}
+#[test]
+fn coverage_distinguishes_no_usage_and_no_data() {
+    let mut v =
+        json!({"from":0,"to":7200000,"meters":[{"total":{"observedHours":1.}},{"total":null}]});
+    coverage(&mut v);
+    assert_eq!(v["meters"][0]["coveragePercent"], 50.);
+    assert_eq!(v["meters"][1]["coveragePercent"], 0.);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Ratings {
+    hub_key: String,
+    devices: Vec<Rating>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Rating {
+    did: String,
+    siid: u32,
+    piid: u32,
+    rated_watts: f64,
+}
+
+// Only consecutive, timestamped relay observations bound an estimate.
+// A rejected reading interrupts both adjacent intervals.
+pub(super) fn estimate(book: &Value, profiles: &Value) -> Result<Value> {
+    let ratings: Ratings = serde_json::from_value(profiles.clone()).map_err(|_| BAD)?;
+    if ratings.hub_key.len() != 64
+        || !ratings.hub_key.bytes().all(|c| c.is_ascii_hexdigit())
+        || book["hubKey"] != ratings.hub_key
+    {
+        return Err(Error::Replaced);
+    }
+    let start = book["from"].as_u64().ok_or(BAD)?;
+    let end = book["to"].as_u64().ok_or(BAD)?;
+    if !(1..=128).contains(&ratings.devices.len())
+        || end <= start
+        || end - start > 90 * DAY
+        || book["measurement"] != "observations_only"
+        || book["localOnly"] != true
+        || book["execute"] != false
+    {
+        return Err(BAD);
+    }
+    let mut series = BTreeMap::new();
+    for p in &ratings.devices {
+        if p.siid == 0
+            || p.piid == 0
+            || p.did.is_empty()
+            || p.did.len() > 128
+            || !p
+                .did
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c))
+            || !(p.rated_watts > 0. && p.rated_watts <= 100_000.)
+            || series
+                .insert(
+                    (p.did.as_str(), u64::from(p.siid), u64::from(p.piid)),
+                    BTreeMap::new(),
+                )
+                .is_some()
+        {
+            return Err(BAD);
+        }
+    }
+    let gap_count = book["gaps"].as_u64().ok_or(BAD)?;
+    let gaps = book["gapDetails"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut breaks = std::collections::BTreeSet::new();
+    for g in gaps {
+        let t = g["at"]
+            .as_u64()
+            .filter(|n| (start..=end).contains(n))
+            .ok_or(BAD)?;
+        if !matches!(g["source"].as_str(), Some("logs" | "signals")) {
+            breaks.insert(t);
+        }
+    }
+    let unknown_gaps = gap_count != gaps.len() as u64;
+    for row in book["readings"].as_array().ok_or(BAD)? {
+        let Some(did) = row["did"].as_str() else {
+            continue;
+        };
+        let key = (
+            did,
+            row["siid"].as_u64().unwrap_or(0),
+            row["piid"].as_u64().unwrap_or(0),
+        );
+        let Some(points) = series.get_mut(&key) else {
+            continue;
+        };
+        let at = row["observedAt"]
+            .as_u64()
+            .filter(|t| (start..=end).contains(t))
+            .ok_or(BAD)?;
+        let value = row["value"].as_bool().filter(|_| {
+            row["name"] == "on"
+                && row
+                    .get("source")
+                    .is_none_or(|v| v == "hub" || v == "hub_event")
+                && row.get("transport").is_none_or(|v| v == "native_mips")
+                && row.get("cached").is_none_or(|v| v == false)
+                && row.get("stale").is_none_or(|v| v == false)
+                && row["error"].is_null()
+        });
+        points
+            .entry(at)
+            .and_modify(|old| {
+                if *old != value {
+                    *old = None
+                }
+            })
+            .or_insert(value);
+    }
+    let mut estimates = vec![];
+    for p in &ratings.devices {
+        let points = &series[&(p.did.as_str(), u64::from(p.siid), u64::from(p.piid))];
+        let (mut on, mut covered, mut skipped) = (0u64, 0u64, 0usize);
+        for ((a, x), (b, y)) in points.iter().zip(points.iter().skip(1)) {
+            let delta = b - a;
+            if delta > MAX_GAP
+                || x.is_none()
+                || y.is_none()
+                || unknown_gaps
+                || breaks.range(*a..=*b).next().is_some()
+            {
+                skipped += 1;
+                continue;
+            }
+            covered += delta;
+            if *x == Some(true) {
+                on += delta
+            }
+        }
+        estimates.push(json!({"did":p.did,"siid":p.siid,"piid":p.piid,"ratedWatts":p.rated_watts,
+            "estimatedKwh":(covered>0).then(||p.rated_watts*on as f64/HOUR as f64/1000.),
+            "estimatedOnMs":(covered>0).then_some(on),"coveredMs":covered,"unobservedMs":end-start-covered,
+            "coveragePercent":(1000.*covered as f64/(end-start) as f64).round()/10.,"skippedIntervals":skipped,
+            "observations":points.values().filter(|v|v.is_some()).count()}));
+    }
+    Ok(
+        json!({"source":"rated_power_estimate","from":start,"to":end,"maxGapMs":MAX_GAP,
+        "estimates":estimates,"gaps":gap_count,"unknownGapTimes":unknown_gaps,"truncated":book["truncated"],
+        "retentionLimited":book["retentionLimited"],"execute":false,"localOnly":true,
+        "scope":"估算按已观察的开关区间和固定额定功率计算。缺测不补零，禁止与电表读数相加。"}),
+    )
+}
+
+#[test]
+fn estimates_use_only_matching_relay_intervals_and_never_mix_in_a_meter() {
+    let profile = json!({"hubKey":"a".repeat(64),"devices":[{"did":"lamp","siid":2,"piid":1,"ratedWatts":600}]});
+    let mut book = json!({"hubKey":"a".repeat(64),"from":0,"to":2*HOUR,"gaps":0,"localOnly":true,
+        "measurement":"observations_only","execute":false,"readings":[]});
+    let point = |t: u64, on: bool| json!({"did":"lamp","siid":2,"piid":1,"observedAt":t,"name":"on","value":on});
+    book["readings"] = json!([point(600_000,false),point(0,true),point(HOUR,true),
+        {"did":"lamp","siid":2,"piid":2,"observedAt":100,"name":"electric-power","value":200,"unit":"W"}]);
+    let result = estimate(&book, &profile).unwrap();
+    assert_eq!(result["estimates"][0]["estimatedKwh"], json!(0.1));
+    assert_eq!(result["estimates"][0]["coveredMs"], 600000);
+    assert!(result.get("meters").is_none());
+    book["gaps"] = json!(1);
+    book["gapDetails"] = json!([{"at":300_000}]);
+    assert!(estimate(&book, &profile).unwrap()["estimates"][0]["estimatedKwh"].is_null());
+    book["gapDetails"][0]["source"] = json!("logs");
+    book["readings"][1]["value"] = json!(false);
+    assert_eq!(
+        estimate(&book, &profile).unwrap()["estimates"][0]["estimatedKwh"],
+        json!(0.)
+    );
+    for field in ["cached", "stale"] {
+        let mut b = book.clone();
+        b["readings"][0][field] = json!(true);
+        assert!(estimate(&b, &profile).unwrap()["estimates"][0]["estimatedKwh"].is_null());
+    }
+    book["readings"]
+        .as_array_mut()
+        .unwrap()
+        .push(point(0, true));
+    assert!(estimate(&book, &profile).unwrap()["estimates"][0]["estimatedKwh"].is_null());
+    let mut duplicate = profile.clone();
+    duplicate["devices"]
+        .as_array_mut()
+        .unwrap()
+        .push(profile["devices"][0].clone());
+    assert!(estimate(&book, &duplicate).is_err());
+    book["hubKey"] = json!("b".repeat(64));
+    assert!(estimate(&book, &profile).is_err());
 }

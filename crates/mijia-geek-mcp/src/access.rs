@@ -16,7 +16,7 @@ const INVALID: &str = "Invalid access command or policy. See docs/access.md";
 const SECRET: &str =
     "Use an unused absolute --out file in a private directory, or rotate the matching key";
 const NO_GRANT: &str = "Named grant does not exist or failed validation";
-const HELP: &str = "mijia access list | homes | audit [--limit 1..1000]\nmijia access issue NAME POLICY.json --out FILE [--execute]\nmijia access rotate NAME --out FILE [--if-expiring DAYS] [--execute]\nmijia access revoke NAME [--execute]\nOn the server, set MIJIA_ACCESS_DIR to an existing private directory. Tokens are written only to the private --out file.";
+const HELP: &str = "mijia access template [reader|reviewer|editor|controller|events]\nmijia access list [--expiring DAYS] | homes | audit [--client NAME] [--limit 1..1000]\nmijia access issue NAME POLICY.json --out FILE [--execute]\nmijia access rotate NAME --out FILE [--if-expiring DAYS] [--policy POLICY.json] [--execute]\nmijia access revoke NAME [--execute]\nOn the server, set MIJIA_ACCESS_DIR to an existing private directory. Tokens are written only to the private --out file.";
 
 fn staged(path: &Path, data: &[u8]) -> Result<NamedTempFile> {
     let dir = path.parent().ok_or(IO)?;
@@ -102,6 +102,18 @@ fn read_policy(path: &Path) -> Result<Policy> {
     let p: Policy = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     if p.valid() { Ok(p) } else { Err(INVALID) }
 }
+fn admin(dir: &Path, name: &str, op: &str, apply: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let reason = match env::var("MIJIA_CHANGE_REASON") {
+        Ok(code) if access::reason_code(&code) => code,
+        Err(env::VarError::NotPresent) => String::new(),
+        _ => return Err(INVALID),
+    };
+    let id = access::admin_audit(dir, name, op, None, &reason).ok_or(IO)?;
+    let mut result = apply()?;
+    result["auditComplete"] =
+        json!(access::admin_audit(dir, name, op, Some(&id), &reason).is_some());
+    Ok(result)
+}
 fn change(dir: &Path, words: &[&str], apply: bool) -> Result<Value> {
     let [op, name, tail @ ..] = words else {
         return Err(INVALID);
@@ -136,12 +148,14 @@ fn change(dir: &Path, words: &[&str], apply: bool) -> Result<Value> {
     let existing = Grant::load(dir, name);
     if *op == "revoke" && tail.is_empty() {
         existing.ok_or(NO_GRANT)?;
-        if apply {
-            fs::remove_file(file).map_err(|_| IO)?
+        let result = json!({"name":name,"applied":apply,"operation":"revoke","existingTokenFilesRetained":true});
+        if !apply {
+            return Ok(result);
         }
-        return Ok(
-            json!({"name":name,"applied":apply,"operation":"revoke","existingTokenFilesRetained":true}),
-        );
+        return admin(dir, name, op, || {
+            fs::remove_file(file).map_err(|_| IO)?;
+            Ok(result)
+        });
     }
     let (policy, path, when) = match (*op, tail) {
         ("issue", [config, "--out", file_name]) => {
@@ -155,17 +169,29 @@ fn change(dir: &Path, words: &[&str], apply: bool) -> Result<Value> {
         }
         ("rotate", ["--out", file_name, flags @ ..]) => {
             let g = existing.as_ref().ok_or(NO_GRANT)?;
-            let days = match flags {
-                [] => None,
-                ["--if-expiring", d] => Some(
-                    d.parse::<u32>()
-                        .ok()
-                        .filter(|d| *d > 0 && *d < g.policy.expires_in_days)
-                        .ok_or(INVALID)?,
-                ),
-                _ => return Err(INVALID),
-            };
-            (g.policy.clone(), Path::new(file_name), days)
+            let mut days = None;
+            let mut replacement = None;
+            for pair in flags.chunks(2) {
+                match pair {
+                    ["--if-expiring", d] if days.is_none() => {
+                        days = Some(
+                            d.parse::<u32>()
+                                .ok()
+                                .filter(|d| *d > 0 && *d < g.policy.expires_in_days)
+                                .ok_or(INVALID)?,
+                        )
+                    }
+                    ["--policy", path] if replacement.is_none() => {
+                        replacement = Some(read_policy(Path::new(path))?)
+                    }
+                    _ => return Err(INVALID),
+                }
+            }
+            let policy = replacement.unwrap_or_else(|| g.policy.clone());
+            if days.is_some_and(|d| d >= policy.expires_in_days) {
+                return Err(INVALID);
+            }
+            (policy, Path::new(file_name), days)
         }
         _ => return Err(INVALID),
     };
@@ -195,40 +221,86 @@ fn change(dir: &Path, words: &[&str], apply: bool) -> Result<Value> {
     if !apply {
         return Ok(
             json!({"applied":false,"operation":op,"name":name,"days":policy.expires_in_days,"permissions":policy.permissions,
-        "devices":policy.devices.len(),"rooms":policy.rooms.len(),"properties":policy.properties.len(),"replacesFile":occupied}),
+        "devices":policy.devices.len(),"rooms":policy.rooms.len(),"properties":policy.properties.len(),"replacesFile":occupied,
+        "requireReason":policy.require_reason,"policyChanged":existing.as_ref().is_some_and(|g|g.policy!=policy)}),
         );
     }
-    issue(&policy, name, path, dir, existing.as_ref())
+    admin(dir, name, op, || {
+        issue(&policy, name, path, dir, existing.as_ref())
+    })
 }
 fn inspect(dir: &Path, words: &[&str], apply: bool) -> Result<Value> {
     if !private(dir, true) {
         return Err(IO);
     }
     match words {
-        ["list"] if !apply => {
+        ["list", tail @ ..] if !apply => {
+            let until = match tail {
+                [] => u64::MAX,
+                ["--expiring", days] => {
+                    access::now()
+                        + days
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|d| *d <= 365)
+                            .ok_or(INVALID)?
+                            * 86400
+                }
+                _ => return Err(INVALID),
+            };
             let items = access::list(dir).ok_or(IO)?;
             let recent = access::audit_tail(dir, 50000).ok_or(IO)?;
-            let clients=items.iter().map(|g|{
-                let last=recent.iter().find(|r|r["client"]==g.name&&r["at"].as_u64().is_some_and(|t|t>=g.issued_at));
+            let clients=items.iter().filter(|g|g.expires_at<=until).map(|g|{
+                let last=recent.iter().find(|r|!r["operation"].as_str().is_some_and(|s|s.starts_with("access_"))&&r["client"]==g.name&&r["at"].as_u64().is_some_and(|t|t>=g.issued_at));
                 json!({"name":g.name,"permissions":g.policy.permissions,"issuedAt":g.issued_at,"expiresAt":g.expires_at,"active":g.active(),
+                    "expiresInSeconds":g.expires_at.saturating_sub(access::now()),"expired":g.expires_at<=access::now(),
+                    "requireReason":g.policy.require_reason,
                     "devices":g.policy.devices.len(),"rooms":g.policy.rooms.len(),"properties":g.policy.properties.len(),"lastObservedAt":last.map(|r|&r["at"])})
             }).collect::<Vec<_>>();
             Ok(json!({"clients":clients,"ownerUnchanged":true}))
         }
         ["audit", tail @ ..] if !apply => {
-            let n = match tail {
-                [] => 50,
-                ["--limit", n] => n
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=1000).contains(n))
-                    .ok_or(INVALID)?,
-                _ => return Err(INVALID),
-            };
-            Ok(json!({"records":access::audit_tail(dir,n).ok_or(IO)?}))
+            let (mut limit, mut client) = (None, None);
+            for pair in tail.chunks(2) {
+                match pair {
+                    ["--limit", n] if limit.is_none() => {
+                        limit = Some(
+                            n.parse::<usize>()
+                                .ok()
+                                .filter(|v| (1..=1000).contains(v))
+                                .ok_or(INVALID)?,
+                        )
+                    }
+                    ["--client", name]
+                        if client.is_none() && (*name == "owner" || access::valid_name(name)) =>
+                    {
+                        client = Some(*name)
+                    }
+                    _ => return Err(INVALID),
+                }
+            }
+            Ok(json!({"records":access::client_audit(dir,limit.unwrap_or(50),client).ok_or(IO)?}))
         }
         _ => change(dir, words, apply),
     }
+}
+fn template(opts: &[&str]) -> Result<Value> {
+    let policy = match opts {
+        [] => return Ok(json!({"templates":["reader","reviewer","editor","controller","events"]})),
+        ["reader"] => json!({"permissions":["read"],"expiresInDays":30}),
+        ["reviewer"] => json!({"permissions":["read","preview"],"expiresInDays":14}),
+        ["editor"] => {
+            json!({"permissions":["read","preview","rules"],"expiresInDays":7,"requireReason":true})
+        }
+        ["controller"] => {
+            json!({"permissions":["read","preview","control"],"devices":["replace-with-did"],"properties":["2/1"],"expiresInDays":14})
+        }
+        ["events"] => {
+            json!({"permissions":["read","events"],"devices":["replace-with-did"],"expiresInDays":30})
+        }
+        _ => return Err(INVALID),
+    };
+    Ok(policy)
 }
 fn parse(args: &[String]) -> Result<Value> {
     let mut words = vec![];
@@ -241,6 +313,13 @@ fn parse(args: &[String]) -> Result<Value> {
             "--dry-run" | "--execute" => return Err(INVALID),
             k => words.push(k),
         }
+    }
+    if let ["template", tail @ ..] = words.as_slice() {
+        return if execute.is_none() {
+            template(tail)
+        } else {
+            Err(INVALID)
+        };
     }
     if words == ["homes"] && execute.is_none() {
         return crate::profile::homes().map_err(|_| IO);
@@ -266,6 +345,26 @@ pub(crate) fn run(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn templates_are_offline_finite_and_never_allow_deletion() {
+        for name in template(&[]).unwrap()["templates"].as_array().unwrap() {
+            let t = parse(&[
+                "access".into(),
+                "template".into(),
+                name.as_str().unwrap().into(),
+            ])
+            .unwrap();
+            assert!(serde_json::from_value::<Policy>(t.clone()).unwrap().valid());
+            assert!(
+                !t["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == "delete")
+            );
+        }
+        assert!(template(&["admin"]).is_err())
+    }
     #[test]
     fn grant_lifecycle_never_prints_material_or_overwrites_other_files() {
         let root = tempfile::tempdir().unwrap();
@@ -295,6 +394,48 @@ mod tests {
         let auto = ["rotate", "fixture", "--out", key, "--if-expiring", "2"];
         assert_eq!(inspect(dir, &auto, true).unwrap()["notDue"], true);
         let rotate = ["rotate", "fixture", "--out", key];
+        let editor = template(&["editor"]).unwrap();
+        fs::write(&policy, editor.to_string()).unwrap();
+        let upgrade = [
+            "rotate",
+            "fixture",
+            "--out",
+            key,
+            "--policy",
+            policy.to_str().unwrap(),
+        ];
+        assert_eq!(
+            inspect(dir, &upgrade, false).unwrap()["policyChanged"],
+            true
+        );
+        assert_eq!(inspect(dir, &upgrade, true).unwrap()["auditComplete"], true);
+        assert!(Grant::load(dir, "fixture").unwrap().policy.require_reason);
+        assert_eq!(
+            inspect(dir, &["list", "--expiring", "8"], false).unwrap()["clients"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            inspect(dir, &["list", "--expiring", "1"], false).unwrap()["clients"],
+            json!([])
+        );
+        let events = inspect(
+            dir,
+            &["audit", "--client", "fixture", "--limit", "2"],
+            false,
+        )
+        .unwrap();
+        assert_eq!(events["records"][0]["operation"], "access_rotate");
+        assert_eq!(
+            events["records"][0]["operationId"],
+            events["records"][1]["operationId"]
+        );
+        assert_eq!(
+            inspect(dir, &["audit", "--client", "other"], false).unwrap()["records"],
+            json!([])
+        );
         inspect(dir, &rotate, true).unwrap();
         assert_ne!(initial, fs::read_to_string(&token).unwrap());
         fs::write(&token, b"foreign").unwrap();

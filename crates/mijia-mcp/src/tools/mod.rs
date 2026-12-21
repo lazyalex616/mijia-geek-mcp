@@ -172,6 +172,47 @@ impl Operations {
         self
     }
 
+    /// Read both local ring buffers against the same verified inventory. A
+    /// room grant requires a live directory to honor subsequent room changes.
+    pub(crate) async fn event_page(
+        &self,
+        properties: &str,
+        signals: &str,
+        rooms: bool,
+    ) -> Result<([Value; 2], Arc<serde_json::Map<String, Value>>)> {
+        let reader = self
+            .reader
+            .as_deref()
+            .filter(|r| r.native_hub())
+            .ok_or(Error::Disconnected)?;
+        self.native_allowed(reader)?;
+        let session = self.device_session()?;
+        if session.inventory.lease().hub.identity() != Some(reader.identity())
+            || (rooms && self.offline_session(&session))
+        {
+            return Err(Error::Disconnected);
+        }
+        let (a, b) = tokio::try_join!(
+            reader.fetch(json!({"op":"events","cursor":properties})),
+            reader.fetch(json!({"op":"signals","cursor":signals}))
+        )?;
+        let any = [&a, &b]
+            .iter()
+            .any(|page| page["items"].as_array().is_some_and(|a| !a.is_empty()));
+        let roster = if !any {
+            Arc::default()
+        } else if rooms {
+            session.inventory.refresh_devices().await?
+        } else {
+            session.inventory.devices(&[]).await?
+        };
+        self.native_allowed(reader)?;
+        if !Arc::ptr_eq(&session, &self.device_session()?) {
+            return Err(Error::Replaced);
+        }
+        Ok(([a, b], roster))
+    }
+
     /// Poll the adapter's *local event queue*, never the Xiaomi cloud. A connection
     /// change retires pending work and snapshots along with the old inventory.
     pub async fn watch_properties(self: Arc<Self>) {

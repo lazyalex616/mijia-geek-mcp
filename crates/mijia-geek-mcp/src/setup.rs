@@ -32,6 +32,7 @@ mijia agent install NAME [--config FILE] [--gateway PRIVATE_IP | --endpoint URL]
 mijia agent remove NAME --config FILE [--execute]
 mijia skill install [--from DIR | --archive FILE] [--dir PATH] [--execute]
 mijia skill rollback [--dir PATH] [--execute]
+mijia verify --archive FILE
 mijia upgrade VERSION [--archive FILE] [--execute]
 mijia rollback [--execute]
 Defaults to preview. Bare setup is interactive on a terminal. Use --json for structured output.
@@ -319,6 +320,7 @@ fn dispatch(a: Args) -> Result<Value> {
             }
             packages::runtime()?.block_on(login(a.has("--prompt")))
         }
+        ["verify"] => packages::verify_archive(&a),
         ["upgrade", version] => packages::upgrade(&a, version),
         ["rollback"] => packages::rollback(&a),
         ["skill", verb] => skills::manage(&a, verb),

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 mod archive;
+pub(crate) use archive::daily_archive;
 mod batch;
 mod history;
 pub(crate) use transfer::compatible_port;

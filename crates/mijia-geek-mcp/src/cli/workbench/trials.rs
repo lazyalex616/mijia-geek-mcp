@@ -29,7 +29,7 @@ impl<'a> Options<'a> {
         }
         Ok(Self(map))
     }
-    fn file(&self, key: &str) -> Result<Option<Value>> {
+    pub(super) fn file(&self, key: &str) -> Result<Option<Value>> {
         self.0.get(key).map(|v| read(v)).transpose()
     }
     pub fn num(&self, key: &str, default: usize, min: usize, max: usize) -> Result<usize> {
@@ -40,7 +40,7 @@ impl<'a> Options<'a> {
                 .ok_or(OPT)
         })
     }
-    fn enable(&self, g: &mut Value) -> Result<()> {
+    pub(super) fn enable(&self, g: &mut Value) -> Result<()> {
         if self.0.contains_key("--assume-enabled") {
             if !g["cfg"].is_null() && !g["cfg"].is_object() {
                 return Err(BAD);
@@ -133,43 +133,38 @@ pub(super) async fn run(src: &mut Source, verb: &str, args: &[&str]) -> Result<V
         _ => Err(OPT),
     }
 }
-fn replay(g: &Value, before: Option<&Value>, recording: &Value, seed: &Value) -> Result<Value> {
+pub(super) fn replay(
+    g: &Value,
+    before: Option<&Value>,
+    recording: &Value,
+    seed: &Value,
+) -> Result<Value> {
     let inputs = Interests::collect(g, before.unwrap_or(g))?;
     let filtered = inputs.filtered(recording)?;
-    let mut input = simulation::replay_input(&filtered, seed).map_err(|_| TRIAL)?;
-    let s = &input["scenario"];
-    let mut result = match before {
-        Some(old) => simulation::compare(old, g, s),
-        None => simulation::simulate(g, s),
-    }
-    .map_err(|_| TRIAL)?;
-    let unknown = recording["signalCoverageUnknown"] == true;
-    input["recording"]["signalCoverageUnknown"] = json!(unknown);
-    if input["recording"]["complete"] != true || unknown {
-        result["complete"] = json!(false);
-        if before.is_some() {
-            result["equivalent"] = Value::Null;
-            for half in ["before", "after"] {
-                result[half]["assertions"]["passed"] = Value::Null
-            }
-        } else {
-            result["assertions"]["passed"] = Value::Null
+    let mut result = simulation::replay_recording(g, before, &filtered, seed).map_err(|_| TRIAL)?;
+    for key in [
+        "archiveUnavailable",
+        "historyIncomplete",
+        "missingProperties",
+        "ignoredGaps",
+        "retentionLimited",
+        "journalEventsLimited",
+    ] {
+        if let Some(v) = filtered.get(key) {
+            result["recording"][key] = v.clone();
         }
     }
-    result["recording"] = input["recording"].take();
-    result["inputsOnly"] = json!(true);
-    result["causalityProven"] = json!(false);
     result["intentSummary"] = intent_summary(&result);
     Ok(result)
 }
 
 #[derive(Default)]
-struct Interests {
-    props: BTreeSet<(String, u64, u64)>,
-    signals: BTreeSet<(String, u64, u64)>,
+pub(super) struct Interests {
+    pub(super) props: BTreeSet<(String, u64, u64)>,
+    pub(super) signals: BTreeSet<(String, u64, u64)>,
 }
 impl Interests {
-    fn collect(a: &Value, b: &Value) -> Result<Self> {
+    pub(super) fn collect(a: &Value, b: &Value) -> Result<Self> {
         let mut out = Self::default();
         for n in [a, b]
             .into_iter()
@@ -202,21 +197,64 @@ impl Interests {
     // Filter first. A household journal can hold tens of thousands of
     // readings for devices outside the two graphs being compared.
     fn filtered(&self, data: &Value) -> Result<Value> {
-        let mut result = json!({});
+        let mut result = json!({"from":data["from"],"to":data["to"]});
         for field in [
-            "from",
-            "to",
-            "gaps",
             "complete",
-            "truncated",
-            "retentionLimited",
+            "signalCoverageUnknown",
+            "archiveUnavailable",
+            "historyIncomplete",
         ] {
-            if let Some(value) = data.get(field) {
-                result[field] = value.clone()
+            if data[field].is_boolean() {
+                result[field] = data[field].clone()
             }
         }
+        // A lost graph log does not remove measured device inputs. Preserve
+        // unknown gaps from older journals and never infer completeness from
+        // a partial gap list or unrecognized source.
+        let gaps = data
+            .get("gaps")
+            .map_or(Some(0), Value::as_u64)
+            .ok_or(TRIAL)?;
+        let details = data.get("gapDetails").map_or(Ok(&[][..]), |v| {
+            v.as_array().map(Vec::as_slice).ok_or(TRIAL)
+        })?;
+        let ignored = details
+            .iter()
+            .filter(|r| match r["source"].as_str() {
+                Some("logs") => true,
+                Some("signals") => self.signals.is_empty(),
+                _ => false,
+            })
+            .count() as u64;
+        result["gaps"] = json!(gaps.max(details.len() as u64) - ignored);
+        result["ignoredGaps"] = json!(ignored);
+        let limited = if let (Some(sample), Some(event)) = (
+            data["sampleRetentionLimited"].as_bool(),
+            data["eventRetentionLimited"].as_bool(),
+        ) {
+            result["journalEventsLimited"] = json!(event);
+            sample && !self.props.is_empty()
+                || event && !self.signals.is_empty()
+                || (!sample && !event && data["retentionLimited"] == true)
+        } else {
+            data["retentionLimited"] == true
+        };
+        result["retentionLimited"] = json!(limited);
+        result["truncated"] = if let (Some(sample), Some(event)) = (
+            data["samplesTruncated"].as_bool(),
+            data["eventsTruncated"].as_bool(),
+        ) {
+            json!(
+                sample && !self.props.is_empty()
+                    || event && !self.signals.is_empty()
+                    || (!sample && !event && data["truncated"] == true)
+            )
+        } else {
+            json!(data["truncated"] == true)
+        };
         let mut rows = vec![];
-        let mut unknown = false;
+        let mut missing = self.props.clone();
+        let mut unknown = data["archiveUnavailable"] == true || data["historyIncomplete"] == true;
         for key in ["readings", "events"] {
             let Some(stream) = data.get(key) else {
                 continue;
@@ -235,7 +273,9 @@ impl Interests {
                             .any(|(d, _, _)| d == did)
                 } else if let Some(siid) = e["siid"].as_u64() {
                     if let Some(pid) = e["piid"].as_u64() {
-                        self.props.contains(&(did.to_owned(), siid, pid))
+                        let key = (did.to_owned(), siid, pid);
+                        missing.remove(&key);
+                        self.props.contains(&key)
                     } else if let Some(eid) = e["eiid"].as_u64() {
                         self.signals.contains(&(did.to_owned(), siid, eid))
                     } else {
@@ -255,21 +295,17 @@ impl Interests {
                 }
             }
         }
-        rows.sort_by_key(|(t, _)| *t);
-        if rows.len() > 4096 {
-            result["truncated"] = json!(true);
-            rows.truncate(4096);
-            result["to"] = json!(
-                rows.last()
-                    .unwrap()
-                    .0
-                    .min(data["to"].as_u64().ok_or(TRIAL)?)
-            );
-        }
-        if unknown {
+        if unknown || !missing.is_empty() {
             result["complete"] = json!(false)
         }
-        result["events"] = json!(rows.iter().map(|(_, e)| e).collect::<Vec<_>>());
+        result["missingProperties"] = json!(missing.len());
+        // The pure replay engine performs one stable timestamp sort.
+        if rows.len() > 100_000 {
+            return Err(Error::Invalid(
+                "narrow the journal to at most 100000 matching inputs",
+            ));
+        }
+        result["events"] = Value::Array(rows.into_iter().map(|(_, e)| e.clone()).collect());
         Ok(result)
     }
     async fn record(&self, c: &dyn Tools, minutes: usize) -> Result<Value> {
@@ -279,6 +315,8 @@ impl Interests {
         let mut truncated = false;
         let mut gaps = 0;
         let mut histories = vec![];
+        let mut archive_unavailable = false;
+        let mut history_incomplete = false;
         for (did, s, p) in &self.props {
             let data = c
                 .call(
@@ -289,9 +327,11 @@ impl Interests {
             if data["did"] != *did {
                 return Err(BAD);
             }
+            archive_unavailable |= data["archiveUnavailable"] == true;
+            history_incomplete |= data["complete"] != true;
             let finish = data["to"].as_u64().ok_or(BAD)?;
             end = Some(end.map_or(finish, |n: u64| n.min(finish)));
-            histories.push(data);
+            histories.push((did, s, p, data));
         }
         if !self.signals.is_empty() {
             let mut cursor = String::new();
@@ -339,18 +379,18 @@ impl Interests {
         };
         let from = to.saturating_sub(minutes as u64 * 60_000);
         let in_window = |v: &Value| {
-            ["observedAt", "readAt"]
+            ["observedAt", "readAt", "at"]
                 .iter()
                 .find_map(|k| v[*k].as_u64())
                 .is_some_and(|t| (from..=to).contains(&t))
         };
         events.retain(in_window);
-        for data in histories {
+        for (device, service, property, data) in histories {
             if data["truncated"] == true || data["retentionLimited"] == true {
                 truncated = true
             }
             let samples = data["readings"].as_array().ok_or(BAD)?;
-            if samples.is_empty() {
+            if !samples.iter().any(in_window) {
                 gaps += 1
             }
             for v in samples {
@@ -359,7 +399,7 @@ impl Interests {
                 else {
                     return Err(BAD);
                 };
-                if !self.props.contains(&(did.into(), s, p)) {
+                if did != device || s != *service || p != *property {
                     return Err(BAD);
                 }
                 if in_window(v) {
@@ -368,7 +408,7 @@ impl Interests {
             }
         }
         Ok(
-            json!({"from":from,"to":to,"readings":readings,"events":events,"truncated":truncated,"gaps":gaps,"signalCoverageUnknown":!self.signals.is_empty()}),
+            json!({"from":from,"to":to,"readings":readings,"events":events,"truncated":truncated,"gaps":gaps,"historyIncomplete":history_incomplete,"archiveUnavailable":archive_unavailable,"signalCoverageUnknown":!self.signals.is_empty()}),
         )
     }
 }
@@ -568,6 +608,17 @@ fn intent_summary(result: &Value) -> Value {
     {
         advice.push("核对采集缺口、截断和信号留存范围，补齐原始记录后再比较。")
     }
+    if result["recording"]["historyIncomplete"] == true
+        || result["recording"]["archiveUnavailable"] == true
+    {
+        advice.push("历史读取不完整，请检查 NAS 归档状态和每个属性的采集时间。")
+    }
+    if result["recording"]["missingProperties"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+    {
+        advice.push("部分输入属性在这段时间没有实测记录，延长采集后再核对。")
+    }
     if result["windowSufficient"] == false {
         advice.push("观察结束时仍有计时器，延长时间窗口再核对。")
     }
@@ -635,6 +686,27 @@ mod tests {
         assert!(solo["totals"].get("timing").is_none());
         assert!(solo["totals"].get("before").is_none());
     }
+    #[test]
+    fn gaps_only_invalidate_matching_channels_and_unknown_legacy_gaps_are_blocking() {
+        let mut graph = rule(true);
+        graph["nodes"][0]["props"] =
+            json!({"did":"lamp","siid":2,"piid":1,"v1":true,"operator":"="});
+        let t = 1_704_124_800_000u64;
+        let mut raw = json!({"from":t,"to":t+1000,"gaps":2,"gapDetails":[{"source":"signals"},{"source":"logs"}],
+            "sampleRetentionLimited":false,"eventRetentionLimited":true,"retentionLimited":true,
+            "samplesTruncated":false,"eventsTruncated":true,"truncated":true,
+            "readings":[{"did":"lamp","siid":2,"piid":1,"value":false,"observedAt":t}]});
+        let run = |g: &Value, r: &Value| replay(g, Some(g), r, &json!({})).unwrap();
+        let good = run(&graph, &raw);
+        assert_eq!(good["equivalent"], true, "{good}");
+        assert_eq!(good["recording"]["ignoredGaps"], 2);
+        assert_eq!(run(&rule(true), &raw)["equivalent"], Value::Null);
+        raw["gaps"] = json!(3);
+        assert_eq!(run(&graph, &raw)["equivalent"], Value::Null);
+        raw["gapDetails"][1] = json!({"source":"all"});
+        raw["gaps"] = json!(2);
+        assert_eq!(run(&graph, &raw)["equivalent"], Value::Null);
+    }
     struct Peer(bool);
     impl Tools for Peer {
         fn call<'a>(&'a self, name: &'a str, args: Value) -> Operation<'a, Value> {
@@ -687,6 +759,17 @@ mod tests {
         let partial = shadow(&Peer(true), &before, &after, &opts).await.unwrap();
         assert_eq!(partial["last"]["equivalent"], Value::Null);
         assert_eq!(partial["last"]["complete"], false);
+    }
+    #[tokio::test]
+    async fn property_history_missing_evidence_never_proves_equivalence() {
+        let mut g = rule(true);
+        g["nodes"][0]["props"] = json!({"did":"lamp","siid":2,"piid":1,"operator":"=","v1":true});
+        let r = shadow(&Peer(false), &g, &g, &Options::default())
+            .await
+            .unwrap();
+        assert_eq!(r["last"]["recording"]["historyIncomplete"], true);
+        assert_eq!(r["last"]["recording"]["signalCoverageUnknown"], false);
+        assert_eq!(r["last"]["equivalent"], Value::Null);
     }
     #[tokio::test]
     async fn imported_suite_stays_offline_and_never_enables_the_source() {

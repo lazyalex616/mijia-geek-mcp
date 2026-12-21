@@ -1643,7 +1643,7 @@ checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "mijia-gateway"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "mijia-geek-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "mijia-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "mijia-rules"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ryu-js",
  "serde",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "mijia-service"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "futures-util",
  "jiff",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "mijia-state"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mijia-rules",
  "mijia-service",
